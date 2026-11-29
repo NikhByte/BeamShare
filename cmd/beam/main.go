@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +52,30 @@ type DataChannelStreamer interface {
 	OnBufferedAmountLow(f func())
 }
 
+var dcStreamSems sync.Map
+
+func getDCStreamSem(dc DataChannelStreamer) chan struct{} {
+	if dc == nil || !reflect.TypeOf(dc).Comparable() {
+		return nil
+	}
+	actual, _ := dcStreamSems.LoadOrStore(dc, make(chan struct{}, 1))
+	return actual.(chan struct{})
+}
+
 func streamFileP2P(ctx context.Context, dc DataChannelStreamer, filePath string, fileName string, fileSize int64, offset int64) {
+	if sem := getDCStreamSem(dc); sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	if ctx.Err() != nil {
+		return
+	}
+
 	fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -70,6 +94,10 @@ func streamFileP2P(ctx context.Context, dc DataChannelStreamer, filePath string,
 			fmt.Printf("  Error seeking file: %v\n", err)
 			return
 		}
+	}
+
+	if ctx.Err() != nil {
+		return
 	}
 
 	// Send META header
@@ -124,6 +152,9 @@ func streamFileP2P(ctx context.Context, dc DataChannelStreamer, filePath string,
 		chunk := make([]byte, chunkSize)
 		n, errRead := file.Read(chunk)
 		if n > 0 {
+			if ctx.Err() != nil {
+				return
+			}
 			errSend := dc.Send(chunk[:n])
 			if errSend != nil {
 				fmt.Printf("\n  Error sending chunk: %v\n", errSend)
@@ -858,7 +889,11 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		} else {
 			qrURL = localURL
 			if session != nil {
-				qrURL += fmt.Sprintf("/?mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				if strings.Contains(qrURL, "?") {
+					qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				} else {
+					qrURL += fmt.Sprintf("/?mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				}
 				if len(parsedTurnServers) > 0 {
 					qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
 					if parsedTurnUsername != "" {
