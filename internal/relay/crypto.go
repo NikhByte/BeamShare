@@ -14,6 +14,7 @@ import (
 const MaxFrameSize = 1024 * 1024
 
 var (
+	// ErrInvalidFrameLength is returned when a frame length header is invalid.
 	ErrInvalidFrameLength   = errors.New("invalid frame length")
 	ErrFrameTooLarge        = errors.New("frame size exceeds maximum limit")
 	ErrMaxFrameSizeExceeded = ErrFrameTooLarge
@@ -82,9 +83,9 @@ func (er *EncryptingReader) Read(p []byte) (int, error) {
 type DecryptingReader struct {
 	r        io.Reader
 	gcm      cipher.AEAD
-	buf      []byte // slice of unread decrypted plaintext
-	frameBuf []byte // 1MB reusable buffer for frame payload and in-place decryption
-	header   [4]byte
+	buf      []byte  // slice of unread decrypted plaintext
+	frameBuf []byte  // 1MB reusable buffer for frame payload and in-place decryption
+	header   [4]byte // reusable header buffer for frame length reading
 }
 
 func NewDecryptingReader(r io.Reader, key []byte) (*DecryptingReader, error) {
