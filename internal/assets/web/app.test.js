@@ -162,7 +162,7 @@ describe('Gaze Web Receiver Test Suite', () => {
 
     global.fetch = async () => ({
       ok: true,
-      json: async () => ({ session: 'mock-session-123', name: 'mock.txt', size: 100, mime: 'text/plain' })
+      json: async () => ({ name: 'test.txt', size: 100, mime: 'text/plain' })
     });
     window.fetch = global.fetch;
 
