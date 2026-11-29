@@ -120,6 +120,10 @@ func (s *Session) contextErr() error {
 func (s *Session) EnqueueDownload(req DownloadRequest) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.enqueueDownloadLocked(req)
+}
+
+func (s *Session) enqueueDownloadLocked(req DownloadRequest) bool {
 	if s.closed {
 		return false
 	}
@@ -187,35 +191,53 @@ func (s *Session) CloseUploadPipesIfMatch(pr *io.PipeReader, pw *io.PipeWriter, 
 }
 
 func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
-	if (pr == nil && pw == nil) || (pr != nil && s.UploadPipeR == pr) || (pw != nil && s.UploadPipeW == pw) {
-		if s.UploadPipeW != nil {
+	closePair := func(r **io.PipeReader, w **io.PipeWriter) {
+		if *w != nil {
 			if err != nil {
-				s.UploadPipeW.CloseWithError(err)
+				(*w).CloseWithError(err)
 			} else {
-				s.UploadPipeW.Close()
+				(*w).Close()
 			}
-			s.UploadPipeW = nil
-		} else if s.UploadPipeR != nil {
+			*w = nil
+		} else if *r != nil {
 			if err != nil {
-				s.UploadPipeR.CloseWithError(err)
+				(*r).CloseWithError(err)
 			} else {
-				s.UploadPipeR.Close()
+				(*r).Close()
 			}
 		}
-		s.UploadPipeR = nil
-	} else {
-		if pw != nil {
-			if err != nil {
-				pw.CloseWithError(err)
-			} else {
-				pw.Close()
-			}
-		} else if pr != nil {
-			if err != nil {
-				pr.CloseWithError(err)
-			} else {
-				pr.Close()
-			}
+		*r = nil
+	}
+
+	if pr == nil && pw == nil {
+		closePair(&s.UploadPipeR, &s.UploadPipeW)
+		return
+	}
+
+	uploadR := s.UploadPipeR
+	uploadW := s.UploadPipeW
+	matched := (pr != nil && s.UploadPipeR == pr) || (pw != nil && s.UploadPipeW == pw)
+
+	if matched {
+		if err != nil || (pr != nil && s.UploadPipeR == pr) {
+			closePair(&s.UploadPipeR, &s.UploadPipeW)
+		} else if pw != nil && s.UploadPipeW == pw {
+			s.UploadPipeW.Close()
+			s.UploadPipeW = nil
+		}
+	}
+
+	if pw != nil && pw != uploadW {
+		if err != nil {
+			pw.CloseWithError(err)
+		} else {
+			pw.Close()
+		}
+	} else if pr != nil && pr != uploadR && (pw == nil || pw == uploadW) {
+		if err != nil {
+			pr.CloseWithError(err)
+		} else {
+			pr.Close()
 		}
 	}
 }
@@ -264,19 +286,28 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 		return
 	}
 
-	matched := false
+	dataR := s.DataPipeR
+	dataW := s.DataPipeW
+	uploadR := s.UploadPipeR
+	uploadW := s.UploadPipeW
 
-	if (pr != nil && s.DataPipeR == pr) || (pw != nil && s.DataPipeW == pw) {
+	matchData := (pr != nil && s.DataPipeR == pr) || (pw != nil && s.DataPipeW == pw)
+	matchUpload := (pr != nil && s.UploadPipeR == pr) || (pw != nil && s.UploadPipeW == pw)
+
+	if matchData {
 		closePair(&s.DataPipeR, &s.DataPipeW)
-		matched = true
 	}
 
-	if (pr != nil && s.UploadPipeR == pr) || (pw != nil && s.UploadPipeW == pw) {
-		closePair(&s.UploadPipeR, &s.UploadPipeW)
-		matched = true
+	if matchUpload {
+		if err != nil || (pr != nil && s.UploadPipeR == pr) {
+			closePair(&s.UploadPipeR, &s.UploadPipeW)
+		} else if pw != nil && s.UploadPipeW == pw {
+			s.UploadPipeW.Close()
+			s.UploadPipeW = nil
+		}
 	}
 
-	if !matched {
+	if !matchData && !matchUpload {
 		if pw != nil {
 			if err != nil {
 				pw.CloseWithError(err)
@@ -288,6 +319,21 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 				pr.CloseWithError(err)
 			} else {
 				pr.Close()
+			}
+		}
+	} else {
+		if pr != nil && pr != dataR && pr != uploadR {
+			if err != nil {
+				pr.CloseWithError(err)
+			} else {
+				pr.Close()
+			}
+		}
+		if pw != nil && pw != dataW && pw != uploadW {
+			if err != nil {
+				pw.CloseWithError(err)
+			} else {
+				pw.Close()
 			}
 		}
 	}
@@ -1227,7 +1273,29 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !sess.EnqueueDownload(DownloadRequest{Offset: offset, Range: rangeHdr}) {
+	pr, pw := io.Pipe()
+
+	sess.mu.Lock()
+	var enqueued bool
+	if !sess.closed {
+		if sess.DataPipeR != nil || sess.DataPipeW != nil {
+			sess.closePipesIfMatchLocked(sess.DataPipeR, sess.DataPipeW, fmt.Errorf("replaced by new download request"))
+		}
+		sess.DataPipeR = pr
+		sess.DataPipeW = pw
+		sess.RequestedOffset = offset
+		sess.SenderOffset = 0
+		enqueued = sess.enqueueDownloadLocked(DownloadRequest{Offset: offset, Range: rangeHdr})
+	}
+	sess.mu.Unlock()
+
+	var downloadErr error
+	defer func() {
+		sess.ClosePipesIfMatch(pr, pw, downloadErr)
+	}()
+
+	if !enqueued {
+		downloadErr = fmt.Errorf("download queue full")
 		http.Error(w, "Download queue full", http.StatusServiceUnavailable)
 		return
 	}
@@ -1237,23 +1305,6 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.WriteHeader(http.StatusOK)
 	}
-
-	pr, pw := io.Pipe()
-
-	sess.mu.Lock()
-	if sess.DataPipeR != nil || sess.DataPipeW != nil {
-		sess.closePipesIfMatchLocked(sess.DataPipeR, sess.DataPipeW, fmt.Errorf("replaced by new download request"))
-	}
-	sess.DataPipeR = pr
-	sess.DataPipeW = pw
-	sess.RequestedOffset = offset
-	sess.SenderOffset = 0
-	sess.mu.Unlock()
-
-	var downloadErr error
-	defer func() {
-		sess.ClosePipesIfMatch(pr, pw, downloadErr)
-	}()
 
 	done := make(chan struct{})
 	defer close(done)
@@ -1537,13 +1588,17 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			sess.mu.Unlock()
 
 			var uploadErr error
+			uploadCompleted := false
 			defer func() {
-				if uploadErr != nil || r.Context().Err() != nil {
-					err := uploadErr
-					if err == nil {
-						err = r.Context().Err()
+				if !uploadCompleted {
+					errToClose := uploadErr
+					if errToClose == nil {
+						errToClose = r.Context().Err()
 					}
-					sess.CloseUploadPipesIfMatch(pr, pw, err)
+					if errToClose == nil {
+						errToClose = io.ErrUnexpectedEOF
+					}
+					sess.CloseUploadPipesIfMatch(pr, pw, errToClose)
 				}
 			}()
 
@@ -1606,7 +1661,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 							return
 						default:
 							_ = rc.SetReadDeadline(time.Now())
-							sess.CloseUploadPipesIfMatch(pr, pw, fmt.Errorf("session expired"))
+							errSess := fmt.Errorf("session expired")
+							sess.CloseUploadPipesIfMatch(pr, pw, errSess)
+							pw.CloseWithError(errSess)
 							return
 						}
 					}
@@ -1674,8 +1731,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if uploadErr != nil {
-				pw.CloseWithError(uploadErr)
 				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
+				pw.CloseWithError(uploadErr)
+				uploadCompleted = true
 				part.Close()
 				if timedOut.Load() || strings.Contains(uploadErr.Error(), "upload write timeout") {
 					http.Error(w, fmt.Sprintf("upload transfer failed: %v", uploadErr), http.StatusGatewayTimeout)
@@ -1684,13 +1742,19 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			pw.Close()
-			part.Close()
 
 			if r.Context().Err() != nil {
+				uploadErr = fmt.Errorf("upload context cancelled: %w", r.Context().Err())
+				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
+				uploadCompleted = true
+				part.Close()
 				http.Error(w, r.Context().Err().Error(), http.StatusInternalServerError)
 				return
 			}
+
+			sess.CloseUploadPipesIfMatch(nil, pw, nil)
+			uploadCompleted = true
+			part.Close()
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": filename})
 			return
@@ -1729,6 +1793,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 
 	go func() {
+		sessDone := sess.contextDone()
 		select {
 		case <-done:
 			return
@@ -1738,6 +1803,13 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 				return
 			default:
 				sess.CloseUploadPipesIfMatch(pr, pw, fmt.Errorf("pull context cancelled: %w", r.Context().Err()))
+			}
+		case <-sessDone:
+			select {
+			case <-done:
+				return
+			default:
+				sess.CloseUploadPipesIfMatch(pr, pw, fmt.Errorf("session context cancelled"))
 			}
 		}
 	}()
