@@ -1172,8 +1172,8 @@ func TestServer_SessionExpirationUnblocksBlockedUpload(t *testing.T) {
 }
 
 func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
-	// Relay server with short TTL (50ms) and fast cleanup interval (10ms)
-	srv := NewServerWithConfig(50*time.Millisecond, 10*time.Millisecond)
+	// Relay server with safe initial TTL and fast cleanup interval (10ms)
+	srv := NewServerWithConfig(10*time.Second, 10*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
@@ -1203,7 +1203,7 @@ func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
 			if err != nil {
 				return
 			}
-			// Write chunk, keep pipe writer open so handler blocks on io.Copy
+			// Write chunk so handler initializes UploadPipe and blocks on io.Copy
 			part.Write([]byte("initial chunk data"))
 		}()
 
@@ -1216,6 +1216,16 @@ func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
 		resp.Body.Close()
 		respStatusCh <- resp.StatusCode
 	}()
+
+	require.Eventually(t, func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return sess.UploadPipeR != nil
+	}, 2*time.Second, 5*time.Millisecond, "Upload pipe should be initialized on session")
+
+	sess.mu.Lock()
+	sess.expiresAt = time.Now().Add(-1 * time.Second)
+	sess.mu.Unlock()
 
 	// Wait for session to expire and sweeper to sweep it
 	assert.Eventually(t, func() bool {
