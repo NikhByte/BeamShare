@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -83,6 +82,67 @@ func (pc *pauseController) WaitIfPaused() bool {
 		pc.cond.Wait()
 	}
 	return !pc.closed
+}
+
+func (pc *pauseController) WaitIfPausedContext(ctx context.Context) bool {
+	stop := context.AfterFunc(ctx, func() {
+		pc.mu.Lock()
+		pc.cond.Broadcast()
+		pc.mu.Unlock()
+	})
+	defer stop()
+
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	for pc.paused && !pc.closed && ctx.Err() == nil {
+		pc.cond.Wait()
+	}
+	return !pc.closed && ctx.Err() == nil
+}
+
+type p2pFileStreamController struct {
+	mu           sync.Mutex
+	streamCancel context.CancelFunc
+	streamDone   chan struct{}
+}
+
+func (c *p2pFileStreamController) Cancel() {
+	c.mu.Lock()
+	cancel := c.streamCancel
+	c.streamCancel = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *p2pFileStreamController) Start(parentCtx context.Context, fn func(ctx context.Context)) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	c.mu.Lock()
+	prevCancel := c.streamCancel
+	prevDone := c.streamDone
+	if prevCancel != nil {
+		prevCancel()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	c.streamCancel = cancel
+	c.streamDone = done
+	c.mu.Unlock()
+
+	go func(prevDone <-chan struct{}) {
+		defer close(done)
+		defer cancel()
+		if prevDone != nil {
+			<-prevDone
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		fn(ctx)
+	}(prevDone)
 }
 
 func main() {
@@ -515,19 +575,11 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			// Hook up data channel handler
 			session.OnOpen = func(dc *webrtc.DataChannel) {
 				pauseCtrl := newPauseController()
-				var (
-					streamMu     sync.Mutex
-					streamCancel context.CancelFunc
-				)
+				streamCtrl := &p2pFileStreamController{}
 
 				dc.OnClose(func() {
 					pauseCtrl.Close()
-					streamMu.Lock()
-					if streamCancel != nil {
-						streamCancel()
-						streamCancel = nil
-					}
-					streamMu.Unlock()
+					streamCtrl.Cancel()
 				})
 
 				// Upload state variables for incoming files from receiver
@@ -538,19 +590,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 					uploaded   int64
 					uploadStat time.Time
 				)
-				var isStreaming atomic.Bool
-
-				var senderMu sync.Mutex
-				var activeCancel context.CancelFunc
-
-				dc.OnClose(func() {
-					senderMu.Lock()
-					if activeCancel != nil {
-						activeCancel()
-						activeCancel = nil
-					}
-					senderMu.Unlock()
-				})
 
 				dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 					if msg.IsString {
@@ -597,25 +636,16 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 							if isLive {
 								return
 							}
-							if !isStreaming.CompareAndSwap(false, true) {
-								return
-							}
 							parts := strings.SplitN(dataStr, ":", 2)
 							var offset int64
 							if len(parts) == 2 {
 								offset, _ = strconv.ParseInt(parts[1], 10, 64)
 							}
-							streamMu.Lock()
-							if streamCancel != nil {
-								streamCancel()
-							}
-							var streamCtx context.Context
-							streamCtx, streamCancel = context.WithCancel(mainCtx)
-							streamMu.Unlock()
+							pauseCtrl.Resume()
 
 							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
-							go func(ctx context.Context, reqOffset int64) {
-								defer isStreaming.Store(false)
+							streamCtrl.Start(mainCtx, func(ctx context.Context) {
+								reqOffset := offset
 								fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
 								file, err := os.Open(filePath)
 								if err != nil {
@@ -623,7 +653,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									return
 								}
 								defer file.Close()
-								defer pauseCtrl.Close()
 
 								if reqOffset > 0 {
 									_, err = file.Seek(reqOffset, io.SeekStart)
@@ -706,16 +735,14 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 										}
 									}
 
-									if !pauseCtrl.WaitIfPaused() {
+									if !pauseCtrl.WaitIfPausedContext(ctx) {
 										return
 									}
 
 									n, errRead := file.Read(buffer)
 									if n > 0 {
-										select {
-										case <-ctx.Done():
+										if ctx.Err() != nil {
 											return
-										default:
 										}
 
 										// Isolated heap slice allocation per chunk send
@@ -762,7 +789,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									elapsed.Seconds(),
 									ui.FormatSpeed(sentInSession, elapsed),
 								)
-							}(streamCtx, offset)
+							})
 						}
 					} else {
 						if uploadFile != nil {

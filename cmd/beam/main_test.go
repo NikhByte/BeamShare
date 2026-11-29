@@ -201,18 +201,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
 		close(txDCReady)
 
-		var (
-			senderCancel context.CancelFunc
-			senderMu     sync.Mutex
-		)
+		streamCtrl := &p2pFileStreamController{}
 
 		dc.OnClose(func() {
-			senderMu.Lock()
-			if senderCancel != nil {
-				senderCancel()
-				senderCancel = nil
-			}
-			senderMu.Unlock()
+			streamCtrl.Cancel()
 		})
 
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -227,15 +219,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					offset, _ = strconv.ParseInt(parts[1], 10, 64)
 				}
 
-				senderMu.Lock()
-				if senderCancel != nil {
-					senderCancel()
-				}
-				var ctx context.Context
-				ctx, senderCancel = context.WithCancel(mainCtx)
-				senderMu.Unlock()
-
-				go func(ctx context.Context) {
+				streamCtrl.Start(mainCtx, func(ctx context.Context) {
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
@@ -282,8 +266,15 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 							}
 						}
 
+						if ctx.Err() != nil {
+							return
+						}
+
 						n, err := file.Read(buffer)
 						if n > 0 {
+							if ctx.Err() != nil {
+								return
+							}
 							chunk := make([]byte, n)
 							copy(chunk, buffer[:n])
 							errSend := dc.Send(chunk)
@@ -312,7 +303,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 
 					dc.SendText("EOF")
-				}(ctx)
+				})
 			}
 		})
 	}
