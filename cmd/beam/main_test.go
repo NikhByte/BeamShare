@@ -95,7 +95,7 @@ func TestDownloadFile_PlainHTTP(t *testing.T) {
 
 	defer os.Remove("received_test_download.txt")
 
-	err := downloadFile(ts.URL)
+	err := downloadFile(ts.URL + "/?s=testtoken")
 	if err != nil {
 		t.Fatalf("downloadFile failed: %v", err)
 	}
@@ -203,6 +203,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 		var (
 			senderCancel context.CancelFunc
+			senderDone   chan struct{}
 			senderMu     sync.Mutex
 		)
 
@@ -231,11 +232,23 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				if senderCancel != nil {
 					senderCancel()
 				}
+				prevDone := senderDone
+				currDone := make(chan struct{})
+				senderDone = currDone
 				var ctx context.Context
 				ctx, senderCancel = context.WithCancel(mainCtx)
 				senderMu.Unlock()
 
 				go func(ctx context.Context) {
+					defer close(currDone)
+					if prevDone != nil {
+						select {
+						case <-prevDone:
+						case <-ctx.Done():
+							return
+						}
+					}
+
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
@@ -247,6 +260,12 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 						if err != nil {
 							return
 						}
+					}
+
+					select {
+					case <-ctx.Done():
+						return
+					default:
 					}
 
 					metaHeader := fmt.Sprintf("META:%s:%d", filepath.Base(filePath), fileSize)
