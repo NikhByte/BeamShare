@@ -64,7 +64,15 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	})
 
 	rxDCChan := make(chan *webrtc.DataChannel, 1)
+	receiverOpen := make(chan struct{})
+	var rxOpenOnce sync.Once
 	receiverPC.OnDataChannel(func(dc *webrtc.DataChannel) {
+		dc.OnOpen(func() {
+			rxOpenOnce.Do(func() { close(receiverOpen) })
+		})
+		if dc.ReadyState() == webrtc.DataChannelStateOpen {
+			rxOpenOnce.Do(func() { close(receiverOpen) })
+		}
 		rxDCChan <- dc
 	})
 
@@ -74,10 +82,17 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	})
 	require.NoError(t, err)
 
+	senderOpen := make(chan struct{})
+	var txOpenOnce sync.Once
+	senderDC.OnOpen(func() {
+		txOpenOnce.Do(func() { close(senderOpen) })
+	})
+
 	offer, err := senderPC.CreateOffer(nil)
 	require.NoError(t, err)
 	require.NoError(t, senderPC.SetLocalDescription(offer))
-	require.NoError(t, receiverPC.SetRemoteDescription(offer))
+	<-webrtc.GatheringCompletePromise(senderPC)
+	require.NoError(t, receiverPC.SetRemoteDescription(*senderPC.LocalDescription()))
 
 	mu.Lock()
 	receiverRemoteSet = true
@@ -90,7 +105,8 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	answer, err := receiverPC.CreateAnswer(nil)
 	require.NoError(t, err)
 	require.NoError(t, receiverPC.SetLocalDescription(answer))
-	require.NoError(t, senderPC.SetRemoteDescription(answer))
+	<-webrtc.GatheringCompletePromise(receiverPC)
+	require.NoError(t, senderPC.SetRemoteDescription(*receiverPC.LocalDescription()))
 
 	mu.Lock()
 	senderRemoteSet = true
@@ -106,16 +122,6 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for receiver DataChannel")
 	}
-
-	senderOpen := make(chan struct{})
-	senderDC.OnOpen(func() {
-		close(senderOpen)
-	})
-
-	receiverOpen := make(chan struct{})
-	receiverDC.OnOpen(func() {
-		close(receiverOpen)
-	})
 
 	select {
 	case <-senderOpen:
@@ -137,27 +143,48 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 	var senderMu sync.Mutex
 	var activeCancel context.CancelFunc
 	var activeDone chan struct{}
+	var senderWg sync.WaitGroup
+	var stopped bool
 
-	stopSender := func() {
+	var dcSendMu sync.Mutex
+	sendText := func(ctx context.Context, s string) error {
+		dcSendMu.Lock()
+		defer dcSendMu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return dc.SendText(s)
+	}
+	sendBytes := func(ctx context.Context, b []byte) error {
+		dcSendMu.Lock()
+		defer dcSendMu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return dc.Send(b)
+	}
+
+	cancelActive := func(markStopped bool) {
 		senderMu.Lock()
+		if markStopped {
+			stopped = true
+		}
+		dcSendMu.Lock()
 		if activeCancel != nil {
 			activeCancel()
 			activeCancel = nil
 		}
-		done := activeDone
+		dcSendMu.Unlock()
 		senderMu.Unlock()
-		if done != nil {
-			<-done
-		}
+	}
+
+	stopSender := func() {
+		cancelActive(true)
+		senderWg.Wait()
 	}
 
 	dc.OnClose(func() {
-		senderMu.Lock()
-		if activeCancel != nil {
-			activeCancel()
-			activeCancel = nil
-		}
-		senderMu.Unlock()
+		cancelActive(false)
 	})
 
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -173,30 +200,51 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 			}
 
 			senderMu.Lock()
-			if activeCancel != nil {
-				activeCancel()
+			if stopped {
+				senderMu.Unlock()
+				return
 			}
+			dcSendMu.Lock()
+			prevCancel := activeCancel
 			prevDone := activeDone
+			if prevCancel != nil {
+				prevCancel()
+				activeCancel = nil
+			}
+			dcSendMu.Unlock()
+			if prevDone != nil {
+				<-prevDone
+			}
+
+			if stopped {
+				senderMu.Unlock()
+				return
+			}
+
 			transferCtx, cancel := context.WithCancel(context.Background())
-			doneCh := make(chan struct{})
+			done := make(chan struct{})
+			dcSendMu.Lock()
 			activeCancel = cancel
-			activeDone = doneCh
+			activeDone = done
+			dcSendMu.Unlock()
+			senderWg.Add(1)
 			senderMu.Unlock()
 
-			go func(ctx context.Context, waitPrev <-chan struct{}, done chan<- struct{}) {
-				defer close(done)
-				if activeSendersCount != nil {
-					atomic.AddInt32(activeSendersCount, 1)
-					defer atomic.AddInt32(activeSendersCount, -1)
-				}
-				if waitPrev != nil {
-					<-waitPrev
-				}
+			go func(ctx context.Context, reqOffset int64) {
+				defer func() {
+					close(done)
+					senderWg.Done()
+				}()
 
 				select {
 				case <-ctx.Done():
 					return
 				default:
+				}
+
+				if activeSendersCount != nil {
+					atomic.AddInt32(activeSendersCount, 1)
+					defer atomic.AddInt32(activeSendersCount, -1)
 				}
 
 				file, err := os.Open(filePath)
@@ -205,8 +253,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 				defer file.Close()
 
-				if offset > 0 {
-					_, err = file.Seek(offset, io.SeekStart)
+				if reqOffset > 0 {
+					_, err = file.Seek(reqOffset, io.SeekStart)
 					if err != nil {
 						return
 					}
@@ -219,7 +267,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 
 				metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
-				if errSend := dc.SendText(metaHeader); errSend != nil {
+				if errSend := sendText(ctx, metaHeader); errSend != nil {
 					return
 				}
 
@@ -233,7 +281,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				})
 
 				buffer := make([]byte, 64*1000) // 64KB chunk size
-				totalSent := offset
+				totalSent := reqOffset
 
 				for {
 					select {
@@ -268,7 +316,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 						}
 						chunkCopy := make([]byte, n)
 						copy(chunkCopy, buffer[:n])
-						errSend := dc.Send(chunkCopy)
+						errSend := sendBytes(ctx, chunkCopy)
 						if errSend != nil {
 							return
 						}
@@ -278,7 +326,6 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 						break
 					}
 				}
-
 				_ = file.Close()
 
 				dc.SetBufferedAmountLowThreshold(0)
@@ -291,14 +338,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 					}
 				}
 
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-
-				dc.SendText("EOF")
-			}(transferCtx, prevDone, doneCh)
+				_ = sendText(ctx, "EOF")
+			}(transferCtx, offset)
 		}
 	})
 
@@ -308,7 +349,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	tempDir := t.TempDir()
 	testFile := filepath.Join(tempDir, "large_test.bin")
-	fileData := make([]byte, 500*1024) // 500KB test data
+	fileData := make([]byte, 2*1024*1024) // 2MB test data
 	for i := range fileData {
 		fileData[i] = byte(i % 256)
 	}
