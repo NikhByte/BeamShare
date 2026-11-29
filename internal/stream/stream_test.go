@@ -89,9 +89,19 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		},
 	}
 
-	// Trigger first stream, then immediately override with duplicate OFFSET frame
+	// Hold initial stream in backpressure after META so it is deterministically active when overridden
+	dc.SetBufferedAmount(2 * 1024 * 1024)
+
+	// Trigger first stream, wait until it enters active state, then override with duplicate OFFSET frame
 	mgr.StartStream(context.Background(), dc, opts1)
+	require.Eventually(t, func() bool {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.sentTexts) >= 1
+	}, 2*time.Second, 5*time.Millisecond)
+
 	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
 
 	// Wait for transfer to finish
 	require.Eventually(t, func() bool {

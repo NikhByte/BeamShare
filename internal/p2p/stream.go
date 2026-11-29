@@ -78,6 +78,7 @@ func WithPollInterval(d time.Duration) StreamOption {
 type StreamSender struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // NewStreamSender creates a new thread-safe StreamSender instance.
@@ -88,10 +89,14 @@ func NewStreamSender() *StreamSender {
 // Stop cancels any active stream context.
 func (s *StreamSender) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
+	}
+	done := s.done
+	s.mu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 
@@ -112,12 +117,23 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	if s.cancel != nil {
 		s.cancel()
 	}
+	prevDone := s.done
+	done := make(chan struct{})
+	s.done = done
 	ctx, cancel := context.WithCancel(parentCtx)
 	s.cancel = cancel
 	s.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		defer cancel()
+
+		if prevDone != nil {
+			<-prevDone
+		}
+		if ctx.Err() != nil {
+			return
+		}
 
 		if dc == nil {
 			if options.OnError != nil {
@@ -176,6 +192,9 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 
 			n, readErr := file.Read(readBuf)
 			if n > 0 {
+				if ctx.Err() != nil {
+					return
+				}
 				// Per-chunk buffer isolation: allocate independent chunk slice for every read
 				chunk := make([]byte, n)
 				copy(chunk, readBuf[:n])
@@ -230,6 +249,9 @@ func WaitBufferedAmountWithInterval(ctx context.Context, dc DataChannel, targetT
 	if dc == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dc.BufferedAmount() <= targetThreshold {
 		return nil
 	}
@@ -258,10 +280,16 @@ func WaitBufferedAmountWithInterval(ctx context.Context, dc DataChannel, targetT
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-lowChan:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() <= targetThreshold {
 				return nil
 			}
 		case <-ticker.C:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() <= targetThreshold {
 				return nil
 			}
@@ -280,6 +308,9 @@ func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Du
 	if dc == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dc.BufferedAmount() == 0 {
 		return dc.SendText("EOF")
 	}
@@ -293,6 +324,9 @@ func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Du
 		}
 	})
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dc.BufferedAmount() == 0 {
 		return dc.SendText("EOF")
 	}
@@ -308,10 +342,16 @@ func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Du
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-lowChan:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() == 0 {
 				return dc.SendText("EOF")
 			}
 		case <-ticker.C:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() == 0 {
 				return dc.SendText("EOF")
 			}

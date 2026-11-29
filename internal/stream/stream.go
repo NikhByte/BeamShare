@@ -20,6 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
+	done       chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -48,6 +49,9 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 	}
+	prevDone := m.done
+	done := make(chan struct{})
+	m.done = done
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -57,7 +61,17 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	m.cancelFunc = cancel
 	m.mu.Unlock()
 
-	go m.runWorker(ctx, dc, opts)
+	go func() {
+		defer close(done)
+		defer cancel()
+		if prevDone != nil {
+			<-prevDone
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		m.runWorker(ctx, dc, opts)
+	}()
 }
 
 func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
@@ -140,6 +154,9 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 
 		n, errRead := file.Read(readBuf)
 		if n > 0 {
+			if ctx.Err() != nil {
+				return
+			}
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
 			chunk := make([]byte, n)
@@ -201,9 +218,13 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 // Stop cancels any currently active streaming worker.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 		m.cancelFunc = nil
+	}
+	done := m.done
+	m.mu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
