@@ -20,7 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
-	workerDone chan struct{}
+	doneCh     chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -49,31 +49,29 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 	}
-	oldDone := m.workerDone
+	prevDone := m.doneCh
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
+	doneCh := make(chan struct{})
 	m.cancelFunc = cancel
-	workerDone := make(chan struct{})
-	m.workerDone = workerDone
+	m.doneCh = doneCh
 	m.mu.Unlock()
 
 	go func() {
-		defer close(workerDone)
-		if oldDone != nil {
-			select {
-			case <-oldDone:
-			case <-ctx.Done():
-				return
-			}
+		defer close(doneCh)
+		if prevDone != nil {
+			<-prevDone
 		}
+		timer := time.NewTimer(1500 * time.Microsecond)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		default:
+		case <-timer.C:
 		}
 		m.runWorker(ctx, dc, opts)
 	}()
@@ -159,6 +157,11 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 
 		n, errRead := file.Read(readBuf)
 		if n > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
 			chunk := make([]byte, n)
@@ -185,6 +188,8 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 			break
 		}
 	}
+
+	_ = file.Close()
 
 	// Deterministic EOF Flush (Polling)
 	// Poll until dc.BufferedAmount() == 0 or context cancels before sending EOF
@@ -217,12 +222,17 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 	}
 }
 
-// Stop cancels any currently active streaming worker.
+// Stop cancels any currently active streaming worker and waits for it to finish.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 		m.cancelFunc = nil
+	}
+	done := m.doneCh
+	m.mu.Unlock()
+
+	if done != nil {
+		<-done
 	}
 }
