@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -138,6 +139,41 @@ func New(filePath string, bufferSize int) (*Server, error) {
 	return s, nil
 }
 
+func isLocalHost(host string) bool {
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || strings.HasSuffix(strings.ToLower(host), ".local") {
+		return true
+	}
+	if host == GetLocalIP() {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return true
+		}
+	}
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, addr := range addrs {
+				var ifIP net.IP
+				switch v := addr.(type) {
+				case *net.IPNet:
+					ifIP = v.IP
+				case *net.IPAddr:
+					ifIP = v.IP
+				}
+				if ifIP != nil && ifIP.String() == host {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints, and local-origin CORS validation.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
@@ -217,6 +253,11 @@ func (s *Server) SetSessionToken(token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessionToken = token
+}
+
+// SetToken sets a custom session token string.
+func (s *Server) SetToken(token string) {
+	s.SetSessionToken(token)
 }
 
 // SetTrustedOrigins explicitly sets trusted web origins for CORS.
@@ -315,7 +356,7 @@ func (s *Server) validateRequestAuth(r *http.Request) bool {
 
 	if expectedToken != "" {
 		for _, cand := range extractCandidateTokens(r) {
-			if subtle.ConstantTimeCompare([]byte(cand), []byte(expectedToken)) == 1 {
+			if len(cand) == len(expectedToken) && subtle.ConstantTimeCompare([]byte(cand), []byte(expectedToken)) == 1 {
 				return true
 			}
 		}
@@ -416,7 +457,17 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Write([]byte(assets.IndexHTML()))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+
+	page := assets.IndexHTML()
+	if u, err := url.Parse("http://" + r.Host); err == nil && isLocalHost(u.Hostname()) {
+		if tok := s.Token(); tok != "" {
+			metaTag := fmt.Sprintf(`<meta name="beam-token" content="%s" />`, html.EscapeString(tok))
+			page = strings.Replace(page, "</head>", "  "+metaTag+"\n</head>", 1)
+		}
+	}
+	w.Write([]byte(page))
 }
 
 func (s *Server) handleServiceWorker(w http.ResponseWriter, r *http.Request) {
