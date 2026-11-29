@@ -1281,6 +1281,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		sess = s.getSession(r.URL.Query().Get("session")) // try session param just in case
 		if sess == nil {
+			w.Header().Set("Connection", "close")
 			http.Error(w, "not found", 404)
 			return
 		}
@@ -1306,6 +1307,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			sess.mu.Lock()
 			if sess.closed {
 				sess.mu.Unlock()
+				w.Header().Set("Connection", "close")
 				http.Error(w, "session closed", http.StatusGone)
 				return
 			}
@@ -1367,7 +1369,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			if uploadErr != nil {
 				pw.CloseWithError(uploadErr)
 				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
-				part.Close()
+				// Do not call part.Close() here: (*multipart.Part).Close drains the remaining
+				// request stream via io.Copy(io.Discard, part), which deadlocks against stalled
+				// or still-streaming upload clients when a session expires or cancels mid-upload.
+				w.Header().Set("Connection", "close")
 				http.Error(w, fmt.Sprintf("upload failed: %v", uploadErr), http.StatusInternalServerError)
 				return
 			}
@@ -1375,6 +1380,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			part.Close()
 
 			if r.Context().Err() != nil {
+				w.Header().Set("Connection", "close")
 				http.Error(w, r.Context().Err().Error(), http.StatusInternalServerError)
 				return
 			}

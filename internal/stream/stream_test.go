@@ -27,6 +27,9 @@ type mockDataChannel struct {
 func (m *mockDataChannel) SendText(text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(text) >= 5 && text[:5] == "META:" {
+		m.sentChunks = nil
+	}
 	m.sentTexts = append(m.sentTexts, text)
 	return nil
 }
@@ -66,31 +69,54 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
+	firstChunkSent := make(chan struct{}, 1)
+	dc.sendHook = func(data []byte) {
+		dc.bufferedAmount = 2 * 1024 * 1024
+		select {
+		case firstChunkSent <- struct{}{}:
+		default:
+		}
+	}
+
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	var completedCount int32
 	opts1 := StreamOptions{
-		FilePath: filePath,
-		FileName: "test_large.dat",
-		FileSize: int64(len(fileData)),
-		Offset:   0,
+		FilePath:     filePath,
+		FileName:     "test_large.dat",
+		FileSize:     int64(len(fileData)),
+		Offset:       0,
+		PollInterval: 2 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
 			atomic.AddInt32(&completedCount, 1)
 		},
 	}
 
 	opts2 := StreamOptions{
-		FilePath: filePath,
-		FileName: "test_large.dat",
-		FileSize: int64(len(fileData)),
-		Offset:   250 * 1024,
+		FilePath:     filePath,
+		FileName:     "test_large.dat",
+		FileSize:     int64(len(fileData)),
+		Offset:       250 * 1024,
+		PollInterval: 2 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
 			atomic.AddInt32(&completedCount, 1)
 		},
 	}
 
-	// Trigger first stream, then immediately override with duplicate OFFSET frame
+	// Trigger first stream, wait until it is mid-flight, then override with duplicate OFFSET frame
 	mgr.StartStream(context.Background(), dc, opts1)
+	select {
+	case <-firstChunkSent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first stream to start")
+	}
+
+	dc.mu.Lock()
+	dc.sendHook = nil
+	dc.bufferedAmount = 0
+	dc.mu.Unlock()
+
 	mgr.StartStream(context.Background(), dc, opts2)
 
 	// Wait for transfer to finish
@@ -138,6 +164,7 @@ func TestStreamManager_ImmutableChunkAllocation(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	done := make(chan struct{})
 	opts := StreamOptions{
@@ -197,6 +224,7 @@ func TestStreamManager_PollingBackpressure(t *testing.T) {
 	dc.SetBufferedAmount(1500 * 1024)
 
 	mgr := NewManager()
+	defer mgr.Stop()
 	done := make(chan struct{})
 
 	opts := StreamOptions{
@@ -269,6 +297,11 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	}
 
 	mgr.StartStream(context.Background(), dc, opts)
+	defer mgr.Stop()
+
+	require.Eventually(t, func() bool {
+		return dc.BufferedAmount() == 500*1024
+	}, 2*time.Second, 2*time.Millisecond)
 
 	// Wait 50ms while bufferedAmount is 500KB
 	time.Sleep(50 * time.Millisecond)

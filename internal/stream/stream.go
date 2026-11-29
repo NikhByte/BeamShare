@@ -20,6 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
+	done       chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -44,23 +45,36 @@ type StreamOptions struct {
 
 // StartStream cancels any active worker goroutine and starts a new worker streaming from the requested offset.
 func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts StreamOptions) {
-	m.mu.Lock()
-	if m.cancelFunc != nil {
-		m.cancelFunc()
-	}
-
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 
+	m.mu.Lock()
+	if m.cancelFunc != nil {
+		m.cancelFunc()
+	}
+	prevDone := m.done
+	myDone := make(chan struct{})
+	m.done = myDone
 	ctx, cancel := context.WithCancel(parentCtx)
 	m.cancelFunc = cancel
 	m.mu.Unlock()
 
-	go m.runWorker(ctx, dc, opts)
+	go func() {
+		defer close(myDone)
+		defer cancel()
+		if prevDone != nil {
+			<-prevDone
+		}
+		m.runWorker(ctx, dc, opts)
+	}()
 }
 
 func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
+	if ctx.Err() != nil {
+		return
+	}
+
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = 64 * 1024
 	}
@@ -126,8 +140,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 				select {
 				case <-ctx.Done():
 					return
-				default:
-					time.Sleep(opts.PollInterval)
+				case <-time.After(opts.PollInterval):
 				}
 			}
 		}
@@ -140,6 +153,10 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 
 		n, errRead := file.Read(readBuf)
 		if n > 0 {
+			if ctx.Err() != nil {
+				return
+			}
+
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
 			chunk := make([]byte, n)
@@ -166,6 +183,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 			break
 		}
 	}
+	_ = file.Close()
 
 	// Deterministic EOF Flush (Polling)
 	// Poll until dc.BufferedAmount() == 0 or context cancels before sending EOF
@@ -173,8 +191,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			time.Sleep(opts.PollInterval)
+		case <-time.After(opts.PollInterval):
 		}
 	}
 
@@ -198,12 +215,16 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 	}
 }
 
-// Stop cancels any currently active streaming worker.
+// Stop cancels any currently active streaming worker and waits for workers to exit.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 		m.cancelFunc = nil
+	}
+	done := m.done
+	m.mu.Unlock()
+	if done != nil {
+		<-done
 	}
 }

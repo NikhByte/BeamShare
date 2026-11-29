@@ -468,14 +468,18 @@ func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
 	require.NoError(t, err)
 	writer.Close()
 
-	// Receiver goroutine to pull the new file
+	// Receiver goroutine to pull the new file once handleUpload replaces prOld
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		sess.mu.Lock()
-		prNew := sess.UploadPipeR
-		sess.mu.Unlock()
-		if prNew != nil {
-			io.ReadAll(prNew)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sess.mu.Lock()
+			prNew := sess.UploadPipeR
+			sess.mu.Unlock()
+			if prNew != nil && prNew != prOld {
+				io.ReadAll(prNew)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 
@@ -499,7 +503,7 @@ func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
 }
 
 func TestServer_HandleUpload_SessionExpirationMidTransfer(t *testing.T) {
-	srv := NewServerWithConfig(50*time.Millisecond, 10*time.Millisecond)
+	srv := NewServerWithConfig(10*time.Second, 10*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
@@ -524,6 +528,23 @@ func TestServer_HandleUpload_SessionExpirationMidTransfer(t *testing.T) {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	// Expire session as soon as upload pipe is active mid-transfer so sweeper evicts it
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sess.mu.Lock()
+			ready := sess.UploadPipeR != nil
+			if ready {
+				sess.expiresAt = time.Now().Add(-1 * time.Millisecond)
+			}
+			sess.mu.Unlock()
+			if ready {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 
@@ -643,6 +664,13 @@ func TestServer_HandlePull_ClientDisconnectContextCleanup(t *testing.T) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/relay/pull?session="+sess.ID, nil)
 	require.NoError(t, err)
 
+	pullStarted := make(chan struct{})
+	go func() {
+		if _, errWrite := pw.Write([]byte("x")); errWrite == nil {
+			close(pullStarted)
+		}
+	}()
+
 	pullErrCh := make(chan error, 1)
 	go func() {
 		resp, err := http.DefaultClient.Do(req)
@@ -650,12 +678,16 @@ func TestServer_HandlePull_ClientDisconnectContextCleanup(t *testing.T) {
 			pullErrCh <- err
 			return
 		}
-		defer resp.Body.Close()
 		_, errRead := io.ReadAll(resp.Body)
+		resp.Body.Close()
 		pullErrCh <- errRead
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-pullStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Timed out waiting for pull stream to start")
+	}
 
 	// Cancel pull request context
 	cancel()
@@ -751,11 +783,7 @@ func TestServer_SessionExpirationUnblocksBlockedUpload(t *testing.T) {
 	sess.mu.Unlock()
 
 	srv.SweepExpiredSessions()
-
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		reqW.CloseWithError(fmt.Errorf("client cleanup"))
-	}()
+	defer reqW.CloseWithError(fmt.Errorf("client cleanup"))
 
 	select {
 	case resp := <-respChan:

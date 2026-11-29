@@ -78,6 +78,7 @@ func WithPollInterval(d time.Duration) StreamOption {
 type StreamSender struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // NewStreamSender creates a new thread-safe StreamSender instance.
@@ -85,13 +86,17 @@ func NewStreamSender() *StreamSender {
 	return &StreamSender{}
 }
 
-// Stop cancels any active stream context.
+// Stop cancels any active stream context and waits for in-flight workers to finish.
 func (s *StreamSender) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
+	}
+	done := s.done
+	s.mu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 
@@ -112,12 +117,24 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	if s.cancel != nil {
 		s.cancel()
 	}
+	prevDone := s.done
+	myDone := make(chan struct{})
+	s.done = myDone
 	ctx, cancel := context.WithCancel(parentCtx)
 	s.cancel = cancel
 	s.mu.Unlock()
 
 	go func() {
+		defer close(myDone)
 		defer cancel()
+
+		if prevDone != nil {
+			<-prevDone
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
 
 		if dc == nil {
 			if options.OnError != nil {
@@ -142,6 +159,10 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				}
 				return
 			}
+		}
+
+		if ctx.Err() != nil {
+			return
 		}
 
 		// Send META header
@@ -174,8 +195,16 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				}
 			}
 
+			if ctx.Err() != nil {
+				return
+			}
+
 			n, readErr := file.Read(readBuf)
 			if n > 0 {
+				if ctx.Err() != nil {
+					return
+				}
+
 				// Per-chunk buffer isolation: allocate independent chunk slice for every read
 				chunk := make([]byte, n)
 				copy(chunk, readBuf[:n])
@@ -203,6 +232,7 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				return
 			}
 		}
+		_ = file.Close()
 
 		// Flush buffer and send EOF
 		if err := FlushWithInterval(ctx, dc, options.PollInterval); err != nil {
