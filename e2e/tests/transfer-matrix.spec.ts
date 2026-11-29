@@ -220,8 +220,9 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // Abort WebRTC signaling API requests to simulate WebRTC connection failure
       await page.route('**/api/signal/**', (route) => route.abort());
 
-      const sep = parsed.localURL.includes('?') ? '&' : '/?';
-      const fallbackURL = `${parsed.localURL}${sep}mode=webrtc`;
+      const url = new URL(parsed.localURL);
+      url.searchParams.set('mode', 'webrtc');
+      const fallbackURL = url.toString();
 
       await page.goto(fallbackURL);
 

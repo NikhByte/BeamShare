@@ -177,6 +177,8 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 	// Answer endpoint — receiver POSTs its SDP answer here.
 	mux.HandleFunc("/api/signal/answer", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Beam-Token")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
