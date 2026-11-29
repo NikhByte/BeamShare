@@ -247,7 +247,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				senderDone = doneCh
 				senderMu.Unlock()
 
-				go func(ctx context.Context, offset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
+				go func(ctx context.Context, reqOffset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
 					defer close(done)
 					if waitPrev != nil {
 						<-waitPrev
@@ -261,8 +261,8 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 					defer file.Close()
 
-					if offset > 0 {
-						_, err = file.Seek(offset, io.SeekStart)
+					if reqOffset > 0 {
+						_, err = file.Seek(reqOffset, io.SeekStart)
 						if err != nil {
 							return
 						}
@@ -287,7 +287,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					})
 
 					buffer := make([]byte, 32*1024)
-					totalSent := offset
+					totalSent := reqOffset
 
 					for {
 						select {
@@ -615,15 +615,28 @@ func TestWebRTC_SenderDeduplicationAndChecksum(t *testing.T) {
 	}
 	defer senderSession.Close()
 
+	mainCtx, mainCancel := context.WithCancel(context.Background())
+	var (
+		senderMu     sync.Mutex
+		cancelSender context.CancelFunc
+		senderDone   chan struct{}
+	)
+	defer func() {
+		mainCancel()
+		senderMu.Lock()
+		done := senderDone
+		senderMu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}()
+
 	// Attach data channel handler (mirroring cmd/beam/main.go logic)
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
-		var (
-			senderMu     sync.Mutex
-			cancelSender context.CancelFunc
-			senderDone   chan struct{}
-		)
+		pauseCtrl := newPauseController()
 
 		dc.OnClose(func() {
+			pauseCtrl.Close()
 			senderMu.Lock()
 			if cancelSender != nil {
 				cancelSender()
@@ -643,127 +656,29 @@ func TestWebRTC_SenderDeduplicationAndChecksum(t *testing.T) {
 					}
 
 					senderMu.Lock()
-					if cancelSender != nil {
-						cancelSender()
-					}
+					prevCancel := cancelSender
 					prevDone := senderDone
-					senderDone = make(chan struct{})
-					ctx, cancel := context.WithCancel(context.Background())
+					ctx, cancel := context.WithCancel(mainCtx)
+					currDone := make(chan struct{})
 					cancelSender = cancel
-					currDone := senderDone
+					senderDone = currDone
 					senderMu.Unlock()
 
-					go func(ctx context.Context, offset int64, prevDone <-chan struct{}, currDone chan struct{}) {
+					if prevCancel != nil {
+						prevCancel()
+						pauseCtrl.Resume()
+					}
+
+					go func(ctx context.Context, reqOffset int64, prevDone <-chan struct{}, currDone chan struct{}) {
 						defer close(currDone)
+						defer cancel()
 						if prevDone != nil {
 							<-prevDone
 						}
-						select {
-						case <-ctx.Done():
-							return
-						default:
-						}
-
-						file, err := os.Open(filePath)
-						if err != nil {
+						if ctx.Err() != nil {
 							return
 						}
-						defer file.Close()
-
-						if offset > 0 {
-							_, err = file.Seek(offset, io.SeekStart)
-							if err != nil {
-								return
-							}
-						}
-
-						select {
-						case <-ctx.Done():
-							return
-						default:
-						}
-
-						metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
-						if errSend := dc.SendText(metaHeader); errSend != nil {
-							return
-						}
-
-						bufferedAmountLowChan := make(chan struct{}, 1)
-						dc.SetBufferedAmountLowThreshold(512 * 1024)
-						dc.OnBufferedAmountLow(func() {
-							select {
-							case bufferedAmountLowChan <- struct{}{}:
-							default:
-							}
-						})
-
-						readBuf := make([]byte, 32*1024)
-						totalSent := offset
-
-						for {
-							select {
-							case <-ctx.Done():
-								return
-							default:
-							}
-
-							select {
-							case <-bufferedAmountLowChan:
-							default:
-							}
-
-							for dc.BufferedAmount() > 1024*1024 {
-								select {
-								case <-ctx.Done():
-									return
-								case <-bufferedAmountLowChan:
-								case <-time.After(50 * time.Millisecond):
-								}
-							}
-
-							n, readErr := file.Read(readBuf)
-							if n > 0 {
-								select {
-								case <-ctx.Done():
-									return
-								default:
-								}
-								chunk := make([]byte, n)
-								copy(chunk, readBuf[:n])
-								errSend := dc.Send(chunk)
-								if errSend != nil {
-									return
-								}
-								totalSent += int64(n)
-							}
-							if readErr != nil {
-								break
-							}
-						}
-
-						dc.SetBufferedAmountLowThreshold(0)
-						eofTimeout := time.After(5 * time.Second)
-						for dc.BufferedAmount() > 0 {
-							select {
-							case <-ctx.Done():
-								return
-							case <-eofTimeout:
-								break
-							case <-bufferedAmountLowChan:
-							case <-time.After(50 * time.Millisecond):
-							}
-							if dc.BufferedAmount() == 0 {
-								break
-							}
-						}
-
-						select {
-						case <-ctx.Done():
-							return
-						default:
-						}
-
-						_ = dc.SendText("EOF")
+						_ = streamFile(ctx, dc, filePath, fileName, fileSize, reqOffset, pauseCtrl)
 					}(ctx, offset, prevDone, currDone)
 				}
 			}
@@ -800,6 +715,11 @@ func TestWebRTC_SenderDeduplicationAndChecksum(t *testing.T) {
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 			rxMu.Lock()
 			defer rxMu.Unlock()
+			select {
+			case <-eofChan:
+				return
+			default:
+			}
 			if msg.IsString {
 				str := string(msg.Data)
 				if strings.HasPrefix(str, "META:") {
@@ -807,11 +727,7 @@ func TestWebRTC_SenderDeduplicationAndChecksum(t *testing.T) {
 					// Clear buffer on new META signal
 					receivedBuf.Reset()
 				} else if str == "EOF" {
-					select {
-					case <-eofChan:
-					default:
-						close(eofChan)
-					}
+					close(eofChan)
 				}
 			} else {
 				receivedBuf.Write(msg.Data)
@@ -907,6 +823,305 @@ func TestWebRTC_SenderDeduplicationAndChecksum(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for P2P WebRTC transfer EOF")
+	}
+}
+
+type mockDataChannel struct {
+	mu                  sync.Mutex
+	sentChunks          [][]byte
+	sentTexts           []string
+	bufferedAmount      uint64
+	bufferedThreshold   uint64
+	onBufferedAmountLow func()
+}
+
+func newMockDataChannel() *mockDataChannel {
+	return &mockDataChannel{
+		sentChunks: make([][]byte, 0),
+		sentTexts:  make([]string, 0),
+	}
+}
+
+func (m *mockDataChannel) Send(data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sentChunks = append(m.sentChunks, data)
+	return nil
+}
+
+func (m *mockDataChannel) SendText(text string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sentTexts = append(m.sentTexts, text)
+	return nil
+}
+
+func (m *mockDataChannel) BufferedAmount() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.bufferedAmount
+}
+
+func (m *mockDataChannel) SetBufferedAmountLowThreshold(th uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.bufferedThreshold = th
+}
+
+func (m *mockDataChannel) OnBufferedAmountLow(f func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onBufferedAmountLow = f
+}
+
+func (m *mockDataChannel) setBufferedAmount(amt uint64) {
+	m.mu.Lock()
+	m.bufferedAmount = amt
+	cb := m.onBufferedAmountLow
+	th := m.bufferedThreshold
+	m.mu.Unlock()
+
+	if amt <= th && cb != nil {
+		cb()
+	}
+}
+
+func TestStreamFile_IndependentBufferSlices(t *testing.T) {
+	// Create a temporary file with 150KB of test data (spanning multiple chunks)
+	tmpFile, err := os.CreateTemp("", "beam_test_*.bin")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	content := make([]byte, 150*1024)
+	for i := range content {
+		content[i] = byte(i % 251)
+	}
+	if _, err := tmpFile.Write(content); err != nil {
+		t.Fatalf("failed to write temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	mockDC := newMockDataChannel()
+	ctx := context.Background()
+
+	err = streamFile(ctx, mockDC, tmpFile.Name(), "test.bin", int64(len(content)), 0)
+	if err != nil {
+		t.Fatalf("streamFile failed: %v", err)
+	}
+
+	mockDC.mu.Lock()
+	defer mockDC.mu.Unlock()
+
+	if len(mockDC.sentChunks) == 0 {
+		t.Fatalf("expected sent chunks, got none")
+	}
+
+	// Verify each chunk slice points to distinct memory (independent buffer slices)
+	pointers := make(map[*byte]bool)
+	reconstructed := make([]byte, 0, len(content))
+	for _, chunk := range mockDC.sentChunks {
+		if len(chunk) == 0 {
+			continue
+		}
+		ptr := &chunk[0]
+		if pointers[ptr] {
+			t.Fatalf("found duplicate slice pointer %p; chunk buffers were reused instead of independent allocations", ptr)
+		}
+		pointers[ptr] = true
+		reconstructed = append(reconstructed, chunk...)
+	}
+
+	if !reflect.DeepEqual(reconstructed, content) {
+		t.Fatalf("reconstructed content does not match original content")
+	}
+
+	if len(mockDC.sentTexts) == 0 || mockDC.sentTexts[len(mockDC.sentTexts)-1] != "EOF" {
+		t.Fatalf("expected final text to be EOF, got %v", mockDC.sentTexts)
+	}
+}
+
+func TestStreamFile_HybridBackpressure(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "beam_bp_*.bin")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	content := make([]byte, 200*1024)
+	tmpFile.Write(content)
+	tmpFile.Close()
+
+	mockDC := newMockDataChannel()
+	// Set initial buffered amount > 1MB (1.5MB)
+	mockDC.setBufferedAmount(1500 * 1024)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	doneChan := make(chan error, 1)
+	go func() {
+		doneChan <- streamFile(ctx, mockDC, tmpFile.Name(), "bp.bin", int64(len(content)), 0)
+	}()
+
+	// Verify that sender is paused while buffer > 1MB
+	time.Sleep(100 * time.Millisecond)
+	mockDC.mu.Lock()
+	sentCountBefore := len(mockDC.sentChunks)
+	mockDC.mu.Unlock()
+
+	if sentCountBefore > 0 {
+		t.Fatalf("expected 0 chunks sent while backpressure is active (>1MB), got %d", sentCountBefore)
+	}
+
+	// Drain buffer below 512KB (256KB) and then to 0
+	mockDC.setBufferedAmount(256 * 1024)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		mockDC.setBufferedAmount(0)
+	}()
+
+	select {
+	case err := <-doneChan:
+		if err != nil {
+			t.Fatalf("streamFile returned error after backpressure release: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("streamFile timed out waiting for backpressure resume")
+	}
+
+	mockDC.mu.Lock()
+	defer mockDC.mu.Unlock()
+	if len(mockDC.sentChunks) == 0 {
+		t.Fatalf("expected chunks to be sent after buffer drained")
+	}
+}
+
+func TestStreamFile_ContextCancellationOnDuplicateOffset(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "beam_cancel_*.bin")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	content := make([]byte, 200*1024)
+	tmpFile.Write(content)
+	tmpFile.Close()
+
+	mockDC := newMockDataChannel()
+	// Pause stream using high buffer amount
+	mockDC.setBufferedAmount(2 * 1024 * 1024)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+
+	errChan1 := make(chan error, 1)
+	go func() {
+		errChan1 <- streamFile(ctx1, mockDC, tmpFile.Name(), "cancel.bin", int64(len(content)), 0)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	// Duplicate OFFSET signal arrives: cancel routine 1
+	cancel1()
+
+	select {
+	case err1 := <-errChan1:
+		if err1 == nil {
+			t.Fatalf("expected canceled context error from routine 1, got nil")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("routine 1 failed to terminate after context cancellation")
+	}
+
+	// Routine 2 starts after duplicate OFFSET
+	mockDC.setBufferedAmount(0)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	err2 := streamFile(ctx2, mockDC, tmpFile.Name(), "cancel.bin", int64(len(content)), 0)
+	if err2 != nil {
+		t.Fatalf("routine 2 streamFile failed: %v", err2)
+	}
+
+	mockDC.mu.Lock()
+	defer mockDC.mu.Unlock()
+
+	// Verify only 1 EOF token was sent across both routines
+	eofCount := 0
+	for _, text := range mockDC.sentTexts {
+		if text == "EOF" {
+			eofCount++
+		}
+	}
+	if eofCount != 1 {
+		t.Fatalf("expected exactly 1 EOF token sent, got %d", eofCount)
+	}
+}
+
+func TestStreamFile_SafeEOFFlush_ZeroBuffer(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "beam_eof_*.bin")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	content := []byte("small file payload")
+	tmpFile.Write(content)
+	tmpFile.Close()
+
+	mockDC := newMockDataChannel()
+	mockDC.setBufferedAmount(0)
+
+	start := time.Now()
+	err = streamFile(context.Background(), mockDC, tmpFile.Name(), "eof.bin", int64(len(content)), 0)
+	if err != nil {
+		t.Fatalf("streamFile failed: %v", err)
+	}
+
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("zero-buffer EOF flush took unexpectedly long")
+	}
+
+	mockDC.mu.Lock()
+	defer mockDC.mu.Unlock()
+
+	if len(mockDC.sentTexts) == 0 || mockDC.sentTexts[len(mockDC.sentTexts)-1] != "EOF" {
+		t.Fatalf("expected EOF sent, got %v", mockDC.sentTexts)
+	}
+}
+
+func TestStreamFile_SafeEOFFlush_NonZeroBufferTimeout(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "beam_eoftout_*.bin")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	content := []byte("timeout test payload")
+	tmpFile.Write(content)
+	tmpFile.Close()
+
+	mockDC := newMockDataChannel()
+	// Keep buffered amount at 100 bytes continuously (never drains to 0)
+	mockDC.setBufferedAmount(100)
+
+	start := time.Now()
+	err = streamFile(context.Background(), mockDC, tmpFile.Name(), "timeout.bin", int64(len(content)), 0)
+	if err != nil {
+		t.Fatalf("streamFile failed: %v", err)
+	}
+
+	elapsed := time.Since(start)
+	// Bounded flush timeout is 5s, so it should take ~5s and not hang indefinitely
+	if elapsed < 4500*time.Millisecond || elapsed > 8*time.Second {
+		t.Fatalf("expected bounded timeout flush ~5s, took %v", elapsed)
+	}
+
+	mockDC.mu.Lock()
+	defer mockDC.mu.Unlock()
+
+	if len(mockDC.sentTexts) == 0 || mockDC.sentTexts[len(mockDC.sentTexts)-1] != "EOF" {
+		t.Fatalf("expected EOF sent after bounded timeout, got %v", mockDC.sentTexts)
 	}
 }
 
