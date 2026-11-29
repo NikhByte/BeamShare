@@ -215,9 +215,7 @@ export function startBeamSender(options: {
           } else {
             const sdpMatch = output.match(/sdp=([^&\s#]+)/);
             if (sdpMatch) {
-              webrtcURL = localURL.includes('?') 
-                ? `${localURL}&mode=webrtc&sdp=${sdpMatch[1]}` 
-                : `${localURL}/?mode=webrtc&sdp=${sdpMatch[1]}`;
+              webrtcURL = localURL.includes('?') ? `${localURL}&mode=webrtc&sdp=${sdpMatch[1]}` : `${localURL}/?mode=webrtc&sdp=${sdpMatch[1]}`;
             }
           }
 

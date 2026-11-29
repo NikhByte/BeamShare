@@ -136,6 +136,8 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
 
+      await waitForServiceWorkerReady(page);
+
       // Click Download File button with concurrent download event listener
       const [download] = await Promise.all([
         page.waitForEvent('download', { timeout: 30000 }),
@@ -218,9 +220,9 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // Abort WebRTC signaling API requests to simulate WebRTC connection failure
       await page.route('**/api/signal/**', (route) => route.abort());
 
-      const fallbackURL = parsed.localURL.includes('?') 
-        ? `${parsed.localURL}&mode=webrtc` 
-        : `${parsed.localURL}/?mode=webrtc`;
+      const url = new URL(parsed.localURL);
+      url.searchParams.set('mode', 'webrtc');
+      const fallbackURL = url.toString();
 
       await page.goto(fallbackURL);
 
@@ -228,6 +230,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
 
+      // Unregister route interceptor after WebRTC failure fallback completes
       await page.unroute('**/api/signal/**');
 
       const [download] = await Promise.all([
