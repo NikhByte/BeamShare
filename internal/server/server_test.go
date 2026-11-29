@@ -989,7 +989,6 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 	ts := httptest.NewServer(srv.Mux())
 	defer ts.Close()
 
-	token := srv.Token()
 	stopCh := make(chan struct{})
 	var wg sync.WaitGroup
 
@@ -1004,7 +1003,7 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 				case <-stopCh:
 					return
 				default:
-					resp, err := client.Get(ts.URL + "/api/meta?s=" + token)
+					resp, err := client.Get(ts.URL + "/api/meta?token=" + srv.Token())
 					if err == nil {
 						assert.Equal(t, http.StatusOK, resp.StatusCode)
 						assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
@@ -1028,7 +1027,7 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 				case <-stopCh:
 					return
 				default:
-					resp, err := client.Get(ts.URL + "/api/download?s=" + token)
+					resp, err := client.Get(ts.URL + "/api/download?token=" + srv.Token())
 					if err == nil {
 						assert.Equal(t, http.StatusOK, resp.StatusCode)
 						body, err := io.ReadAll(resp.Body)
@@ -1231,6 +1230,90 @@ func TestConcurrentMetaAndDownloadDuringUpload(t *testing.T) {
 
 	time.Sleep(500 * time.Millisecond)
 	close(stop)
+	wg.Wait()
+}
+
+func TestConcurrentUpdateSharedFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	filePath := filepath.Join(tmpDir, "testfile.txt")
+	require.NoError(t, os.WriteFile(filePath, []byte("hello world"), 0600))
+
+	srv, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Mux())
+	defer ts.Close()
+
+	client := ts.Client()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+
+	// Continuous GET /api/meta
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/meta?token="+srv.Token(), nil)
+				if reqErr != nil {
+					return
+				}
+				resp, err := client.Do(req)
+				if err == nil {
+					assert.Equal(t, http.StatusOK, resp.StatusCode)
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}
+		}
+	}()
+
+	// Continuous GET /api/download
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/download?token="+srv.Token(), nil)
+				if reqErr != nil {
+					return
+				}
+				resp, err := client.Do(req)
+				if err == nil {
+					assert.Equal(t, http.StatusOK, resp.StatusCode)
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}
+		}
+	}()
+
+	// Continuous UpdateSharedFile
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		i := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				i++
+				fileName := fmt.Sprintf("file_%d.txt", i)
+				srv.UpdateSharedFile(filePath, fileName, int64(100+i))
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
 	wg.Wait()
 }
 
