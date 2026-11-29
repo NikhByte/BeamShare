@@ -174,9 +174,13 @@ export function startBeamSender(options: {
     if (resolved || isCheckingPort) return;
 
     // Check if output contains URLs
-    const directMatch = output.match(/http:\/\/(127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+):\d+/);
+    const directMatch =
+      output.match(/(http:\/\/(?:localhost|\d+\.\d+\.\d+\.\d+):\d+[^\s]*)\s+\(numeric IP\)/) ||
+      output.match(/http:\/\/(127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+):\d+[^\s]*/);
     const webrtcMatch = output.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
-    const relayMatch = output.match(/http:\/\/[^\s]+[\?&]s=[^&\s#]+[^\s]*/);
+    const relayMatch =
+      output.match(/(http:\/\/[^\s]+)\s+\(global relay\)/) ||
+      output.match(/http:\/\/[^\s]+[\?&]s=[^&\s#]+&local=[^\s]*/);
 
     const isRelayRequested = options.relayURL && options.relayURL !== 'none' && options.relayURL !== 'disabled';
     const hasCompleteOutput = isRelayRequested
@@ -185,9 +189,11 @@ export function startBeamSender(options: {
 
     if (directMatch && hasCompleteOutput) {
       isCheckingPort = true;
-      let localURL = directMatch[0];
-      localURL = localURL.replace(/http:\/\/(192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|0\.0\.0\.0)/, 'http://127.0.0.1');
-      const port = parseInt(new URL(localURL).port, 10);
+      const rawLocalURL = directMatch[1] || directMatch[0];
+      const parsedLocal = new URL(rawLocalURL);
+      parsedLocal.hostname = '127.0.0.1';
+      const localURL = parsedLocal.toString();
+      const port = parseInt(parsedLocal.port, 10);
 
       // Verify server TCP port is open and listening before returning
       const checkPort = async () => {
@@ -209,21 +215,26 @@ export function startBeamSender(options: {
         }
 
         if (open && !resolved) {
-          let webrtcURL = `${localURL}/?mode=webrtc`;
+          let webrtcURL: string;
           if (webrtcMatch) {
-            webrtcURL = webrtcMatch[0].replace(/http:\/\/(192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|0\.0\.0\.0)/, 'http://127.0.0.1');
+            const parsedWebRTC = new URL(webrtcMatch[0]);
+            parsedWebRTC.hostname = '127.0.0.1';
+            webrtcURL = parsedWebRTC.toString();
           } else {
+            const parsedWebRTC = new URL(localURL);
+            parsedWebRTC.searchParams.set('mode', 'webrtc');
             const sdpMatch = output.match(/sdp=([^&\s#]+)/);
             if (sdpMatch) {
-              webrtcURL = `${localURL}/?mode=webrtc&sdp=${sdpMatch[1]}`;
+              parsedWebRTC.searchParams.set('sdp', sdpMatch[1]);
             }
+            webrtcURL = parsedWebRTC.toString();
           }
 
           resolved = true;
           resolveParsed({
             localURL,
             webrtcURL,
-            relayDisplayURL: relayMatch ? relayMatch[0] : undefined,
+            relayDisplayURL: relayMatch ? (relayMatch[1] || relayMatch[0]) : undefined,
             fullOutput: output,
           });
         } else {
