@@ -303,6 +303,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					if ctx.Err() != nil {
 						return
 					}
+
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
@@ -500,22 +501,21 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 			if strings.HasPrefix(str, "META:") {
 				metaCount++
 				receivedBuf.Reset()
-			} else if str == "EOF" {
-				if metaCount >= 2 {
-					select {
-					case <-eofChan:
-					default:
-						close(eofChan)
-					}
+			} else if str == "EOF" && metaCount >= 2 {
+				select {
+				case <-eofChan:
+				default:
+					close(eofChan)
 				}
 			}
 		} else {
-			if metaCount >= 2 {
+			if metaCount == 1 {
+				select {
+				case firstChunkReceived <- struct{}{}:
+				default:
+				}
+			} else if metaCount >= 2 {
 				receivedBuf.Write(msg.Data)
-			}
-			select {
-			case firstChunkReceived <- struct{}{}:
-			default:
 			}
 		}
 	})
