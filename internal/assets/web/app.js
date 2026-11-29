@@ -1788,7 +1788,7 @@ class OPFSStreamWriter {
       const blob = new Blob([workerCode], { type: 'application/javascript' });
       const url = URL.createObjectURL(blob);
       this.worker = new Worker(url);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
 
       return new Promise((resolve, reject) => {
         const handleMsg = (e) => {
@@ -2632,7 +2632,7 @@ function init() {
   });
 
   initSpotlight();
-  if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+  if (typeof window !== 'undefined' && !window.__BEAM_TEST_ENV__) {
     bootstrap();
   }
 }
@@ -3034,6 +3034,7 @@ async function startHTTPSSE() {
   useIndexedDB = !useDiskStream;
   if (useIndexedDB) {
     await clearIDB();
+    setState('livepipe');
   }
 
   source.onmessage = (event) => {
@@ -3335,8 +3336,6 @@ async function startWebRTC() {
         }
       }
 
-      let encBuffer = new Uint8Array(0);
-
       const chunkQueue = new SequentialChunkQueue({
         highWatermark: 16 * 1024 * 1024,
         lowWatermark: 4 * 1024 * 1024,
@@ -3351,92 +3350,42 @@ async function startWebRTC() {
           reject(err);
         },
         writeHandler: async (chunk) => {
-          if (decryptionKey) {
-            let newBuffer = new Uint8Array(encBuffer.length + chunk.length);
-            newBuffer.set(encBuffer, 0);
-            newBuffer.set(chunk, encBuffer.length);
-            encBuffer = newBuffer;
-
-            while (encBuffer.length >= 4) {
-              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
-              const frameLen = dv.getUint32(0, false);
-              if (frameLen < 12) {
-                throw new Error("Invalid frame length: shorter than 12-byte nonce size");
-              }
-              if (encBuffer.length >= 4 + frameLen) {
-                const frame = encBuffer.slice(4, 4 + frameLen);
-                encBuffer = encBuffer.slice(4 + frameLen);
-
-                const nonce = new Uint8Array(frame.subarray(0, 12));
-                const ciphertext = new Uint8Array(frame.subarray(12));
-
-                let decrypted;
-                try {
-                  decrypted = await crypto.subtle.decrypt(
-                    { name: "AES-GCM", iv: nonce },
-                    decryptionKey,
-                    ciphertext
-                  );
-                } catch (decryptErr) {
-                  throw new Error("Decryption failed: " + (decryptErr.message || String(decryptErr)));
-                }
-
-                const decValue = new Uint8Array(decrypted);
-
-                if (diskWritableStream) {
-                  await diskWritableStream.write(decValue);
-                } else if (swPipePort) {
-                  swPipePort.postMessage(decValue);
-                } else if (useIndexedDB) {
-                  await storeChunkIDB(decValue);
-                } else {
-                  receivedChunks.push(decValue);
-                }
-
-                receivedBytes += decValue.length;
-                maybeSaveProgress();
-                if (totalBytes > 0) {
-                  updateProgress(receivedBytes / totalBytes);
-                  updateDLStats(receivedBytes, totalBytes);
-                  updateSpeed(receivedBytes);
-                }
-              } else {
-                break;
-              }
-            }
+          if (diskWritableStream) {
+            await diskWritableStream.write(chunk);
+          } else if (swPipePort) {
+            swPipePort.postMessage(chunk);
+          } else if (useIndexedDB) {
+            await storeChunkIDB(chunk);
           } else {
-            if (diskWritableStream) {
-              await diskWritableStream.write(chunk);
-            } else if (swPipePort) {
-              swPipePort.postMessage(chunk);
-            } else if (useIndexedDB) {
-              await storeChunkIDB(chunk);
-            } else {
-              receivedChunks.push(chunk);
-            }
+            receivedChunks.push(chunk);
+          }
 
-            receivedBytes += chunk.byteLength || chunk.length || 0;
-            maybeSaveProgress();
-            if (totalBytes > 0) {
-              updateProgress(receivedBytes / totalBytes);
-              updateDLStats(receivedBytes, totalBytes);
-              updateSpeed(receivedBytes);
-            }
+          receivedBytes += chunk.byteLength || chunk.length || 0;
+          maybeSaveProgress();
+          if (totalBytes > 0) {
+            updateProgress(receivedBytes / totalBytes);
+            updateDLStats(receivedBytes, totalBytes);
+            updateSpeed(receivedBytes);
           }
         }
       });
 
+      let msgEncBuffer = new Uint8Array(0);
+      let decryptChain = Promise.resolve();
+
       dc.onmessage = (e) => {
-        try {
-          if (typeof e.data === 'string') {
-            if (e.data === "EOF") {
-              chunkQueue.enqueueEOF();
-              chunkQueue.drain().then(async () => {
-                if (decryptionKey && encBuffer.length > 0) {
-                  const err = new Error("Truncated encrypted stream: incomplete trailing frame");
-                  showError(`Transfer failed: ${err.message}`);
-                  try { dc.close(); } catch (closeErr) {}
-                  reject(err);
+        if (decryptionKey) {
+          decryptChain = decryptChain.then(async () => {
+            if (typeof e.data === 'string') {
+              if (e.data === "EOF") {
+                if (msgEncBuffer.length > 0) {
+                  throw new Error("Truncated encrypted frame before EOF");
+                }
+                chunkQueue.enqueueEOF();
+                try {
+                  await chunkQueue.drain();
+                } catch (err) {
+                  // Handled in chunkQueue onError callback
                   return;
                 }
                 if (diskWritableStream) {
@@ -3458,19 +3407,96 @@ async function startWebRTC() {
                   triggerSave(finalBlob, currentFile.name);
                 }
                 resolve();
-              }).catch(() => {
-                // Handled in chunkQueue onError callback
-              });
+              }
+              return;
             }
-            return;
-          }
 
-          const chunk = new Uint8Array(e.data);
-          chunkQueue.enqueue(chunk);
-        } catch (err) {
-          showError(`Transfer failed: ${err.message}`);
-          try { dc.close(); } catch (closeErr) {}
-          reject(err);
+            const value = new Uint8Array(e.data);
+            let newBuffer = new Uint8Array(msgEncBuffer.length + value.length);
+            newBuffer.set(msgEncBuffer, 0);
+            newBuffer.set(value, msgEncBuffer.length);
+            msgEncBuffer = newBuffer;
+
+            while (msgEncBuffer.length >= 4) {
+              const dv = new DataView(msgEncBuffer.buffer, msgEncBuffer.byteOffset, msgEncBuffer.byteLength);
+              const frameLen = dv.getUint32(0, false);
+              if (frameLen < 12) {
+                throw new Error("Invalid frame length: shorter than 12-byte nonce size");
+              }
+              if (msgEncBuffer.length >= 4 + frameLen) {
+                const frame = msgEncBuffer.slice(4, 4 + frameLen);
+                msgEncBuffer = msgEncBuffer.slice(4 + frameLen);
+
+                const nonce = new Uint8Array(frame.subarray(0, 12));
+                const ciphertext = new Uint8Array(frame.subarray(12));
+
+                let decrypted;
+                try {
+                  decrypted = await crypto.subtle.decrypt(
+                    { name: "AES-GCM", iv: nonce },
+                    decryptionKey,
+                    ciphertext
+                  );
+                } catch (decryptErr) {
+                  throw new Error("Decryption failed: " + (decryptErr.message || String(decryptErr)));
+                }
+
+                const decValue = new Uint8Array(decrypted);
+                chunkQueue.enqueue(decValue);
+              } else {
+                break;
+              }
+            }
+          }).catch((err) => {
+            showError(`Transfer failed: ${err.message}`);
+            try { dc.close(); } catch (closeErr) {}
+            reject(err);
+          });
+        } else {
+          try {
+            if (typeof e.data === 'string') {
+              if (e.data === "EOF") {
+                chunkQueue.enqueueEOF();
+                chunkQueue.drain().then(async () => {
+                  try {
+                    if (diskWritableStream) {
+                      await diskWritableStream.close();
+                      if (useOPFS) {
+                        const file = await diskFileHandle.getFile();
+                        triggerSave(file, currentFile.name);
+                      }
+                    } else if (swPipePort) {
+                      swPipePort.postMessage("EOF");
+                    } else {
+                      let finalBlob;
+                      if (useIndexedDB) {
+                        finalBlob = await getAllChunksIDB(currentFile.mime);
+                        await clearIDB();
+                      } else {
+                        finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
+                      }
+                      triggerSave(finalBlob, currentFile.name);
+                    }
+                    resolve();
+                  } catch (closeErr) {
+                    showError(`Transfer failed: ${closeErr.message}`);
+                    try { dc.close(); } catch (e) {}
+                    reject(closeErr);
+                  }
+                }).catch((err) => {
+                  // Handled in chunkQueue onError callback
+                });
+              }
+              return;
+            }
+
+            const chunk = new Uint8Array(e.data);
+            chunkQueue.enqueue(chunk);
+          } catch (err) {
+            showError(`Transfer failed: ${err.message}`);
+            try { dc.close(); } catch (closeErr) {}
+            reject(err);
+          }
         }
       };
 
@@ -3492,7 +3518,19 @@ async function startWebRTC() {
  * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
+function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pollMs = 250) {
+  let threshold = targetThreshold;
+  let effectivePollMs = 250;
+
+  if (typeof lowWatermark === 'number' && lowWatermark > 1000 && lowWatermark < targetThreshold) {
+    threshold = lowWatermark;
+    if (typeof pollMs === 'number' && pollMs > 0 && pollMs <= 1000) {
+      effectivePollMs = pollMs;
+    }
+  } else if (typeof lowWatermark === 'number' && lowWatermark > 0 && lowWatermark <= 1000) {
+    effectivePollMs = lowWatermark;
+  }
+
   if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
     return Promise.reject(new Error("Data channel is closed or closing"));
   }
@@ -3501,10 +3539,10 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
   }
 
   try {
-    dc.bufferedAmountLowThreshold = targetThreshold;
+    dc.bufferedAmountLowThreshold = threshold;
   } catch (e) {}
 
-  if (dc.bufferedAmount <= targetThreshold) {
+  if (dc.bufferedAmount <= threshold) {
     return Promise.resolve();
   }
 
@@ -3546,7 +3584,8 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
       }
     } catch (e) {}
 
-    if (dc.bufferedAmount <= targetThreshold) {
+    // Immediately re-evaluate bufferedAmount after attaching listener
+    if (dc.bufferedAmount <= threshold) {
       cleanup();
       return resolve();
     }
@@ -3562,11 +3601,11 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
         reject(new Error("Data channel is no longer open"));
         return;
       }
-      if (dc.bufferedAmount <= targetThreshold) {
+      if (dc.bufferedAmount <= threshold) {
         cleanup();
         resolve();
       }
-    }, pollMs);
+    }, effectivePollMs);
   });
 }
 
@@ -3769,7 +3808,7 @@ function renderFileCard(meta) {
 function triggerSave(blob, name) {
   const url = URL.createObjectURL(blob);
   triggerSaveURL(url, name);
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 function triggerSaveURL(url, name) {
@@ -3789,14 +3828,17 @@ function appendTerminalText(text) {
 }
 
 function showDone(name, size, mode) {
-  if (typeof localStorage !== 'undefined') {
+  if (typeof localStorage !== 'undefined' && localStorage && localStorage.removeItem) {
     try { localStorage.removeItem('beam_resume'); } catch (_) {}
   }
-  document.getElementById('done-sub').textContent = `${name} · ${formatBytes(size)}`;
+  const doneSub = document.getElementById('done-sub');
+  if (doneSub) doneSub.textContent = `${name} · ${formatBytes(size)}`;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
   const speed   = formatBytes(size / (elapsed || 1)) + '/s';
-  document.getElementById('done-meta').innerHTML =
-    `<span>${mode}</span><span>${elapsed}s · avg ${speed}</span>`;
+  const doneMeta = document.getElementById('done-meta');
+  if (doneMeta) {
+    doneMeta.innerHTML = `<span>${mode}</span><span>${elapsed}s · avg ${speed}</span>`;
+  }
 
   const doneTitle = document.getElementById('done-title');
   const doneShare = document.getElementById('done-share-container');
@@ -3870,6 +3912,7 @@ function initSpotlight() {
     card.style.setProperty('--mouse-y', `${((e.clientY - r.top)  / r.height * 100)}%`);
   });
 }
+
 
 // ── Format helpers ────────────────────────────────────────────────────────────
 function formatBytes(bytes) {
@@ -4221,6 +4264,7 @@ function QR8BitByte(data) {
 }
 
 function generateClientQRCodeDataURL(text) {
+  if (!text) return '';
   var qr;
   try {
     qr = QRCodeGenerator(0, 'M');
@@ -4249,7 +4293,10 @@ function generateClientQRCodeDataURL(text) {
             if (qr.isDark(r, c)) ctx.fillRect(c * cellSize + margin, r * cellSize + margin, cellSize, cellSize);
           }
         }
-        return canvas.toDataURL('image/png');
+        var pngUrl = canvas.toDataURL('image/png');
+        if (typeof pngUrl === 'string' && pngUrl.startsWith('data:image/')) {
+          return pngUrl;
+        }
       }
     } catch (e) {}
   }
@@ -4343,6 +4390,7 @@ async function startSenderSharing() {
     // Publish as soon as the first usable route is available. Later candidates
     // are pushed to the relay instead of blocking QR display.
     await waitForInitialICECandidate(senderPeerConnection, localCandidates);
+
 
     setLoadingSub('Publishing SDP offer to relay…');
     const stateRes = await fetch(`${backend}/relay/state?session=${senderSessionID}`, {
@@ -4597,6 +4645,8 @@ async function startSenderPolling(backend) {
         document.getElementById('send-status-label').textContent = "Receiving file from relay…";
         await receiveFileFromHTTP(backend, data.filename);
         break;
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 1000));
       }
     } catch (err) {
       console.warn("Polling error:", err);
@@ -5204,7 +5254,9 @@ if (typeof module !== 'undefined' && module.exports) {
     waitForInitialICECandidate,
     uploadFileP2P,
     sendWebRTCFile,
-
+    generateQRCodeSVG,
+    generateQRCodeDataURL,
+    generateClientQRCodeDataURL,
     SequentialChunkQueue,
     WebRTCStreamDecrypter,
     decompressOffer,
@@ -5235,8 +5287,6 @@ if (typeof module !== 'undefined' && module.exports) {
     parseDecryptionKeyFromHash,
     parseSessionInput,
     getIceServers,
-    generateClientQRCodeDataURL,
-    generateQRCodeDataURL,
     renderClientQRCode
   };
 }
