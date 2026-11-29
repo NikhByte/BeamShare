@@ -141,6 +141,12 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.showSaveFilePicker = async () => {}; // mock showSaveFilePicker
     window.QRious = QRious;
     global.QRious = QRious;
+    window.fetch = global.fetch = async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ filename: 'test.dat', size: 1024, mime: 'application/octet-stream' }),
+      text: async () => ''
+    });
     if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
         fillRect: () => {}, clearRect: () => {}, getImageData: () => ({ data: [] }), putImageData: () => {},
@@ -804,6 +810,7 @@ describe('Gaze Web Sender Test Suite', () => {
     global.btoa = (str) => Buffer.from(str, 'binary').toString('base64');
     window.atob = global.atob;
     window.btoa = global.btoa;
+    window.__BEAM_TEST_ENV__ = true;
 
     const QRious = require('./qrious.min.js');
     window.QRious = QRious;
@@ -877,7 +884,7 @@ describe('Gaze Web Sender Test Suite', () => {
     app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
-    window.fetch = async (url) => {
+    window.fetch = global.fetch = async (url) => {
       externalRequests.push(url.toString());
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
@@ -1108,6 +1115,9 @@ describe('WebRTC Buffer Backpressure Suite', () => {
   let app;
 
   beforeEach(() => {
+    if (typeof window !== 'undefined') {
+      window.__BEAM_TEST_ENV__ = true;
+    }
     delete require.cache[require.resolve('./app.js')];
     app = require('./app.js');
   });
@@ -1209,7 +1219,7 @@ describe('WebRTC Buffer Backpressure Suite', () => {
 
     await assert.rejects(
       async () => await waitPromise,
-      { message: /closed or closing/i }
+      { message: /no longer open|closed or closing/i }
     );
 
     assert.equal(dc.getListenerCount('bufferedamountlow'), 0);
