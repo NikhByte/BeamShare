@@ -104,6 +104,8 @@ type p2pFileStreamController struct {
 	mu           sync.Mutex
 	streamCancel context.CancelFunc
 	streamDone   chan struct{}
+	wg           sync.WaitGroup
+	stopped      bool
 }
 
 func (c *p2pFileStreamController) Cancel() {
@@ -118,16 +120,14 @@ func (c *p2pFileStreamController) Cancel() {
 
 func (c *p2pFileStreamController) Stop() {
 	c.mu.Lock()
+	c.stopped = true
 	cancel := c.streamCancel
 	c.streamCancel = nil
-	done := c.streamDone
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if done != nil {
-		<-done
-	}
+	c.wg.Wait()
 }
 
 func (c *p2pFileStreamController) Start(parentCtx context.Context, fn func(ctx context.Context)) {
@@ -135,6 +135,10 @@ func (c *p2pFileStreamController) Start(parentCtx context.Context, fn func(ctx c
 		parentCtx = context.Background()
 	}
 	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
 	prevCancel := c.streamCancel
 	prevDone := c.streamDone
 	if prevCancel != nil {
@@ -144,9 +148,11 @@ func (c *p2pFileStreamController) Start(parentCtx context.Context, fn func(ctx c
 	done := make(chan struct{})
 	c.streamCancel = cancel
 	c.streamDone = done
+	c.wg.Add(1)
 	c.mu.Unlock()
 
 	go func(prevDone <-chan struct{}) {
+		defer c.wg.Done()
 		defer close(done)
 		defer cancel()
 		if prevDone != nil {
@@ -858,6 +864,17 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 					if len(backlog) > 0 {
 						dc.SendText(string(backlog))
 					}
+					dc.OnClose(func() {
+						channelsMu.Lock()
+						defer channelsMu.Unlock()
+						var updated []*webrtc.DataChannel
+						for _, ch := range activeChannels {
+							if ch != dc {
+								updated = append(updated, ch)
+							}
+						}
+						activeChannels = updated
+					})
 					activeChannels = append(activeChannels, dc)
 					channelsMu.Unlock()
 					fmt.Println("\n  [P2P] Receiver subscribed to live log stream!")
