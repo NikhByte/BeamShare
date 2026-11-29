@@ -58,7 +58,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	err = writer.Close()
 	require.NoError(t, err)
 
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), body)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+srv.SessionToken(), body)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
@@ -73,10 +73,9 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, "ok", uploadResp["status"])
-	defer os.Remove("received_source.dat")
 
 	// Download file
-	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+srv.Token(), nil)
+	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+srv.SessionToken(), nil)
 	require.NoError(t, err)
 
 	downloadResp, err := http.DefaultClient.Do(downloadReq)
@@ -649,7 +648,7 @@ func TestEndToEndLiveStdinPipeStreaming(t *testing.T) {
 	srv.WriteLive([]byte("line 1\nline 2\n"))
 
 	// Connect SSE client
-	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?token="+srv.Token(), nil)
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?s="+srv.SessionToken(), nil)
 	require.NoError(t, err)
 
 	resp, err := http.DefaultClient.Do(req)
@@ -781,6 +780,8 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 
 	senderTxReady := make(chan struct{})
 	var isStreaming atomic.Bool
+	var senderWg sync.WaitGroup
+	var eofOnce sync.Once
 	var metaCount int32
 	var eofCount int32
 
@@ -808,7 +809,9 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 					if len(parts) == 2 {
 						offset, _ = strconv.ParseInt(parts[1], 10, 64)
 					}
+					senderWg.Add(1)
 					go func() {
+						defer senderWg.Done()
 						defer isStreaming.Store(false)
 						file, err := os.Open(filePath)
 						if err != nil {
@@ -843,6 +846,8 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 								break
 							}
 						}
+
+						_ = file.Close()
 
 						for dc.BufferedAmount() > 0 {
 							if dc.ReadyState() == webrtc.DataChannelStateClosed {
@@ -901,7 +906,9 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 					atomic.AddInt32(&metaCount, 1)
 				} else if str == "EOF" {
 					atomic.AddInt32(&eofCount, 1)
-					close(eofReceived)
+					eofOnce.Do(func() {
+						close(eofReceived)
+					})
 				}
 			} else {
 				receivedBuf.Write(msg.Data)
@@ -991,7 +998,5 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 		t.Fatal("timed out waiting for single-flight transfer completion")
 	}
 
-	require.Eventually(t, func() bool {
-		return !isStreaming.Load()
-	}, 2*time.Second, 10*time.Millisecond)
+	senderWg.Wait()
 }

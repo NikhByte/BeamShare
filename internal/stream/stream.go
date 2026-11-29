@@ -20,7 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
-	done       chan struct{}
+	doneCh     chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -49,32 +49,35 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 	}
-	prevDone := m.done
+	prevDone := m.doneCh
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
-	curDone := make(chan struct{})
+	doneCh := make(chan struct{})
 	m.cancelFunc = cancel
-	m.done = curDone
+	m.doneCh = doneCh
 	m.mu.Unlock()
 
-	go m.runWorker(ctx, prevDone, curDone, dc, opts)
+	go func() {
+		defer close(doneCh)
+		if prevDone != nil {
+			<-prevDone
+		}
+		timer := time.NewTimer(1500 * time.Microsecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		m.runWorker(ctx, dc, opts)
+	}()
 }
 
-func (m *Manager) runWorker(ctx context.Context, prevDone, curDone chan struct{}, dc DataChannel, opts StreamOptions) {
-	defer close(curDone)
-	if prevDone != nil {
-		<-prevDone
-	}
-	select {
-	case <-ctx.Done():
-		return
-	default:
-	}
-
+func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = 64 * 1024
 	}
@@ -154,6 +157,11 @@ func (m *Manager) runWorker(ctx context.Context, prevDone, curDone chan struct{}
 
 		n, errRead := file.Read(readBuf)
 		if n > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
 			chunk := make([]byte, n)
@@ -180,6 +188,8 @@ func (m *Manager) runWorker(ctx context.Context, prevDone, curDone chan struct{}
 			break
 		}
 	}
+
+	_ = file.Close()
 
 	// Deterministic EOF Flush (Polling)
 	// Poll until dc.BufferedAmount() == 0 or context cancels before sending EOF
@@ -212,15 +222,14 @@ func (m *Manager) runWorker(ctx context.Context, prevDone, curDone chan struct{}
 	}
 }
 
-// Stop cancels any currently active streaming worker and waits for it to exit.
+// Stop cancels any currently active streaming worker and waits for it to finish.
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 		m.cancelFunc = nil
 	}
-	done := m.done
-	m.done = nil
+	done := m.doneCh
 	m.mu.Unlock()
 
 	if done != nil {
