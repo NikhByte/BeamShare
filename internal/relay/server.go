@@ -1326,14 +1326,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			pr, pw := io.Pipe()
 			sess.UploadPipeR = pr
 			sess.UploadPipeW = pw
-
-			// Notify sender
-			if !sess.closed && sess.UploadReq != nil {
-				select {
-				case sess.UploadReq <- part.FileName():
-				default:
-				}
-			}
 			sess.mu.Unlock()
 
 			var uploadErr error
@@ -1358,6 +1350,15 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 
+			// Notify sender
+			sess.mu.Lock()
+			if !sess.closed && sess.UploadReq != nil {
+				select {
+				case sess.UploadReq <- part.FileName():
+				default:
+				}
+			}
+			sess.mu.Unlock()
 			// Stream data to pipe
 			_, uploadErr = io.Copy(pw, part)
 			if uploadErr != nil {
