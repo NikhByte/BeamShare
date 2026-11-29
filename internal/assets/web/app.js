@@ -615,6 +615,11 @@ function apiPath(path, customBackend) {
     const sep = fullPath.includes('?') ? '&' : '?';
     fullPath = fullPath + sep + 'token=' + encodeURIComponent(extraToken);
   }
+  const extraS = params.get('s') || '';
+  if (paramName === 'token' && extraS && extraS !== token && !fullPath.includes('s=')) {
+    const sep = fullPath.includes('?') ? '&' : '?';
+    fullPath = fullPath + sep + 's=' + encodeURIComponent(extraS);
+  }
 
   if (cleanBackend) {
     return cleanBackend + fullPath;
@@ -2197,7 +2202,11 @@ function setMode(mode, label) {
 
 // ── Service Worker Pipe ───────────────────────────────────────────────────────
 async function getSWPipe(fileMeta) {
-  if (!('serviceWorker' in navigator) || !navigator.serviceWorker.controller) return null;
+  // Service Worker pipe synthetic iframe downloads do not trigger browser downloads in Firefox
+  const isFirefox = typeof navigator !== 'undefined' && navigator.userAgent && navigator.userAgent.includes('Firefox');
+  if (isFirefox) return null;
+
+  if (!('serviceWorker' in navigator)) return null;
 
   // WebKit (Safari / Mobile Safari) does not reliably route iframe navigations through SW fetch handlers
   const isWebKit = typeof navigator !== 'undefined' && (/AppleWebKit/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg|Firefox/i.test(navigator.userAgent));
@@ -2223,7 +2232,7 @@ async function getSWPipe(fileMeta) {
           resolve();
         };
         navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
-        setTimeout(resolve, 500);
+        setTimeout(resolve, 1500);
       });
     }
 
@@ -2453,9 +2462,11 @@ function init() {
     navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(err => {
       console.warn('Service Worker registration failed:', err);
     });
-
     const markSwReady = () => {
       document.documentElement.setAttribute('data-sw-ready', 'true');
+      if (document.body) {
+        document.body.setAttribute('data-sw-ready', 'true');
+      }
     };
 
     if (navigator.serviceWorker.controller) {
@@ -3137,7 +3148,10 @@ async function startWebRTC() {
   setWebRTCSub('Waiting for data channel…');
   const dc = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('data channel timeout')), 30000);
-    pc.ondatachannel = (e) => { clearTimeout(timer); resolve(e.channel); };
+    pc.ondatachannel = (e) => {
+      clearTimeout(timer);
+      resolve(e.channel);
+    };
   });
   markStep('step-open');
   webrtcDataChannel = dc;
@@ -3264,10 +3278,24 @@ async function startWebRTC() {
 
     await new Promise((resolve, reject) => {
       dc.binaryType = 'arraybuffer';
+      let offsetSent = false;
+      const sendOffset = () => {
+        if (offsetSent) return;
+        offsetSent = true;
+        try {
+          dc.send(`OFFSET:${initialOffset}`);
+        } catch (err) {
+          console.error('Error sending OFFSET:', err);
+        }
+      };
+
       if (dc.readyState === 'open') {
-        dc.send(`OFFSET:${initialOffset}`);
+        sendOffset();
       } else {
-        dc.onopen = () => dc.send(`OFFSET:${initialOffset}`);
+        dc.addEventListener('open', sendOffset, { once: true });
+        if (dc.readyState === 'open') {
+          sendOffset();
+        }
       }
 
       let encBuffer = new Uint8Array(0);
@@ -3350,7 +3378,7 @@ async function startWebRTC() {
               receivedChunks.push(chunk);
             }
 
-            receivedBytes += chunk.byteLength;
+            receivedBytes += chunk.byteLength || chunk.length || 0;
             maybeSaveProgress();
             if (totalBytes > 0) {
               updateProgress(receivedBytes / totalBytes);
@@ -3636,7 +3664,7 @@ function renderFileCard(meta) {
 function triggerSave(blob, name) {
   const url = URL.createObjectURL(blob);
   triggerSaveURL(url, name);
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 function triggerSaveURL(url, name) {
@@ -4426,8 +4454,8 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
     await waitForBufferedAmountLow(dc, 0);
   }
   if (dc) dc.send("EOF");
-  const sendLabelEl = document.getElementById('send-status-label');
-  if (sendLabelEl) sendLabelEl.textContent = "Transfer Complete!";
+  const statusLabel = document.getElementById('send-status-label');
+  if (statusLabel) statusLabel.textContent = "Transfer Complete!";
 }
 
 async function startSenderPolling(backend) {
