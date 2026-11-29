@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -199,13 +200,8 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func isAllowedOrigin(originStr string) bool {
-	u, err := url.Parse(originStr)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return false
-	}
-	host := u.Hostname()
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+func isLocalHost(host string) bool {
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || strings.HasSuffix(strings.ToLower(host), ".local") {
 		return true
 	}
 	if host == GetLocalIP() {
@@ -235,6 +231,18 @@ func isAllowedOrigin(originStr string) bool {
 				}
 			}
 		}
+	}
+	return false
+}
+
+func isAllowedOrigin(originStr string) bool {
+	u, err := url.Parse(originStr)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	if isLocalHost(host) {
+		return true
 	}
 	if rec := os.Getenv("BEAM_RECEIVER_URL"); rec != "" {
 		if recURL, err := url.Parse(rec); err == nil && recURL.Hostname() == host {
@@ -319,7 +327,17 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Write([]byte(assets.IndexHTML()))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+
+	page := assets.IndexHTML()
+	if u, err := url.Parse("http://" + r.Host); err == nil && isLocalHost(u.Hostname()) {
+		if tok := s.Token(); tok != "" {
+			metaTag := fmt.Sprintf(`<meta name="beam-token" content="%s" />`, html.EscapeString(tok))
+			page = strings.Replace(page, "</head>", "  "+metaTag+"\n</head>", 1)
+		}
+	}
+	w.Write([]byte(page))
 }
 
 func (s *Server) handleServiceWorker(w http.ResponseWriter, r *http.Request) {

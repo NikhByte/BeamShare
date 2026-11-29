@@ -869,7 +869,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	}
 
 	// ── Print URLs ────────────────────────────────────────────────────────────
-	ui.PrintDiscovery(localURL, mdnsName)
+	ui.PrintDiscovery(fmt.Sprintf("%s/?token=%s", localURL, token), mdnsName)
 
 	if relClient != nil {
 		baseHost := relayURL

@@ -626,6 +626,29 @@ func TestSessionTokenAuth(t *testing.T) {
 		defer resp.Body.Close()
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 	})
+
+	// 6. Index page injects meta beam-token for local hosts but not untrusted Host headers
+	t.Run("Index injects beam-token only for trusted local hosts", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/")
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+		assert.Contains(t, string(body), `<meta name="beam-token" content="`+srv.Token()+`" />`)
+
+		rebindReq, err := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+		require.NoError(t, err)
+		rebindReq.Host = "rebind.malicious-website.com:8080"
+		rebindResp, err := http.DefaultClient.Do(rebindReq)
+		require.NoError(t, err)
+		rebindBody, err := io.ReadAll(rebindResp.Body)
+		rebindResp.Body.Close()
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, rebindResp.StatusCode)
+		assert.NotContains(t, string(rebindBody), "beam-token")
+	})
 }
 
 func TestCORSAccessControl(t *testing.T) {
