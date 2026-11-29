@@ -131,10 +131,13 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       expect(parsed.localURL).toBeTruthy();
 
       await page.goto(parsed.localURL);
+      await waitForServiceWorkerReady(page);
 
       // Should enter ready state displaying file metadata and Download button
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
+
+      await waitForServiceWorkerReady(page);
 
       // Click Download File button with concurrent download event listener
       const [download] = await Promise.all([
@@ -180,6 +183,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       relayURL.searchParams.set('local', 'http://127.0.0.1:0');
 
       await page.goto(relayURL.toString());
+      await waitForServiceWorkerReady(page);
 
       // Should connect via relay and reach state-ready
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
@@ -218,14 +222,18 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // Abort WebRTC signaling API requests to simulate WebRTC connection failure
       await page.route('**/api/signal/**', (route) => route.abort());
 
-      const fallbackURL = `${parsed.localURL}/?mode=webrtc`;
+      const url = new URL(parsed.localURL);
+      url.searchParams.set('mode', 'webrtc');
+      const fallbackURL = url.toString();
 
       await page.goto(fallbackURL);
+      await waitForServiceWorkerReady(page);
 
       // WebRTC attempt will fail due to aborted signaling, and app should seamlessly transition to HTTP ready state
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
 
+      // Unregister route interceptor after WebRTC failure fallback completes
       await page.unroute('**/api/signal/**');
 
       const [download] = await Promise.all([
