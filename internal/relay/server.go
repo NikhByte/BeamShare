@@ -1257,6 +1257,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 		if part.FormName() == "file" {
 			sess.mu.Lock()
+			if sess.closed {
+				sess.mu.Unlock()
+				part.Close()
+				http.Error(w, "upload failed: session expired", http.StatusInternalServerError)
+				return
+			}
 			if sess.UploadPipeR != nil || sess.UploadPipeW != nil {
 				sess.closePipesIfMatchLocked(sess.UploadPipeR, sess.UploadPipeW, fmt.Errorf("replaced by new upload request"))
 			}
@@ -1264,6 +1270,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			pr, pw := io.Pipe()
 			sess.UploadPipeR = pr
 			sess.UploadPipeW = pw
+			if sess.UploadReq != nil {
+				select {
+				case sess.UploadReq <- part.FileName():
+				default:
+				}
+			}
 			sess.mu.Unlock()
 
 			var uploadErr error
@@ -1287,14 +1299,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}()
-
-			// Notify sender
-			if !sess.closed && sess.UploadReq != nil {
-				select {
-				case sess.UploadReq <- part.FileName():
-				default:
-				}
-			}
 
 			// Stream data to pipe
 			_, uploadErr = io.Copy(pw, part)
