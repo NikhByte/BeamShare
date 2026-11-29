@@ -139,14 +139,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.atob = global.atob;
     window.btoa = global.btoa;
     window.showSaveFilePicker = async () => {}; // mock showSaveFilePicker
-    window.QRious = QRious;
-    global.QRious = QRious;
-    window.fetch = global.fetch = async (url) => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ filename: 'test.dat', size: 1024, mime: 'application/octet-stream' }),
-      text: async () => ''
-    });
+
     if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
         fillRect: () => {}, clearRect: () => {}, getImageData: () => ({ data: [] }), putImageData: () => {},
@@ -158,6 +151,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     }
     global.pako = pako;
     window.pako = pako;
+
     window.crypto = webcrypto;
     global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
@@ -207,6 +201,7 @@ describe('Gaze Web Receiver Test Suite', () => {
 
   test('Service Worker Registration & data-sw-ready attribute', async () => {
     const origFetch = global.fetch;
+    const origWindowFetch = window.fetch;
     global.fetch = window.fetch = () => new Promise(() => {});
 
     let readyResolver;
@@ -255,7 +250,8 @@ describe('Gaze Web Receiver Test Suite', () => {
         delete global.navigator.serviceWorker;
       }
     }
-    global.fetch = window.fetch = origFetch;
+    global.fetch = origFetch;
+    window.fetch = origWindowFetch;
   });
 
   test('Render File Metadata Card', () => {
@@ -334,7 +330,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     const ssePromise = app.startHTTPSSE();
 
     // Allow microtasks to run so clearIDB completes and onmessage is assigned
-    for (let i = 0; i < 50 && (!mockSourceInstance || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
+    for (let i = 0; i < 50 && (!mockSourceInstance || !mockSourceInstance.onmessage || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
 
@@ -847,6 +843,7 @@ describe('Gaze Web Sender Test Suite', () => {
       });
     }
 
+    fetchedURLs = [];
     global.fetch = async (url) => {
       if (url.includes('/poll')) {
           return { ok: false, status: 404 };
@@ -886,8 +883,9 @@ describe('Gaze Web Sender Test Suite', () => {
     app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
-    window.fetch = global.fetch = async (url) => {
+    global.fetch = window.fetch = async (url) => {
       externalRequests.push(url.toString());
+      if (url.includes('/poll')) return { ok: false, status: 404 };
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
     global.fetch = window.fetch;
@@ -905,14 +903,59 @@ describe('Gaze Web Sender Test Suite', () => {
     const raw = Buffer.from(b64, 'base64');
     assert.equal(raw.length, 32);
 
-    // Ensure global encryption key was created
+        // Ensure global encryption key was created
     assert.notEqual(app.get_senderEncryptionKey(), null);
 
     // Verify send-qr-img src uses local client-side Data URL without third-party calls
     const sendQrImg = document.getElementById('send-qr-img');
     assert.notEqual(sendQrImg, null);
-    assert.equal(sendQrImg.src.startsWith('data:image/svg+xml;charset=utf-8,'), true);
+    assert.equal(sendQrImg.src.startsWith('data:image/'), true);
     assert.equal(sendQrImg.src.includes('api.qrserver.com'), false);
+  });
+
+  test('generateClientQRCodeDataURL and renderClientQRCode generate local data URLs without network requests', () => {
+    const testURL = 'http://localhost:8080/?s=test-session-id&mode=webrtc#k=SecretKeyHashFragment123';
+    const dataURL = app.generateClientQRCodeDataURL(testURL);
+
+    assert.equal(typeof dataURL, 'string');
+    assert.equal(dataURL.startsWith('data:image/'), true);
+    assert.equal(dataURL.includes('api.qrserver.com'), false);
+
+    const mockImg = document.createElement('img');
+    app.renderClientQRCode(testURL, mockImg);
+    assert.equal(mockImg.src, dataURL);
+  });
+
+  test('generateQRCodeDataURL produces local SVG Data URL encoding complete share link with #k fragment', () => {
+    const testUrl = 'http://localhost:8080/?s=test-session&backend=http%3A%2F%2Flocalhost%3A8080&mode=webrtc#k=4Kz_test_key_base64url';
+    const dataUrl = app.generateQRCodeDataURL(testUrl);
+
+    assert.equal(dataUrl.startsWith('data:image/svg+xml;charset=utf-8,'), true);
+    assert.equal(dataUrl.includes('api.qrserver.com'), false);
+
+    const svgStr = decodeURIComponent(dataUrl.replace('data:image/svg+xml;charset=utf-8,', ''));
+    assert.equal(svgStr.includes('<svg'), true);
+    assert.equal(svgStr.includes('viewBox='), true);
+    assert.equal(svgStr.includes('<path fill="#000000"'), true);
+  });
+
+  test('Client-side QR generation renders locally without external api.qrserver.com requests', async () => {
+    const fetchRequests = [];
+    window.fetch = global.fetch = async (url) => {
+      fetchRequests.push(url.toString());
+      if (url.includes('/poll')) return { ok: false, status: 404 };
+      return { ok: true, json: async () => ({ session: 'mock-session-456' }) };
+    };
+
+    await app.startSenderSharing();
+
+    // Verify no requests were made to api.qrserver.com
+    const qrServerCalls = fetchRequests.filter(u => u.includes('api.qrserver.com'));
+    assert.equal(qrServerCalls.length, 0, 'No HTTP requests must be sent to api.qrserver.com');
+
+    // Verify QR code was rendered on send-qr-canvas
+    const canvas = document.getElementById('send-qr-canvas');
+    assert.notEqual(canvas, null);
   });
 
   test('startSenderSharing generates local QR code with full URL and #k fragment on canvas without external API calls', async () => {
@@ -1395,5 +1438,33 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
 
     assert.equal(sent.length, 4, 'Should send 3 chunks and EOF');
     assert.equal(sent[3], 'EOF');
+  });
+
+  test('getToken reads beam-token meta tag fallback and apiPath preserves both s and token', () => {
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'beam-token');
+    meta.setAttribute('content', 'meta-secret-token');
+    document.head.appendChild(meta);
+
+    assert.equal(app.getToken(), 'meta-secret-token');
+    assert.equal(app.apiPath('/api/meta'), 'http://localhost:8080/api/meta?token=meta-secret-token');
+
+    const relayDom = new JSDOM(htmlContent, {
+      url: 'http://127.0.0.1:9000/?s=relay-sess-123&token=cli-token-456'
+    });
+    global.window = relayDom.window;
+    global.document = relayDom.window.document;
+    global.location = relayDom.window.location;
+    global.URLSearchParams = relayDom.window.URLSearchParams;
+    relayDom.window.__BEAM_TEST_ENV__ = true;
+
+    delete require.cache[require.resolve('./app.js')];
+    const relayApp = require('./app.js');
+
+    assert.equal(relayApp.getToken(), 'cli-token-456');
+    assert.equal(
+      relayApp.apiPath('/api/meta'),
+      'http://127.0.0.1:9000/api/meta?s=relay-sess-123&token=cli-token-456'
+    );
   });
 });

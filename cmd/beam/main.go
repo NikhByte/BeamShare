@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -407,14 +408,60 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 		return errSend
 	}
 
-	bufferedAmountLowChan := make(chan struct{}, 1)
-	dc.SetBufferedAmountLowThreshold(512 * 1024)
-	dc.OnBufferedAmountLow(func() {
-		select {
-		case bufferedAmountLowChan <- struct{}{}:
-		default:
+	checkReadyState := func() error {
+		if rs, ok := dc.(interface{ ReadyState() webrtc.DataChannelState }); ok {
+			if rs.ReadyState() != webrtc.DataChannelStateOpen {
+				return fmt.Errorf("data channel is no longer open")
+			}
 		}
-	})
+		return nil
+	}
+
+	waitForBufferedAmountLow := func(waitCtx context.Context, targetThreshold uint64) error {
+		dc.SetBufferedAmountLowThreshold(targetThreshold)
+		if dc.BufferedAmount() <= targetThreshold {
+			return nil
+		}
+
+		notifyChan := make(chan struct{}, 1)
+		dc.OnBufferedAmountLow(func() {
+			select {
+			case notifyChan <- struct{}{}:
+			default:
+			}
+		})
+		defer dc.OnBufferedAmountLow(nil)
+
+		// Immediate recheck after registering listener
+		if dc.BufferedAmount() <= targetThreshold {
+			return nil
+		}
+
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			if err := checkReadyState(); err != nil {
+				return err
+			}
+			if dc.BufferedAmount() <= targetThreshold {
+				return nil
+			}
+
+			select {
+			case <-waitCtx.Done():
+				return waitCtx.Err()
+			case <-notifyChan:
+				if dc.BufferedAmount() <= targetThreshold {
+					return nil
+				}
+			case <-ticker.C:
+				if dc.BufferedAmount() <= targetThreshold {
+					return nil
+				}
+			}
+		}
+	}
 
 	readBuf := make([]byte, 32*1024) // 32KB chunk size (under 65,535-byte SCTP threshold)
 	totalSent := offset
@@ -450,17 +497,13 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 
 		// Backpressure check: pause if buffered amount > 1MB until it drains below 512KB
 		if dc.BufferedAmount() > 1024*1024 {
-			ticker := time.NewTicker(10 * time.Millisecond)
-			for dc.BufferedAmount() > 512*1024 {
-				select {
-				case <-ctx.Done():
-					ticker.Stop()
+			if errWait := waitForBufferedAmountLow(ctx, 512*1024); errWait != nil {
+				if ctx.Err() != nil {
 					return ctx.Err()
-				case <-bufferedAmountLowChan:
-				case <-ticker.C:
 				}
+				fmt.Printf("\n  Error waiting for buffer drain: %v\n", errWait)
+				return errWait
 			}
-			ticker.Stop()
 		}
 
 		if ok, errPause := waitPaused(); !ok {
@@ -502,21 +545,19 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 	dc.SetBufferedAmountLowThreshold(0)
 	if dc.BufferedAmount() > 0 {
 		flushCtx, flushCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer flushCancel()
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
-
-		for dc.BufferedAmount() > 0 {
-			select {
-			case <-flushCtx.Done():
-				goto SendEOF
-			case <-bufferedAmountLowChan:
-			case <-ticker.C:
+		errWait := waitForBufferedAmountLow(flushCtx, 0)
+		flushCancel()
+		if errWait != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !errors.Is(errWait, context.DeadlineExceeded) {
+				fmt.Printf("\n  Error waiting for buffer drain: %v\n", errWait)
+				return errWait
 			}
 		}
 	}
 
-SendEOF:
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
