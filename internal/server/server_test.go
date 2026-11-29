@@ -429,6 +429,29 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
 		})
 
+		t.Run(fmt.Sprintf("Unauthenticated %s %s returns 401 without PNA", ep.method, ep.path), func(t *testing.T) {
+			var req *http.Request
+			if ep.method == http.MethodPost {
+				var b bytes.Buffer
+				writer := multipart.NewWriter(&b)
+				writer.Close()
+				req, err = http.NewRequest(http.MethodPost, ts.URL+ep.path, &b)
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", writer.FormDataContentType())
+			} else {
+				req, err = http.NewRequest(ep.method, ts.URL+ep.path, nil)
+				require.NoError(t, err)
+			}
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+		})
+
 		t.Run(fmt.Sprintf("Authenticated OPTIONS %s", ep.path), func(t *testing.T) {
 			delim := "?"
 			if strings.Contains(ep.path, "?") {
@@ -541,6 +564,8 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
 	}
 }
@@ -1076,6 +1101,91 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 	// Run stress test for 500 milliseconds
 	time.Sleep(500 * time.Millisecond)
 	close(stopCh)
+	wg.Wait()
+}
+
+func TestConcurrentUpdateAndHandlers(t *testing.T) {
+	tmpDir := t.TempDir()
+	file1Path := filepath.Join(tmpDir, "file1.txt")
+	file2Path := filepath.Join(tmpDir, "file2.txt")
+
+	require.NoError(t, os.WriteFile(file1Path, []byte("content for file 1"), 0600))
+	require.NoError(t, os.WriteFile(file2Path, []byte("content for file 2 - longer data"), 0600))
+
+	srv, err := New(file1Path, 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Mux())
+	defer ts.Close()
+
+	token := srv.Token()
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Goroutine 1: Concurrently update shared file state
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		i := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				if i%2 == 0 {
+					srv.UpdateSharedFile(file1Path, "file1.txt", 18)
+				} else {
+					srv.UpdateSharedFile(file2Path, "file2.txt", 32)
+				}
+				i++
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
+	// Goroutine 2: Concurrently call /api/meta
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		client := ts.Client()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				resp, err := client.Get(ts.URL + "/api/meta?s=" + token)
+				if err == nil {
+					assert.Equal(t, http.StatusOK, resp.StatusCode)
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
+	// Goroutine 3: Concurrently call /api/download
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		client := ts.Client()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				resp, err := client.Get(ts.URL + "/api/download?s=" + token)
+				if err == nil {
+					assert.Equal(t, http.StatusOK, resp.StatusCode)
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
 	wg.Wait()
 }
 

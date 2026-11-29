@@ -222,23 +222,22 @@ func (s *Server) SetTrustedOrigins(origins []string) {
 }
 
 func (s *Server) validateRequestAuth(r *http.Request) bool {
-	var candidates []string
-	if qTok := r.URL.Query().Get("token"); qTok != "" {
-		candidates = append(candidates, qTok)
-	}
-	if qS := r.URL.Query().Get("s"); qS != "" {
-		candidates = append(candidates, qS)
+	q := r.URL.Query()
+	candidates := []string{
+		q.Get("token"),
+		q.Get("s"),
+		q.Get("t"),
+		r.Header.Get("X-Beam-Token"),
 	}
 	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 		fields := strings.Fields(authHeader)
 		if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
 			candidates = append(candidates, fields[1])
+		} else if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
 		} else {
 			candidates = append(candidates, strings.TrimSpace(authHeader))
 		}
-	}
-	if beamTok := r.Header.Get("X-Beam-Token"); beamTok != "" {
-		candidates = append(candidates, beamTok)
 	}
 
 	s.mu.RLock()
@@ -247,8 +246,8 @@ func (s *Server) validateRequestAuth(r *http.Request) bool {
 	s.mu.RUnlock()
 
 	if expectedToken != "" {
-		for _, tok := range candidates {
-			if tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(expectedToken)) == 1 {
+		for _, candidate := range candidates {
+			if candidate != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(expectedToken)) == 1 {
 				return true
 			}
 		}
