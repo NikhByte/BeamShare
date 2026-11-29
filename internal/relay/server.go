@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/beamshare/beam/internal/assets"
@@ -278,17 +279,21 @@ type failedAttempt struct {
 const maxFailedAttemptsEntries = 10000
 
 type Server struct {
-	sessions           map[string]*Session
-	sessionTTL         time.Duration
-	cleanupInterval    time.Duration
-	UploadTimeout      time.Duration
-	stopChan           chan struct{}
-	ticker             *time.Ticker
-	wg                 sync.WaitGroup
-	SessionIDGenerator func() string
-	mu                 sync.Mutex
-	failedAttemptsMu   sync.Mutex
-	failedAttempts     map[string]*failedAttempt
+	sessions                 map[string]*Session
+	sessionTTL               time.Duration
+	cleanupInterval          time.Duration
+	UploadTimeout            time.Duration
+	uploadTimeout            time.Duration
+	rateLimitWindow          time.Duration
+	rateLimitCleanupInterval time.Duration
+	stopChan                 chan struct{}
+	ticker                   *time.Ticker
+	rateLimitTicker          *time.Ticker
+	wg                       sync.WaitGroup
+	SessionIDGenerator       func() string
+	mu                       sync.Mutex
+	failedAttemptsMu         sync.Mutex
+	failedAttempts           map[string]*failedAttempt
 }
 
 func NewServer() *Server {
@@ -296,13 +301,19 @@ func NewServer() *Server {
 }
 
 func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
+	rlInterval := 5 * time.Minute
+	if cleanupInterval > 0 && cleanupInterval < 5*time.Minute {
+		rlInterval = cleanupInterval
+	}
 	s := &Server{
-		sessions:        make(map[string]*Session),
-		failedAttempts:  make(map[string]*failedAttempt),
-		sessionTTL:      ttl,
-		cleanupInterval: cleanupInterval,
-		UploadTimeout:   30 * time.Second,
-		stopChan:        make(chan struct{}),
+		sessions:                 make(map[string]*Session),
+		failedAttempts:           make(map[string]*failedAttempt),
+		sessionTTL:               ttl,
+		cleanupInterval:          cleanupInterval,
+		UploadTimeout:            30 * time.Second,
+		rateLimitWindow:          1 * time.Minute,
+		rateLimitCleanupInterval: rlInterval,
+		stopChan:                 make(chan struct{}),
 	}
 	s.startSweeper()
 	return s
@@ -315,49 +326,79 @@ func (s *Server) startSweeper() {
 }
 
 func (s *Server) startSweeperLocked() {
-	if s.cleanupInterval <= 0 || s.ticker != nil {
-		return
-	}
 	if s.stopChan == nil {
 		s.stopChan = make(chan struct{})
 	}
-	ticker := time.NewTicker(s.cleanupInterval)
-	s.ticker = ticker
 
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		for {
-			select {
-			case <-ticker.C:
-				s.SweepExpiredSessions()
-			case <-s.stopChan:
-				return
+	if s.cleanupInterval > 0 && s.ticker == nil {
+		ticker := time.NewTicker(s.cleanupInterval)
+		s.ticker = ticker
+
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			for {
+				select {
+				case <-ticker.C:
+					s.SweepExpiredSessions()
+				case <-s.stopChan:
+					return
+				}
 			}
+		}()
+	}
+
+	rlInterval := s.rateLimitCleanupInterval
+	if rlInterval <= 0 {
+		if s.cleanupInterval > 0 && s.cleanupInterval < 5*time.Minute {
+			rlInterval = s.cleanupInterval
+		} else {
+			rlInterval = 5 * time.Minute
 		}
-	}()
+	}
+
+	if rlInterval > 0 && s.rateLimitTicker == nil {
+		rlTicker := time.NewTicker(rlInterval)
+		s.rateLimitTicker = rlTicker
+
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			for {
+				select {
+				case <-rlTicker.C:
+					s.SweepExpiredFailedAttempts()
+				case <-s.stopChan:
+					return
+				}
+			}
+		}()
+	}
 }
 
 func (s *Server) Stop() {
 	s.mu.Lock()
 	if s.ticker != nil {
 		s.ticker.Stop()
-		close(s.stopChan)
 		s.ticker = nil
+	}
+	if s.rateLimitTicker != nil {
+		s.rateLimitTicker.Stop()
+		s.rateLimitTicker = nil
+	}
+	if s.stopChan != nil {
+		select {
+		case <-s.stopChan:
+		default:
+			close(s.stopChan)
+		}
 	}
 	s.mu.Unlock()
 	s.wg.Wait()
 }
 
 func (s *Server) purgeFailedAttempts() {
-	s.failedAttemptsMu.Lock()
-	defer s.failedAttemptsMu.Unlock()
-	now := time.Now()
-	for ip, fa := range s.failedAttempts {
-		if now.Sub(fa.firstSeen) > time.Minute {
-			delete(s.failedAttempts, ip)
-		}
-	}
+	s.SweepExpiredFailedAttempts()
 }
 
 func (s *Server) SweepExpiredSessions() {
@@ -383,17 +424,7 @@ func (s *Server) SweepExpiredSessions() {
 }
 
 func (s *Server) SweepExpiredIPs() {
-	s.failedAttemptsMu.Lock()
-	defer s.failedAttemptsMu.Unlock()
-	if s.failedAttempts == nil {
-		return
-	}
-	now := time.Now()
-	for ip, fa := range s.failedAttempts {
-		if fa == nil || now.Sub(fa.firstSeen) > time.Minute {
-			delete(s.failedAttempts, ip)
-		}
-	}
+	s.SweepExpiredFailedAttempts()
 }
 
 func (s *Server) GetSession(id string) *Session {
@@ -409,7 +440,50 @@ func (s *Server) getSession(id string) *Session {
 	return s.GetSession(id)
 }
 
+func (s *Server) getUploadTimeout() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uploadTimeout > 0 {
+		return s.uploadTimeout
+	}
+	if s.UploadTimeout > 0 {
+		return s.UploadTimeout
+	}
+	return 30 * time.Second
+}
+
+func (s *Server) getRateLimitWindow() time.Duration {
+	s.failedAttemptsMu.Lock()
+	defer s.failedAttemptsMu.Unlock()
+	if s.rateLimitWindow <= 0 {
+		return 1 * time.Minute
+	}
+	return s.rateLimitWindow
+}
+
+func (s *Server) SetRateLimitWindow(d time.Duration) {
+	s.failedAttemptsMu.Lock()
+	defer s.failedAttemptsMu.Unlock()
+	s.rateLimitWindow = d
+}
+
+func (s *Server) SweepExpiredFailedAttempts() {
+	window := s.getRateLimitWindow()
+	s.failedAttemptsMu.Lock()
+	defer s.failedAttemptsMu.Unlock()
+	if s.failedAttempts == nil {
+		return
+	}
+	now := time.Now()
+	for ip, fa := range s.failedAttempts {
+		if fa == nil || now.Sub(fa.firstSeen) > window {
+			delete(s.failedAttempts, ip)
+		}
+	}
+}
+
 func (s *Server) checkFailedAttempts(ip string) bool {
+	window := s.getRateLimitWindow()
 	s.failedAttemptsMu.Lock()
 	defer s.failedAttemptsMu.Unlock()
 	if s.failedAttempts == nil {
@@ -420,7 +494,7 @@ func (s *Server) checkFailedAttempts(ip string) bool {
 	if !ok {
 		return true
 	}
-	if time.Since(fa.firstSeen) > time.Minute {
+	if time.Since(fa.firstSeen) > window {
 		delete(s.failedAttempts, ip)
 		return true
 	}
@@ -428,6 +502,7 @@ func (s *Server) checkFailedAttempts(ip string) bool {
 }
 
 func (s *Server) recordFailedAttempt(ip string) {
+	window := s.getRateLimitWindow()
 	s.failedAttemptsMu.Lock()
 	defer s.failedAttemptsMu.Unlock()
 	if s.failedAttempts == nil {
@@ -436,13 +511,13 @@ func (s *Server) recordFailedAttempt(ip string) {
 	if len(s.failedAttempts) >= maxFailedAttemptsEntries {
 		now := time.Now()
 		for k, fa := range s.failedAttempts {
-			if fa == nil || now.Sub(fa.firstSeen) > time.Minute {
+			if fa == nil || now.Sub(fa.firstSeen) > window {
 				delete(s.failedAttempts, k)
 			}
 		}
 	}
 	fa, ok := s.failedAttempts[ip]
-	if !ok || time.Since(fa.firstSeen) > time.Minute {
+	if !ok || time.Since(fa.firstSeen) > window {
 		if !ok && len(s.failedAttempts) >= maxFailedAttemptsEntries {
 			return
 		}
@@ -1326,6 +1401,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	uploadTimeout := s.getUploadTimeout()
+
 	for {
 		part, err := reader.NextPart()
 		if err == io.EOF {
@@ -1374,13 +1451,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			done := make(chan struct{})
 			defer close(done)
 
-			uploadTimeout := s.UploadTimeout
-			if uploadTimeout <= 0 {
-				uploadTimeout = 30 * time.Second
-			}
-
 			activity := make(chan struct{}, 1)
 			aw := &activityWriter{w: pw, activity: activity}
+
+			var timedOut atomic.Bool
+			errTimeout := fmt.Errorf("upload write timeout: inactive for %v", uploadTimeout)
+			rc := http.NewResponseController(w)
 
 			timer := time.NewTimer(uploadTimeout)
 			defer timer.Stop()
@@ -1399,7 +1475,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 						}
 						timer.Reset(uploadTimeout)
 					case <-timer.C:
-						errTimeout := fmt.Errorf("upload transfer write timeout: inactive for %v", uploadTimeout)
+						timedOut.Store(true)
+						_ = rc.SetReadDeadline(time.Now())
 						sess.CloseUploadPipesIfMatch(pr, pw, errTimeout)
 						pw.CloseWithError(errTimeout)
 						pr.CloseWithError(errTimeout)
@@ -1421,6 +1498,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 			// Stream data to pipe
 			_, uploadErr = io.Copy(aw, part)
+			if timedOut.Load() {
+				uploadErr = errTimeout
+			}
 			select {
 			case <-r.Context().Done():
 				if uploadErr == nil {
@@ -1434,7 +1514,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				pr.CloseWithError(uploadErr)
 				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
 				part.Close()
-				http.Error(w, fmt.Sprintf("upload failed: %v", uploadErr), http.StatusInternalServerError)
+				if timedOut.Load() || strings.Contains(uploadErr.Error(), "upload write timeout") {
+					http.Error(w, fmt.Sprintf("upload transfer failed: %v", uploadErr), http.StatusGatewayTimeout)
+				} else {
+					http.Error(w, fmt.Sprintf("upload failed: %v", uploadErr), http.StatusInternalServerError)
+				}
 				return
 			}
 			pw.Close()
@@ -1444,7 +1528,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, r.Context().Err().Error(), http.StatusInternalServerError)
 				return
 			}
-
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": part.FileName()})
 			return
