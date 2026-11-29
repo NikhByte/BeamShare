@@ -551,6 +551,13 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for EOF after deduplication stream")
 	}
+
+	senderMu.Lock()
+	lastDone := senderDone
+	senderMu.Unlock()
+	if lastDone != nil {
+		<-lastDone
+	}
 }
 
 func TestDownloadFile_InvalidKey(t *testing.T) {
