@@ -175,10 +175,10 @@ export function startBeamSender(options: {
 
     const cleanOutput = output.replace(/\x1b\[[0-9;]*m/g, '');
 
-    // Check if output contains URLs (preserving ?s=<sessionToken> on local and WebRTC URLs)
+    // Check if output contains URLs (preserving ?token= / ?s= on local and WebRTC URLs)
     const directMatch =
       cleanOutput.match(/(http:\/\/[^\s]+)\s+\(numeric IP\)/) ||
-      cleanOutput.match(/http:\/\/(127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+):\d+(?:\/\?[^\s]*)?/);
+      cleanOutput.match(/http:\/\/(?:127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+):\d+(?:\/\?[^\s]*)?/);
     const webrtcMatch = cleanOutput.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
     const relayMatch =
       cleanOutput.match(/(http:\/\/[^\s]+)\s+\(global relay\)/) ||
