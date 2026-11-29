@@ -519,8 +519,8 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				)
 
 				dc.OnClose(func() {
-					pauseCtrl.Close()
 					senderMu.Lock()
+					pauseCtrl.Close()
 					if senderCancel != nil {
 						senderCancel()
 						senderCancel = nil
@@ -541,9 +541,15 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 					if msg.IsString {
 						dataStr := string(msg.Data)
 						if dataStr == "PAUSE" {
-							pauseCtrl.Pause()
+							senderMu.Lock()
+							pc := pauseCtrl
+							senderMu.Unlock()
+							pc.Pause()
 						} else if dataStr == "RESUME" {
-							pauseCtrl.Resume()
+							senderMu.Lock()
+							pc := pauseCtrl
+							senderMu.Unlock()
+							pc.Resume()
 						} else if strings.HasPrefix(dataStr, "UPLOAD_META:") {
 							parts := strings.SplitN(dataStr, ":", 3)
 							if len(parts) == 3 {
@@ -588,27 +594,34 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 								offset, _ = strconv.ParseInt(parts[1], 10, 64)
 							}
 							senderMu.Lock()
+							pauseCtrl.Close()
 							if senderCancel != nil {
 								senderCancel()
-								if senderDone != nil {
-									done := senderDone
-									senderMu.Unlock()
-									select {
-									case <-done:
-									case <-time.After(5 * time.Second):
-									}
-									senderMu.Lock()
-								}
 							}
+							prevDone := senderDone
+							pauseCtrl = newPauseController()
+							streamPauseCtrl := pauseCtrl
 							var streamCtx context.Context
 							streamCtx, senderCancel = context.WithCancel(mainCtx)
-							done := make(chan struct{})
-							senderDone = done
+							doneCh := make(chan struct{})
+							senderDone = doneCh
 							senderMu.Unlock()
 
 							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
-							go func(ctx context.Context, reqOffset int64, done chan struct{}) {
+							go func(ctx context.Context, reqOffset int64, pc *pauseController, waitPrev <-chan struct{}, done chan<- struct{}) {
 								defer close(done)
+								defer pc.Close()
+								if waitPrev != nil {
+									select {
+									case <-waitPrev:
+									case <-time.After(5 * time.Second):
+									}
+								}
+								select {
+								case <-ctx.Done():
+									return
+								default:
+								}
 								fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
 								file, err := os.Open(filePath)
 								if err != nil {
@@ -616,7 +629,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									return
 								}
 								defer file.Close()
-								defer pauseCtrl.Close()
 
 								if reqOffset > 0 {
 									_, err = file.Seek(reqOffset, io.SeekStart)
@@ -699,7 +711,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 										}
 									}
 
-									if !pauseCtrl.WaitIfPaused() {
+									if !pc.WaitIfPaused() {
 										return
 									}
 
@@ -755,7 +767,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									elapsed.Seconds(),
 									ui.FormatSpeed(sentInSession, elapsed),
 								)
-							}(streamCtx, offset, done)
+							}(streamCtx, offset, streamPauseCtrl, prevDone, doneCh)
 						}
 					} else {
 						if uploadFile != nil {
@@ -1118,25 +1130,33 @@ func downloadFile(code string, keyOverride ...string) error {
 	if backend == "" {
 		backend = u.Scheme + "://" + u.Host
 	}
-	var backendToken string
+	var backendToken, backendS string
 	if idx := strings.Index(backend, "?"); idx != -1 {
 		if bVals, err := url.ParseQuery(backend[idx+1:]); err == nil {
 			backendToken = bVals.Get("token")
 			if backendToken == "" {
-				backendToken = bVals.Get("s")
+				backendToken = bVals.Get("t")
 			}
+			backendS = bVals.Get("s")
 		}
 		backend = backend[:idx]
 	}
 	backend = strings.TrimRight(backend, "/")
 
 	s := u.Query().Get("s")
+	if s == "" && backendS != "" {
+		s = backendS
+	}
 	tok := u.Query().Get("token")
 	if tok == "" {
 		tok = u.Query().Get("t")
 	}
-	if s == "" && backendToken != "" {
-		s = backendToken
+	if tok == "" && backendToken != "" {
+		tok = backendToken
+	}
+	bearerToken := tok
+	if bearerToken == "" {
+		bearerToken = s
 	}
 	k := extractKeyFromURL(u)
 	if k == "" {
@@ -1178,9 +1198,16 @@ func downloadFile(code string, keyOverride ...string) error {
 	authQuery := buildAuthQuery()
 
 	metaURL := backend + "/api/meta" + authQuery
+	reqMeta, err := http.NewRequest(http.MethodGet, metaURL, nil)
+	if err != nil {
+		return fmt.Errorf("create meta request: %w", err)
+	}
+	if bearerToken != "" {
+		reqMeta.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
 
 	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
-	respMeta, err := http.Get(metaURL)
+	respMeta, err := http.DefaultClient.Do(reqMeta)
 	if err != nil {
 		return fmt.Errorf("failed to fetch metadata: %w", err)
 	}
@@ -1197,9 +1224,16 @@ func downloadFile(code string, keyOverride ...string) error {
 	ui.PrintFileMeta(meta.Name, meta.Size)
 
 	downloadURL := backend + "/api/download" + authQuery
+	reqDL, err := http.NewRequest(http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return fmt.Errorf("create download request: %w", err)
+	}
+	if bearerToken != "" {
+		reqDL.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
 
 	fmt.Printf("  %s\n", dimStr("Starting download..."))
-	respDL, err := http.Get(downloadURL)
+	respDL, err := http.DefaultClient.Do(reqDL)
 	if err != nil {
 		return fmt.Errorf("failed to start download: %w", err)
 	}
