@@ -23,6 +23,12 @@ describe('Gaze Web Receiver Test Suite', () => {
     window = dom.window;
     document = window.document;
 
+    global.fetch = window.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ name: 'test.txt', size: 1024, mime: 'text/plain' })
+    });
+
     window.HTMLCanvasElement.prototype.getContext = function() {
       return {
         fillRect: () => {}, clearRect: () => {}, getImageData: () => ({ data: [] }), putImageData: () => {},
@@ -201,6 +207,7 @@ describe('Gaze Web Receiver Test Suite', () => {
 
   test('Service Worker Registration & data-sw-ready attribute', async () => {
     const origFetch = global.fetch;
+    const origWindowFetch = window.fetch;
     global.fetch = window.fetch = () => new Promise(() => {});
 
     let readyResolver;
@@ -249,7 +256,8 @@ describe('Gaze Web Receiver Test Suite', () => {
         delete global.navigator.serviceWorker;
       }
     }
-    global.fetch = window.fetch = origFetch;
+    global.fetch = origFetch;
+    window.fetch = origWindowFetch;
   });
 
   test('Render File Metadata Card', () => {
@@ -883,10 +891,9 @@ describe('Gaze Web Sender Test Suite', () => {
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
     global.fetch = window.fetch = async (url) => {
-      externalRequests.push(url.toString());
-      if (url.includes('/poll')) {
-        return { ok: false, status: 404 };
-      }
+      const urlStr = url.toString();
+      externalRequests.push(urlStr);
+      if (urlStr.includes('/poll')) return { ok: false, status: 404 };
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
     global.fetch = window.fetch;

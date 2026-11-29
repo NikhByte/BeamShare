@@ -532,8 +532,8 @@ function getSessionToken() {
 function getBackendURL() {
   const params = new URLSearchParams(window.location.search);
   let backend = window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
-  if (!backend) {
-    backend = window.location.origin;
+  if (!backend || backend === 'null') {
+    backend = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
     if (backend.includes('vercel.app') || backend.startsWith('file://')) {
       backend = 'https://beamshare.onrender.com';
     }
@@ -2623,7 +2623,7 @@ function init() {
   });
 
   initSpotlight();
-  if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+  if (typeof window !== 'undefined' && !window.__BEAM_TEST_ENV__) {
     bootstrap();
   }
 }
@@ -2919,7 +2919,7 @@ async function startHTTPDownload() {
           while (encBuffer.length >= 4) {
             const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
             const frameLen = dv.getUint32(0, false);
-            const maxFrameSize = 65536 + 12 + 16; // 64KB chunk + 12B nonce + 16B tag
+            const maxFrameSize = 1024 * 1024; // 1MB maximum frame limit
             if (frameLen < 12 || frameLen > maxFrameSize) {
               console.error("Invalid encrypted frame size:", frameLen);
               encBuffer = new Uint8Array(0);
@@ -3487,7 +3487,19 @@ async function startWebRTC() {
  * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
+function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pollMs = 250) {
+  let threshold = targetThreshold;
+  let effectivePollMs = 250;
+
+  if (typeof lowWatermark === 'number' && lowWatermark > 1000 && lowWatermark < targetThreshold) {
+    threshold = lowWatermark;
+    if (typeof pollMs === 'number' && pollMs > 0 && pollMs <= 1000) {
+      effectivePollMs = pollMs;
+    }
+  } else if (typeof lowWatermark === 'number' && lowWatermark > 0 && lowWatermark <= 1000) {
+    effectivePollMs = lowWatermark;
+  }
+
   if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
     return Promise.reject(new Error("Data channel is closed or closing"));
   }
@@ -3496,10 +3508,10 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
   }
 
   try {
-    dc.bufferedAmountLowThreshold = targetThreshold;
+    dc.bufferedAmountLowThreshold = threshold;
   } catch (e) {}
 
-  if (dc.bufferedAmount <= targetThreshold) {
+  if (dc.bufferedAmount <= threshold) {
     return Promise.resolve();
   }
 
@@ -3541,7 +3553,8 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
       }
     } catch (e) {}
 
-    if (dc.bufferedAmount <= targetThreshold) {
+    // Immediately re-evaluate bufferedAmount after attaching listener
+    if (dc.bufferedAmount <= threshold) {
       cleanup();
       return resolve();
     }
@@ -3557,17 +3570,80 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
         reject(new Error("Data channel is no longer open"));
         return;
       }
-      if (dc.bufferedAmount <= targetThreshold) {
+      if (dc.bufferedAmount <= threshold) {
         cleanup();
         resolve();
       }
-    }, pollMs);
+    }, effectivePollMs);
   });
 }
 
-function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 250) {
-  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
-  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
+function waitForDataChannelBuffer(dc, targetAmount = 1024 * 1024, lowThreshold = 512 * 1024, pollMs = 250) {
+  return new Promise((resolve, reject) => {
+    if (!dc || dc.readyState !== 'open') {
+      return reject(new Error("Data channel is closed or closing"));
+    }
+
+    const threshold = lowThreshold !== undefined && lowThreshold !== null ? lowThreshold : targetAmount;
+    dc.bufferedAmountLowThreshold = threshold;
+
+    if (dc.bufferedAmount <= targetAmount) {
+      return resolve();
+    }
+
+    let timer = null;
+    let resolved = false;
+
+    const cleanup = () => {
+      if (resolved) return;
+      resolved = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      try {
+        dc.removeEventListener('bufferedamountlow', onLow);
+        dc.removeEventListener('close', onClose);
+        dc.removeEventListener('error', onClose);
+      } catch (e) {}
+    };
+
+    const onLow = () => {
+      cleanup();
+      resolve();
+    };
+
+    const onClose = () => {
+      cleanup();
+      reject(new Error("Data channel is closed or closing"));
+    };
+
+    try {
+      dc.addEventListener('bufferedamountlow', onLow);
+      dc.addEventListener('close', onClose);
+      dc.addEventListener('error', onClose);
+    } catch (e) {
+      cleanup();
+      return resolve();
+    }
+
+    // Immediate post-listener re-check
+    if (dc.bufferedAmount <= threshold) {
+      cleanup();
+      return resolve();
+    }
+
+    // Periodic fallback timer
+    timer = setInterval(() => {
+      if (!dc || dc.readyState !== 'open') {
+        onClose();
+        return;
+      }
+      if (dc.bufferedAmount <= threshold) {
+        onLow();
+      }
+    }, pollMs);
+  });
 }
 
 // ── Phone-to-Laptop Upload Handler ───────────────────────────────────────────
@@ -3721,14 +3797,17 @@ function appendTerminalText(text) {
 }
 
 function showDone(name, size, mode) {
-  if (typeof localStorage !== 'undefined') {
+  if (typeof localStorage !== 'undefined' && localStorage && localStorage.removeItem) {
     try { localStorage.removeItem('beam_resume'); } catch (_) {}
   }
-  document.getElementById('done-sub').textContent = `${name} · ${formatBytes(size)}`;
+  const doneSub = document.getElementById('done-sub');
+  if (doneSub) doneSub.textContent = `${name} · ${formatBytes(size)}`;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
   const speed   = formatBytes(size / (elapsed || 1)) + '/s';
-  document.getElementById('done-meta').innerHTML =
-    `<span>${mode}</span><span>${elapsed}s · avg ${speed}</span>`;
+  const doneMeta = document.getElementById('done-meta');
+  if (doneMeta) {
+    doneMeta.innerHTML = `<span>${mode}</span><span>${elapsed}s · avg ${speed}</span>`;
+  }
 
   const doneTitle = document.getElementById('done-title');
   const doneShare = document.getElementById('done-share-container');
@@ -4276,6 +4355,7 @@ async function startSenderSharing() {
     // are pushed to the relay instead of blocking QR display.
     await waitForInitialICECandidate(senderPeerConnection, localCandidates);
 
+
     setLoadingSub('Publishing SDP offer to relay…');
     const stateRes = await fetch(`${backend}/relay/state?session=${senderSessionID}`, {
       method: 'POST',
@@ -4294,7 +4374,8 @@ async function startSenderSharing() {
     senderStatePublished = true;
     publishCandidateUpdate();
 
-    const shareURL = new URL(window.location.origin);
+    const baseOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
+    const shareURL = new URL(baseOrigin);
     shareURL.searchParams.set('s', senderSessionID);
     shareURL.searchParams.set('backend', backend);
     shareURL.searchParams.set('mode', 'webrtc');
@@ -4528,6 +4609,8 @@ async function startSenderPolling(backend) {
         document.getElementById('send-status-label').textContent = "Receiving file from relay…";
         await receiveFileFromHTTP(backend, data.filename);
         break;
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 1000));
       }
     } catch (err) {
       console.warn("Polling error:", err);
