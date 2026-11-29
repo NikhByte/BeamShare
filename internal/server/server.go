@@ -293,6 +293,46 @@ func extractCandidateTokens(r *http.Request) []string {
 	return candidates
 }
 
+func (s *Server) isTrustedOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, trusted := range s.trustedOrigins {
+		if strings.EqualFold(origin, trusted) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) validateRequestAuth(r *http.Request) bool {
+	s.mu.RLock()
+	expectedToken := s.sessionToken
+	trustedOrigins := append([]string(nil), s.trustedOrigins...)
+	s.mu.RUnlock()
+
+	if expectedToken != "" {
+		for _, cand := range extractCandidateTokens(r) {
+			if subtle.ConstantTimeCompare([]byte(cand), []byte(expectedToken)) == 1 {
+				return true
+			}
+		}
+	}
+
+	origin := r.Header.Get("Origin")
+	if origin != "" {
+		for _, trusted := range trustedOrigins {
+			if strings.EqualFold(origin, trusted) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return s.AuthMiddleware(next).ServeHTTP
 }
@@ -305,33 +345,8 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		s.mu.RLock()
-		expectedToken := s.sessionToken
-		trustedOrigins := append([]string(nil), s.trustedOrigins...)
-		s.mu.RUnlock()
-
-		isValidToken := false
-		if expectedToken != "" {
-			for _, cand := range extractCandidateTokens(r) {
-				if subtle.ConstantTimeCompare([]byte(cand), []byte(expectedToken)) == 1 {
-					isValidToken = true
-					break
-				}
-			}
-		}
-
-		origin := r.Header.Get("Origin")
-		isTrustedOrigin := false
-		if origin != "" {
-			for _, trusted := range trustedOrigins {
-				if strings.EqualFold(origin, trusted) {
-					isTrustedOrigin = true
-					break
-				}
-			}
-		}
-
-		if !isValidToken && !isTrustedOrigin {
+		if !s.validateRequestAuth(r) {
+			// Unauthenticated responses must NOT contain wildcard CORS or PNA headers.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -341,7 +356,8 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 		}
 
 		// Authenticated request: reflect Origin ONLY for validated local hosts or explicitly trusted origins (never '*' or PNA)
-		if origin != "" && (isAllowedOrigin(origin) || isTrustedOrigin) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && (isAllowedOrigin(origin) || s.isTrustedOrigin(origin)) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
@@ -354,7 +370,7 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			if reqHeaders != "" {
 				w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 			} else {
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, Authorization, X-Beam-Token")
+				w.Header().Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Beam-Token, Authorization")
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return
