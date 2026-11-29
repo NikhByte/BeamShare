@@ -196,16 +196,23 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	defer senderSession.Close()
 
 	mainCtx, mainCancel := context.WithCancel(context.Background())
-	defer mainCancel()
+	var (
+		senderCancel context.CancelFunc
+		senderDone   chan struct{}
+		senderMu     sync.Mutex
+	)
+	defer func() {
+		mainCancel()
+		senderMu.Lock()
+		done := senderDone
+		senderMu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}()
 
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
 		close(txDCReady)
-
-		var (
-			senderCancel context.CancelFunc
-			senderMu     sync.Mutex
-			senderDone   chan struct{}
-		)
 
 		dc.OnClose(func() {
 			senderMu.Lock()
@@ -233,21 +240,20 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					senderCancel()
 				}
 				prevDone := senderDone
-				thisDone := make(chan struct{})
-				senderDone = thisDone
 				var ctx context.Context
 				ctx, senderCancel = context.WithCancel(mainCtx)
+				doneCh := make(chan struct{})
+				senderDone = doneCh
 				senderMu.Unlock()
 
-				go func(ctx context.Context, prevDone, thisDone chan struct{}) {
-					defer close(thisDone)
-					if prevDone != nil {
-						<-prevDone
+				go func(ctx context.Context, waitPrev <-chan struct{}, done chan<- struct{}) {
+					defer close(done)
+					if waitPrev != nil {
+						<-waitPrev
 					}
 					if ctx.Err() != nil {
 						return
 					}
-
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
@@ -259,6 +265,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 						if err != nil {
 							return
 						}
+					}
+
+					if ctx.Err() != nil {
+						return
 					}
 
 					metaHeader := fmt.Sprintf("META:%s:%d", filepath.Base(filePath), fileSize)
@@ -296,6 +306,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 						n, err := file.Read(buffer)
 						if n > 0 {
+							if ctx.Err() != nil {
+								return
+							}
 							chunk := make([]byte, n)
 							copy(chunk, buffer[:n])
 							errSend := dc.Send(chunk)
@@ -308,6 +321,8 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 							break
 						}
 					}
+
+					_ = file.Close()
 
 					dc.SetBufferedAmountLowThreshold(0)
 					for dc.BufferedAmount() > 0 {
@@ -324,7 +339,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 
 					dc.SendText("EOF")
-				}(ctx, prevDone, thisDone)
+				}(ctx, prevDone, doneCh)
 			}
 		})
 	}
@@ -427,6 +442,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	var receivedBuf bytes.Buffer
 	eofChan := make(chan struct{})
 	firstChunkReceived := make(chan struct{}, 1)
+	metaCount := 0
 
 	rxDC.OnMessage(func(msg webrtc.DataChannelMessage) {
 		mu.Lock()
@@ -434,16 +450,21 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 		if msg.IsString {
 			str := string(msg.Data)
 			if strings.HasPrefix(str, "META:") {
+				metaCount++
 				receivedBuf.Reset()
 			} else if str == "EOF" {
-				select {
-				case <-eofChan:
-				default:
-					close(eofChan)
+				if metaCount >= 2 {
+					select {
+					case <-eofChan:
+					default:
+						close(eofChan)
+					}
 				}
 			}
 		} else {
-			receivedBuf.Write(msg.Data)
+			if metaCount >= 2 {
+				receivedBuf.Write(msg.Data)
+			}
 			select {
 			case firstChunkReceived <- struct{}{}:
 			default:
