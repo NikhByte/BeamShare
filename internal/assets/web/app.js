@@ -2847,6 +2847,7 @@ async function startHTTPDownload() {
 
     while (true) {
       const { done, value } = await reader.read();
+      if (done) break;
 
       if (value && value.length > 0) {
         if (decryptionKey) {
@@ -3743,7 +3744,7 @@ function renderFileCard(meta) {
 function triggerSave(blob, name) {
   const url = URL.createObjectURL(blob);
   triggerSaveURL(url, name);
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
 function triggerSaveURL(url, name) {
@@ -3754,7 +3755,6 @@ function triggerSaveURL(url, name) {
     if (a.parentNode) {
       a.parentNode.removeChild(a);
     }
-    URL.revokeObjectURL(url);
   }, 5000);
 }
 
@@ -4803,6 +4803,7 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    init,
     waitForDataChannelBuffer,
     waitForBufferedAmountLow,
     waitForInitialICECandidate,
