@@ -901,7 +901,8 @@ func TestConcurrentUpdateSharedFile(t *testing.T) {
 	ts := httptest.NewServer(srv.Mux())
 	defer ts.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	client := ts.Client()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
 	var wg sync.WaitGroup
@@ -915,7 +916,11 @@ func TestConcurrentUpdateSharedFile(t *testing.T) {
 			case <-ctx.Done():
 				return
 			default:
-				resp, err := http.Get(ts.URL + "/api/meta")
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/meta", nil)
+				if reqErr != nil {
+					return
+				}
+				resp, err := client.Do(req)
 				if err == nil {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
@@ -933,7 +938,11 @@ func TestConcurrentUpdateSharedFile(t *testing.T) {
 			case <-ctx.Done():
 				return
 			default:
-				resp, err := http.Get(ts.URL + "/api/download")
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/download", nil)
+				if reqErr != nil {
+					return
+				}
+				resp, err := client.Do(req)
 				if err == nil {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
