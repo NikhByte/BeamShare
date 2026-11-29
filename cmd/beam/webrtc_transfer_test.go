@@ -64,7 +64,15 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	})
 
 	rxDCChan := make(chan *webrtc.DataChannel, 1)
+	receiverOpen := make(chan struct{})
+	var rxOpenOnce sync.Once
 	receiverPC.OnDataChannel(func(dc *webrtc.DataChannel) {
+		dc.OnOpen(func() {
+			rxOpenOnce.Do(func() { close(receiverOpen) })
+		})
+		if dc.ReadyState() == webrtc.DataChannelStateOpen {
+			rxOpenOnce.Do(func() { close(receiverOpen) })
+		}
 		rxDCChan <- dc
 	})
 
@@ -73,6 +81,12 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 		Ordered: &ordered,
 	})
 	require.NoError(t, err)
+
+	senderOpen := make(chan struct{})
+	var txOpenOnce sync.Once
+	senderDC.OnOpen(func() {
+		txOpenOnce.Do(func() { close(senderOpen) })
+	})
 
 	offer, err := senderPC.CreateOffer(nil)
 	require.NoError(t, err)
@@ -107,30 +121,6 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	case receiverDC = <-rxDCChan:
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for receiver DataChannel")
-	}
-
-	senderOpen := make(chan struct{})
-	var senderOnce sync.Once
-	closeSenderOpen := func() {
-		senderOnce.Do(func() {
-			close(senderOpen)
-		})
-	}
-	senderDC.OnOpen(closeSenderOpen)
-	if senderDC.ReadyState() == webrtc.DataChannelStateOpen {
-		closeSenderOpen()
-	}
-
-	receiverOpen := make(chan struct{})
-	var receiverOnce sync.Once
-	closeReceiverOpen := func() {
-		receiverOnce.Do(func() {
-			close(receiverOpen)
-		})
-	}
-	receiverDC.OnOpen(closeReceiverOpen)
-	if receiverDC.ReadyState() == webrtc.DataChannelStateOpen {
-		closeReceiverOpen()
 	}
 
 	select {
