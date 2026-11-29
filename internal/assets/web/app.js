@@ -536,8 +536,8 @@ function getSessionToken() {
 function getBackendURL() {
   const params = new URLSearchParams(window.location.search);
   let backend = window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
-  if (!backend) {
-    backend = window.location.origin;
+  if (!backend || backend === 'null') {
+    backend = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
     if (backend.includes('vercel.app') || backend.startsWith('file://')) {
       backend = 'https://beamshare.onrender.com';
     }
@@ -2918,7 +2918,7 @@ async function startHTTPDownload() {
           while (encBuffer.length >= 4) {
             const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
             const frameLen = dv.getUint32(0, false);
-            const maxFrameSize = 65536 + 12 + 16; // 64KB chunk + 12B nonce + 16B tag
+            const maxFrameSize = 1024 * 1024; // 1MB maximum frame limit
             if (frameLen < 12 || frameLen > maxFrameSize) {
               console.error("Invalid encrypted frame size:", frameLen);
               encBuffer = new Uint8Array(0);
@@ -3490,8 +3490,9 @@ function waitForDataChannelBuffer(dc, targetThreshold = 1024 * 1024, lowThreshol
     return Promise.reject(new Error("Data channel is no longer open"));
   }
 
+  const threshold = lowThreshold !== undefined && lowThreshold !== null ? lowThreshold : targetThreshold;
   try {
-    dc.bufferedAmountLowThreshold = lowThreshold;
+    dc.bufferedAmountLowThreshold = threshold;
   } catch (e) {}
 
   if (dc.bufferedAmount <= targetThreshold) {
@@ -3536,7 +3537,7 @@ function waitForDataChannelBuffer(dc, targetThreshold = 1024 * 1024, lowThreshol
       }
     } catch (e) {}
 
-    if (dc.bufferedAmount <= targetThreshold) {
+    if (dc.bufferedAmount <= threshold) {
       cleanup();
       return resolve();
     }
@@ -3552,7 +3553,7 @@ function waitForDataChannelBuffer(dc, targetThreshold = 1024 * 1024, lowThreshol
         reject(new Error("Data channel is no longer open"));
         return;
       }
-      if (dc.bufferedAmount <= targetThreshold) {
+      if (dc.bufferedAmount <= threshold) {
         cleanup();
         resolve();
       }
@@ -4288,7 +4289,8 @@ async function startSenderSharing() {
     senderStatePublished = true;
     publishCandidateUpdate();
 
-    const shareURL = new URL(window.location.origin);
+    const baseOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
+    const shareURL = new URL(baseOrigin);
     shareURL.searchParams.set('s', senderSessionID);
     shareURL.searchParams.set('backend', backend);
     shareURL.searchParams.set('mode', 'webrtc');
