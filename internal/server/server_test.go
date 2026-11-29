@@ -168,18 +168,6 @@ func TestWriteLive_Truncation(t *testing.T) {
 	srv.WriteLive(part2)
 
 	backlog := srv.GetLiveBacklog()
-
-	// We expect the first part (which is 'A's) to be truncated because it exceeds 1MB.
-	// Actually, wait, let's look at the logic.
-	// len(liveData) = 1048576 + 12 = 1048588
-	// maxLiveBacklog = 1048576
-	// truncateIdx = 1048588 - 1048576 = 12
-	// It searches for \n in liveData[12:].
-	// Since part1 ends at 1048575, \n is at 1048575.
-	// So it finds \n and slices after it.
-	// This means the kept backlog will just be part2!
-
-	// Let's verify.
 	assert.Equal(t, part2, backlog)
 }
 
@@ -300,9 +288,11 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
+	token := srv.SessionToken()
+
 	// 1. Full Download without Range header
 	t.Run("Full Download", func(t *testing.T) {
-		resp, err := http.Get(ts.URL + "/api/download?s=" + srv.SessionToken())
+		resp, err := http.Get(ts.URL + "/api/download?s=" + token)
 		require.NoError(t, err)
 		defer resp.Body.Close()
 
@@ -317,7 +307,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 
 	// 2. Initial Range: bytes=0-9
 	t.Run("Initial Range bytes=0-9", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+srv.SessionToken(), nil)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=0-9")
 
@@ -336,7 +326,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 
 	// 3. Open-ended Resumption Range: bytes=20-
 	t.Run("Resume Range bytes=20-", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+srv.SessionToken(), nil)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=20-")
 
@@ -356,7 +346,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 
 	// 4. Suffix Range: bytes=-10 (last 10 bytes)
 	t.Run("Suffix Range bytes=-10", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+srv.SessionToken(), nil)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=-10")
 
@@ -375,7 +365,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 
 	// 5. Unsatisfiable Range: bytes=5000-6000
 	t.Run("Unsatisfiable Range", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+srv.SessionToken(), nil)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=5000-6000")
 
@@ -389,7 +379,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 
 	// 6. Preflight CORS OPTIONS
 	t.Run("CORS Preflight", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/download?s="+srv.SessionToken(), nil)
+		req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/download?s="+token, nil)
 		require.NoError(t, err)
 
 		resp, err := http.DefaultClient.Do(req)
@@ -431,6 +421,8 @@ func TestPNAHeaders(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
+	token := srv.SessionToken()
+
 	endpoints := []struct {
 		path   string
 		method string // for the standard request
@@ -443,38 +435,50 @@ func TestPNAHeaders(t *testing.T) {
 	}
 
 	for _, ep := range endpoints {
-		t.Run(fmt.Sprintf("OPTIONS %s", ep.path), func(t *testing.T) {
-			sep := "?"
-			if strings.Contains(ep.path, "?") {
-				sep = "&"
-			}
-			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path+sep+"s="+srv.SessionToken(), nil)
+		t.Run(fmt.Sprintf("Unauthenticated OPTIONS %s returns 401 without PNA", ep.path), func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path, nil)
 			require.NoError(t, err)
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+		})
+
+		t.Run(fmt.Sprintf("Authenticated OPTIONS %s", ep.path), func(t *testing.T) {
+			delim := "?"
+			if strings.Contains(ep.path, "?") {
+				delim = "&"
+			}
+			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path+delim+"s="+token, nil)
+			require.NoError(t, err)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 			assert.Equal(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
 
-		t.Run(fmt.Sprintf("%s %s", ep.method, ep.path), func(t *testing.T) {
-			var req *http.Request
-			sep := "?"
+		t.Run(fmt.Sprintf("Authenticated %s %s", ep.method, ep.path), func(t *testing.T) {
+			delim := "?"
 			if strings.Contains(ep.path, "?") {
-				sep = "&"
+				delim = "&"
 			}
-			authedPath := ep.path + sep + "s=" + srv.SessionToken()
+			var req *http.Request
 			if ep.method == http.MethodPost {
-				// Upload requires multipart form data, so we'll construct a basic one just to get headers back
 				var b bytes.Buffer
 				writer := multipart.NewWriter(&b)
-				writer.Close() // empty form
-				req, err = http.NewRequest(http.MethodPost, ts.URL+authedPath, &b)
+				writer.Close()
+				req, err = http.NewRequest(http.MethodPost, ts.URL+ep.path+delim+"s="+token, &b)
 				require.NoError(t, err)
 				req.Header.Set("Content-Type", writer.FormDataContentType())
 			} else {
-				req, err = http.NewRequest(ep.method, ts.URL+authedPath, nil)
+				req, err = http.NewRequest(ep.method, ts.URL+ep.path+delim+"s="+token, nil)
 				require.NoError(t, err)
 			}
 
@@ -485,6 +489,122 @@ func TestPNAHeaders(t *testing.T) {
 			assert.Equal(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
 	}
+}
+
+func TestSessionTokenAuthAndCORS(t *testing.T) {
+	srv, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Mux())
+	defer ts.Close()
+
+	token := srv.SessionToken()
+	require.NotEmpty(t, token)
+	assert.GreaterOrEqual(t, len(token), 32)
+
+	// 1. Unauthenticated request returns 401 Unauthorized with JSON error and NO CORS/PNA headers
+	t.Run("Unauthenticated GET /api/meta returns 401", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "https://untrusted.com")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+
+		var errResp map[string]string
+		err = json.NewDecoder(resp.Body).Decode(&errResp)
+		require.NoError(t, err)
+		assert.Contains(t, errResp["error"], "unauthorized")
+	})
+
+	// 2. Unauthenticated OPTIONS preflight returns 401 Unauthorized without CORS/PNA
+	t.Run("Unauthenticated OPTIONS /api/meta returns 401", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "https://untrusted.com")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+	})
+
+	// 3. Authenticated via ?s= query parameter
+	t.Run("Authenticated GET /api/meta with ?s=", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?s="+token, nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "https://trusted-client.com")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "https://trusted-client.com", resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+	})
+
+	// 4. Authenticated via ?token= query parameter
+	t.Run("Authenticated GET /api/meta with ?token=", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+token, nil)
+		require.NoError(t, err)
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	// 5. Authenticated via Authorization Bearer header
+	t.Run("Authenticated GET /api/meta with Authorization Bearer header", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	// 6. Authenticated via X-Beam-Token header
+	t.Run("Authenticated GET /api/meta with X-Beam-Token header", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Beam-Token", token)
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	// 7. Explicitly trusted origin access without token
+	t.Run("Trusted Origin GET /api/meta without token", func(t *testing.T) {
+		srv.SetTrustedOrigins([]string{"https://app.beamshare.io"})
+
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "https://app.beamshare.io")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "https://app.beamshare.io", resp.Header.Get("Access-Control-Allow-Origin"))
+	})
 }
 
 func TestLiveStream_ConcurrentSubscribersStress(t *testing.T) {
@@ -722,6 +842,103 @@ func TestConcurrentMetaDownloadUpdateSharedFile(t *testing.T) {
 		}
 	}()
 
+	wg.Wait()
+}
+
+func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	file1Path := filepath.Join(tmpDir, "file1.txt")
+	file2Path := filepath.Join(tmpDir, "file2.pdf")
+	file1Content := []byte("Hello World File 1 Data")
+	file2Content := []byte("Hello World File 2 Data PDF format")
+
+	require.NoError(t, os.WriteFile(file1Path, file1Content, 0644))
+	require.NoError(t, os.WriteFile(file2Path, file2Content, 0644))
+
+	srv, err := New(file1Path, 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Mux())
+	defer ts.Close()
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Concurrently query /api/meta
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := ts.Client()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					resp, err := client.Get(ts.URL + "/api/meta?s=" + srv.SessionToken())
+					if err == nil {
+						assert.Equal(t, http.StatusOK, resp.StatusCode)
+						assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+						var meta FileMeta
+						assert.NoError(t, json.NewDecoder(resp.Body).Decode(&meta))
+						resp.Body.Close()
+					}
+				}
+			}
+		}()
+	}
+
+	// Concurrently query /api/download
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := ts.Client()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					resp, err := client.Get(ts.URL + "/api/download?s=" + srv.SessionToken())
+					if err == nil {
+						assert.Equal(t, http.StatusOK, resp.StatusCode)
+						body, err := io.ReadAll(resp.Body)
+						resp.Body.Close()
+						assert.NoError(t, err)
+						assert.NotEmpty(t, body)
+					}
+				}
+			}
+		}()
+	}
+
+	// Concurrently mutate state via UpdateSharedFile
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			toggle := false
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					if toggle {
+						srv.UpdateSharedFile(file1Path, "file1.txt", int64(len(file1Content)))
+					} else {
+						srv.UpdateSharedFile(file2Path, "file2.pdf", int64(len(file2Content)))
+					}
+					toggle = !toggle
+					time.Sleep(2 * time.Millisecond)
+				}
+			}
+		}(i)
+	}
+
+	// Run stress test for 500 milliseconds
+	time.Sleep(500 * time.Millisecond)
+	close(stopCh)
 	wg.Wait()
 }
 

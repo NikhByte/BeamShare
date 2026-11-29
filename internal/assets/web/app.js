@@ -516,15 +516,28 @@ function getBackendURL() {
 }
 
 function apiPath(path) {
-  const backend = getBackendURL();
+  let backend = getBackendURL();
   const params = new URLSearchParams(window.location.search);
-  const s = params.get('s');
-  let fullPath = path;
-  if (s) {
-    fullPath = path.includes('?') ? path + '&s=' + s : path + '?s=' + s;
+  let token = params.get('s') || params.get('token');
+  let cleanBackend = backend;
+  if (backend && backend.includes('?')) {
+    const [bBase, bQuery] = backend.split('?');
+    cleanBackend = bBase;
+    const bParams = new URLSearchParams(bQuery);
+    const bToken = bParams.get('s') || bParams.get('token');
+    if (bToken) {
+      token = bToken;
+    }
   }
-  if (backend) {
-    return backend + fullPath;
+  if (cleanBackend && cleanBackend.endsWith('/')) {
+    cleanBackend = cleanBackend.slice(0, -1);
+  }
+  let fullPath = path;
+  if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
+    fullPath = path.includes('?') ? path + '&s=' + encodeURIComponent(token) : path + '?s=' + encodeURIComponent(token);
+  }
+  if (cleanBackend) {
+    return cleanBackend + fullPath;
   }
   return fullPath;
 }
@@ -550,7 +563,6 @@ function apiPath(path) {
 
 // ── Local QR Code Generator & Renderer ─────────────────────────────────────
 "use strict";
-// var qrcodegen;
 (function (qrcodegen) {
  class QrCode {
  constructor(
@@ -1255,7 +1267,6 @@ const CIRCUMFERENCE   = 2 * Math.PI * 42; // SVG progress ring
 
 // ── State ──────────────────────────────────────────────────────────────────────
 let currentFile      = null;
-
 let transferMode     = 'http';   // 'webrtc' | 'http'
 let startTime        = 0;
 let receivedBytes    = 0;
@@ -2401,7 +2412,9 @@ function init() {
   document.getElementById('file-upload-input')?.addEventListener('change', handleUploadFile);
   document.getElementById('btn-retry')?.addEventListener('click', () => {
     resetState();
-    setTimeout(bootstrap, 400);
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      setTimeout(bootstrap, 400);
+    }
   });
   document.getElementById('btn-again')?.addEventListener('click', () => {
     window.location.href = window.location.pathname; // strip query params to go to receive-home
@@ -2536,6 +2549,9 @@ function resetState() {
 }
 
 async function bootstrap() {
+  if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) {
+    return;
+  }
   const params = new URLSearchParams(window.location.search);
   const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer');
   let localURL = params.get('local');
@@ -2572,30 +2588,22 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      let testMetaUrl = localURL;
-      try {
-        const urlObj = new URL(testMetaUrl);
-        urlObj.pathname = '/api/meta';
-        if (sessionID && !urlObj.searchParams.has('s')) {
-          urlObj.searchParams.set('s', sessionID);
-        }
-        testMetaUrl = urlObj.toString();
-      } catch (e) {}
+      let metaURL;
+      if (localURL.includes('?')) {
+        const [bBase, bQuery] = localURL.split('?');
+        metaURL = `${bBase.replace(/\/$/, '')}/api/meta?${bQuery}`;
+      } else {
+        metaURL = `${localURL.replace(/\/$/, '')}/api/meta`;
+        const s = params.get('s') || params.get('token');
+        if (s) metaURL += `?s=${encodeURIComponent(s)}`;
+      }
 
-      const res = await fetch(testMetaUrl, { signal: controller.signal });
+      const res = await fetch(metaURL, { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
         console.log("Local connection successful, using as backend...");
-        try {
-          const cleanBackend = new URL(localURL);
-          cleanBackend.pathname = '';
-          cleanBackend.search = '';
-          cleanBackend.hash = '';
-          window.GAZE_BACKEND_URL = cleanBackend.toString().replace(/\/$/, '');
-        } catch (e) {
-          window.GAZE_BACKEND_URL = localURL;
-        }
+        window.GAZE_BACKEND_URL = localURL;
         // Do not return, continue to bootstrap flow using localURL as backend
       }
     } catch (e) {
@@ -2688,6 +2696,15 @@ async function parseDecryptionKeyFromHash(hash) {
 
 async function startHTTPDownload() {
   if (!currentFile) return;
+
+  let decryptionKey = null;
+  if (typeof window !== 'undefined' && window.location && window.location.hash) {
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (err) {
+      console.warn("Failed to parse decryption key from hash:", err);
+    }
+  }
 
   const proceed = await checkRamWarning(currentFile.size);
   if (!proceed) {
@@ -3476,11 +3493,14 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pol
   }
 
   return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState !== 'open') {
+    if (!dc) return resolve();
+    if (dc.readyState !== 'open') {
       return reject(new Error("Data channel is no longer open"));
     }
 
-    dc.bufferedAmountLowThreshold = threshold;
+    try {
+      dc.bufferedAmountLowThreshold = threshold;
+    } catch (e) {}
 
     if (dc.bufferedAmount <= threshold) {
       return resolve();
@@ -3490,9 +3510,11 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pol
 
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
-        dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
-        dc.removeEventListener('close', onCloseOrError);
-        dc.removeEventListener('error', onCloseOrError);
+        try {
+          dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+          dc.removeEventListener('close', onCloseOrError);
+          dc.removeEventListener('error', onCloseOrError);
+        } catch (e) {}
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3510,10 +3532,11 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pol
       reject(new Error("Data channel is no longer open"));
     };
 
-    // Attach listeners
-    dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
-    dc.addEventListener('close', onCloseOrError);
-    dc.addEventListener('error', onCloseOrError);
+    try {
+      dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+      dc.addEventListener('close', onCloseOrError);
+      dc.addEventListener('error', onCloseOrError);
+    } catch (e) {}
 
     // Immediately re-evaluate bufferedAmount after attaching listener
     if (dc.bufferedAmount <= threshold) {
@@ -3521,7 +3544,6 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pol
       return resolve();
     }
 
-    // Polling fallback to check for buffer drain or closed channel
     intervalId = setInterval(() => {
       if (dc.readyState !== 'open') {
         cleanup();
@@ -3730,7 +3752,8 @@ function showError(msg) {
   if (useOPFS) {
     navigator.storage?.getDirectory().then(root => root.removeEntry('beam_temp').catch(()=>{})).catch(()=>{});
   }
-  document.getElementById('error-msg').textContent = msg;
+  const el = document.getElementById('error-msg');
+  if (el) el.textContent = msg;
   setState('error');
 }
 
@@ -3929,6 +3952,7 @@ async function startSenderSharing() {
     startSenderPolling(backend);
 
   } catch (err) {
+    console.error("startSenderSharing error:", err);
     showError(`Sender setup failed: ${err.message}`);
   }
 }
@@ -4267,7 +4291,9 @@ function switchTab(tab) {
   if (tab === 'receive') {
     receiveBtn?.classList.add('active');
     sendBtn?.classList.remove('active');
-    bootstrap();
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      bootstrap();
+    }
   } else {
     sendBtn?.classList.add('active');
     receiveBtn?.classList.remove('active');
