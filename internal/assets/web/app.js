@@ -500,9 +500,32 @@ function renderQRElements(url, canvasId, imgId) {
   return canvasRendered || imageRendered;
 }
 
+function getSessionToken() {
+  const params = new URLSearchParams(window.location.search);
+  const activeBackend = window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || '';
+  if (activeBackend && activeBackend.includes('?')) {
+    try {
+      const bParams = new URLSearchParams(activeBackend.split('?')[1]);
+      const bTok = bParams.get('token') || bParams.get('s');
+      if (bTok) return bTok;
+    } catch (e) {}
+  }
+  let token = params.get('token') || params.get('s');
+  if (!token) {
+    const rawLocal = params.get('local') || '';
+    if (rawLocal && rawLocal.includes('?')) {
+      try {
+        const localParams = new URLSearchParams(rawLocal.split('?')[1]);
+        token = localParams.get('token') || localParams.get('s');
+      } catch (e) {}
+    }
+  }
+  return token || '';
+}
+
 function getBackendURL() {
   const params = new URLSearchParams(window.location.search);
-  let backend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let backend = window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   if (!backend) {
     backend = window.location.origin;
     if (backend.includes('vercel.app') || backend.startsWith('file://')) {
@@ -510,10 +533,10 @@ function getBackendURL() {
     }
   }
   if (backend) {
-    const qIdx = backend.indexOf('?');
-    if (qIdx !== -1) backend = backend.substring(0, qIdx);
     const hIdx = backend.indexOf('#');
     if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    const qIdx = backend.indexOf('?');
+    if (qIdx !== -1) backend = backend.substring(0, qIdx);
     if (backend.endsWith('/')) {
       backend = backend.slice(0, -1);
     }
@@ -526,7 +549,7 @@ function getBackendURL() {
 
 function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
-  const rawBackend = customBackend || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  const rawBackend = customBackend || window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   let cleanBackend = customBackend || getBackendURL();
   if (cleanBackend) {
     const hIdx = cleanBackend.indexOf('#');
@@ -2825,9 +2848,6 @@ async function startHTTPDownload() {
     const res = await fetch(apiPath('/api/download'), { headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
-    const reader = res.body.getReader();
-    let received = initialOffset;
-    let encBuffer = new Uint8Array(0);
     if (!decryptionKey && typeof window !== 'undefined' && window.location && window.location.hash) {
       try {
         decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
@@ -2837,6 +2857,10 @@ async function startHTTPDownload() {
         return;
       }
     }
+
+    const reader = res.body.getReader();
+    let received = initialOffset;
+    let encBuffer = new Uint8Array(0);
 
     while (true) {
       const { done, value } = await reader.read();
