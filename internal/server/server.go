@@ -24,17 +24,22 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
+type ctxKey int
+
+const authCheckedKey ctxKey = 1
+
 // Server holds the state for one Beam session.
 type Server struct {
-	filePath     string
-	fileName     string
-	fileSize     int64
-	port         int
-	token        string
-	srv          *http.Server
-	mux          *http.ServeMux
-	mu           sync.RWMutex
-	downloads    int
+	filePath       string
+	fileName       string
+	fileSize       int64
+	port           int
+	sessionToken   string
+	trustedOrigins []string
+	srv            *http.Server
+	mux            *http.ServeMux
+	mu             sync.RWMutex
+	downloads      int
 
 	// Phase 5: Live Pipe
 	isLivePipe   bool
@@ -48,6 +53,14 @@ type FileMeta struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
 	MIME string `json:"mime"`
+}
+
+func generateSessionToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // New creates and configures a new Server. If filePath is empty,
@@ -75,22 +88,21 @@ func New(filePath string, bufferSize int) (*Server, error) {
 		return nil, fmt.Errorf("find free port: %w", err)
 	}
 
-	tokenBytes := make([]byte, 32)
-	if _, err := rand.Read(tokenBytes); err != nil {
-		return nil, fmt.Errorf("generate token: %w", err)
+	token, err := generateSessionToken()
+	if err != nil {
+		return nil, fmt.Errorf("generate session token: %w", err)
 	}
-	token := hex.EncodeToString(tokenBytes)
 
 	mux := http.NewServeMux()
 
 	s := &Server{
-		filePath:   filePath,
-		fileName:   fileName,
-		fileSize:   fileSize,
-		port:       port,
-		token:      token,
-		mux:        mux,
-		isLivePipe: isLive,
+		filePath:     filePath,
+		fileName:     fileName,
+		fileSize:     fileSize,
+		port:         port,
+		sessionToken: token,
+		mux:          mux,
+		isLivePipe:   isLive,
 	}
 
 	if isLive {
@@ -102,14 +114,14 @@ func New(filePath string, bufferSize int) (*Server, error) {
 	mux.HandleFunc("/sw.js", s.handleServiceWorker)
 	mux.HandleFunc("/robots.txt", assets.RobotsTxtHandler)
 	mux.HandleFunc("/sitemap.xml", assets.SitemapXMLHandler)
-	mux.HandleFunc("/api/meta", s.handleMeta)
-	mux.HandleFunc("/api/download", s.handleDownload)
+	mux.HandleFunc("/api/meta", s.AuthMiddleware(s.handleMeta))
+	mux.HandleFunc("/api/download", s.AuthMiddleware(s.handleDownload))
 	mux.HandleFunc("/sw-download-pipe/", s.handleDownload)
-	mux.HandleFunc("/api/upload", s.handleUpload)
-	mux.HandleFunc("/api/qr", s.handleQR)
+	mux.HandleFunc("/api/upload", s.AuthMiddleware(s.handleUpload))
+	mux.HandleFunc("/api/qr", s.AuthMiddleware(s.handleQR))
 
 	if isLive {
-		mux.HandleFunc("/api/live/stream", s.handleLiveStream)
+		mux.HandleFunc("/api/live/stream", s.AuthMiddleware(s.handleLiveStream))
 	}
 
 	// Static assets (CSS, JS) embedded at compile time.
@@ -117,7 +129,7 @@ func New(filePath string, bufferSize int) (*Server, error) {
 
 	s.srv = &http.Server{
 		Addr:         fmt.Sprintf(":%d", port),
-		Handler:      s.authAndCORSMiddleware(mux),
+		Handler:      s.rootHandler(),
 		ReadTimeout:  0, // disable read timeout for large uploads
 		WriteTimeout: 0, // disable write timeout for large downloads
 		IdleTimeout:  120 * time.Second,
@@ -174,16 +186,119 @@ func (s *Server) Handler() http.Handler {
 	if s.srv != nil && s.srv.Handler != nil {
 		return s.srv.Handler
 	}
-	return s.mux
+	return s.rootHandler()
 }
 
 // Token returns the session Bearer token.
-func (s *Server) Token() string { return s.token }
+func (s *Server) Token() string {
+	return s.SessionToken()
+}
+
+// SessionToken returns the active session token.
+func (s *Server) SessionToken() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sessionToken
+}
+
+// SetSessionToken explicitly sets a session token.
+func (s *Server) SetSessionToken(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessionToken = token
+}
+
+// SetTrustedOrigins explicitly sets trusted web origins for CORS/PNA.
+func (s *Server) SetTrustedOrigins(origins []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trustedOrigins = append([]string(nil), origins...)
+}
+
+func (s *Server) rootHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if path == "/" || path == "/sw.js" || path == "/robots.txt" || path == "/sitemap.xml" || strings.HasPrefix(path, "/static/") || strings.HasPrefix(path, "/sw-download-pipe/") {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		s.AuthMiddleware(s.mux.ServeHTTP)(w, r)
+	})
+}
+
+// AuthMiddleware wraps an http.HandlerFunc to enforce session token validation and strict origin CORS/PNA.
+func (s *Server) AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Value(authCheckedKey) != nil {
+			next(w, r)
+			return
+		}
+
+		token := extractToken(r)
+
+		s.mu.RLock()
+		expectedToken := s.sessionToken
+		trustedOrigins := append([]string(nil), s.trustedOrigins...)
+		s.mu.RUnlock()
+
+		isValidToken := false
+		if token != "" && expectedToken != "" {
+			if subtle.ConstantTimeCompare([]byte(token), []byte(expectedToken)) == 1 {
+				isValidToken = true
+			}
+		}
+
+		origin := r.Header.Get("Origin")
+		isExplicitTrustedOrigin := false
+		if origin != "" {
+			for _, trusted := range trustedOrigins {
+				if strings.EqualFold(origin, trusted) {
+					isExplicitTrustedOrigin = true
+					break
+				}
+			}
+		}
+
+		if !isValidToken && !isExplicitTrustedOrigin {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{
+				"error":   "unauthorized: missing or invalid session token",
+				"message": "valid session token required",
+			})
+			return
+		}
+
+		if origin != "" && (isExplicitTrustedOrigin || isTrustedOrigin(origin, r.Host)) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
+
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			reqHeaders := r.Header.Get("Access-Control-Request-Headers")
+			if reqHeaders != "" {
+				w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
+			} else {
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, X-Beam-Token")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), authCheckedKey, true)
+		next(w, r.WithContext(ctx))
+	}
+}
 
 // LocalURL returns the http://lan-ip:port/?token=<token> URL for this session.
 func (s *Server) LocalURL() string {
-	if s.token != "" {
-		return fmt.Sprintf("http://%s:%d/?token=%s", GetLocalIP(), s.port, s.token)
+	tok := s.SessionToken()
+	if tok != "" {
+		return fmt.Sprintf("http://%s:%d/?token=%s", GetLocalIP(), s.port, tok)
 	}
 	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
 }
@@ -201,63 +316,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.srv.Shutdown(ctx)
 }
 
-func (s *Server) authAndCORSMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-
-		// Public endpoints that do not require token authentication
-		if path == "/" || path == "/sw.js" || path == "/robots.txt" || path == "/sitemap.xml" || strings.HasPrefix(path, "/static/") {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// Strict origin validation
-		origin := r.Header.Get("Origin")
-		var isTrusted bool
-		if origin != "" {
-			isTrusted = isTrustedOrigin(origin, r.Host)
-			if isTrusted {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
-			}
-		}
-
-		// Check session token
-		token := extractToken(r)
-		hasValidToken := token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.token)) == 1
-
-		// Handle OPTIONS preflight requests
-		if r.Method == http.MethodOptions {
-			if isTrusted || origin == "" {
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range")
-				if hasValidToken {
-					w.Header().Set("Access-Control-Allow-Private-Network", "true")
-				}
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-		}
-
-		// Enforce authentication on all API routes
-		if !hasValidToken {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			json.NewEncoder(w).Encode(map[string]string{
-				"error":   "unauthorized",
-				"message": "valid session token required",
-			})
-			return
-		}
-
-		// Include PNA header for valid authenticated API request
-		w.Header().Set("Access-Control-Allow-Private-Network", "true")
-
-		next.ServeHTTP(w, r)
-	})
-}
-
 func extractToken(r *http.Request) string {
 	authHeader := r.Header.Get("Authorization")
 	if authHeader != "" {
@@ -265,8 +323,15 @@ func extractToken(r *http.Request) string {
 		if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
 			return fields[1]
 		}
+		return strings.TrimSpace(authHeader)
 	}
-	return r.URL.Query().Get("token")
+	if tok := r.Header.Get("X-Beam-Token"); tok != "" {
+		return tok
+	}
+	if tok := r.URL.Query().Get("token"); tok != "" {
+		return tok
+	}
+	return r.URL.Query().Get("s")
 }
 
 func isTrustedOrigin(originStr string, reqHost string) bool {
@@ -359,7 +424,6 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	snap := s.fileSnapshot()
-
 	s.mu.Lock()
 	s.downloads++
 	count := s.downloads
