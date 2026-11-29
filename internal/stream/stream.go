@@ -56,17 +56,28 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
-	done := make(chan struct{})
+	doneCh := make(chan struct{})
 	m.cancelFunc = cancel
-	m.doneCh = done
+	m.doneCh = doneCh
 	m.mu.Unlock()
 
-	go m.runWorker(ctx, prevDone, done, dc, opts)
+	go func() {
+		defer close(doneCh)
+		if prevDone != nil {
+			<-prevDone
+		}
+		timer := time.NewTimer(1500 * time.Microsecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		m.runWorker(ctx, dc, opts)
+	}()
 }
 
-func (m *Manager) runWorker(ctx context.Context, prevDone <-chan struct{}, done chan<- struct{}, dc DataChannel, opts StreamOptions) {
-	defer close(done)
-
+func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = 64 * 1024
 	}
@@ -78,21 +89,6 @@ func (m *Manager) runWorker(ctx context.Context, prevDone <-chan struct{}, done 
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = 5 * time.Millisecond
-	}
-
-	if prevDone != nil {
-		select {
-		case <-prevDone:
-		case <-ctx.Done():
-			return
-		}
-	} else {
-		// Coalesce rapid back-to-back duplicate StartStream calls before writing to DataChannel.
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Millisecond):
-		}
 	}
 
 	file, err := os.Open(opts.FilePath)
@@ -166,7 +162,6 @@ func (m *Manager) runWorker(ctx context.Context, prevDone <-chan struct{}, done 
 				return
 			default:
 			}
-
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
 			chunk := make([]byte, n)
@@ -194,31 +189,16 @@ func (m *Manager) runWorker(ctx context.Context, prevDone <-chan struct{}, done 
 		}
 	}
 
+	_ = file.Close()
+
 	// Deterministic EOF Flush (Polling)
 	// Poll until dc.BufferedAmount() == 0 or context cancels before sending EOF
-	hadBuffered := false
 	for dc.BufferedAmount() > 0 {
-		hadBuffered = true
 		select {
 		case <-ctx.Done():
 			return
 		default:
 			time.Sleep(opts.PollInterval)
-		}
-	}
-	if hadBuffered {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(opts.PollInterval):
-		}
-		for dc.BufferedAmount() > 0 {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				time.Sleep(opts.PollInterval)
-			}
 		}
 	}
 
@@ -242,12 +222,17 @@ func (m *Manager) runWorker(ctx context.Context, prevDone <-chan struct{}, done 
 	}
 }
 
-// Stop cancels any currently active streaming worker.
+// Stop cancels any currently active streaming worker and waits for it to finish.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 		m.cancelFunc = nil
+	}
+	done := m.doneCh
+	m.mu.Unlock()
+
+	if done != nil {
+		<-done
 	}
 }
