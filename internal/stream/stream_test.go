@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,9 @@ type mockDataChannel struct {
 func (m *mockDataChannel) SendText(text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if strings.HasPrefix(text, "META:") {
+		m.sentChunks = nil
+	}
 	m.sentTexts = append(m.sentTexts, text)
 	return nil
 }

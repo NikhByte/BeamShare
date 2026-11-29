@@ -20,6 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
+	activeDone chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -53,14 +54,34 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 		parentCtx = context.Background()
 	}
 
+	prevDone := m.activeDone
+	currDone := make(chan struct{})
+	m.activeDone = currDone
+
 	ctx, cancel := context.WithCancel(parentCtx)
 	m.cancelFunc = cancel
 	m.mu.Unlock()
 
-	go m.runWorker(ctx, dc, opts)
+	go m.runWorker(ctx, currDone, prevDone, dc, opts)
 }
 
-func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
+func (m *Manager) runWorker(ctx context.Context, done chan struct{}, prevDone chan struct{}, dc DataChannel, opts StreamOptions) {
+	defer close(done)
+
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	select {
+	case <-ctx.Done():
+		return
+	default:
+	}
+
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = 64 * 1024
 	}
@@ -140,6 +161,11 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 
 		n, errRead := file.Read(readBuf)
 		if n > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
 			chunk := make([]byte, n)
