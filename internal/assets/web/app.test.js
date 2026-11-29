@@ -160,6 +160,12 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.pako = pako;
     window.__BEAM_TEST_ENV__ = true;
 
+    global.fetch = async () => ({
+      ok: true,
+      json: async () => ({ name: 'test.txt', size: 100, mime: 'text/plain' })
+    });
+    window.fetch = global.fetch;
+
     // Load qrcode.min.js and app.js
     delete require.cache[require.resolve('./qrcode.min.js')];
     const qrcodeLib1 = require('./qrcode.min.js');
@@ -752,6 +758,7 @@ describe('Gaze Web Sender Test Suite', () => {
   let dom;
   let window;
   let document;
+  let app;
   let fetchedURLs = [];
 
   beforeEach(() => {
@@ -865,11 +872,12 @@ describe('Gaze Web Sender Test Suite', () => {
   });
 
   test('startSenderSharing generates AES-GCM key and appends #k fragment with client-side QR generation', async () => {
+    app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
     window.fetch = async (url) => {
       externalRequests.push(url.toString());
-      return { ok: true, json: async () => ({}) };
+      return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
 
     await app.startSenderSharing();

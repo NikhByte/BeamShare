@@ -173,10 +173,11 @@ export function startBeamSender(options: {
   const checkOutput = () => {
     if (resolved || isCheckingPort) return;
 
-    // Check if output contains URLs
-    const directMatch = output.match(/http:\/\/(127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+):\d+/);
+    // Check if output contains URLs (including session token query string if present)
+    const numericIPMatch = output.match(/(http:\/\/(?:127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+):\d+(?:\/\?s=[^&\s#]+)?)\s+\(numeric IP\)/);
+    const directMatch = numericIPMatch || output.match(/http:\/\/(?:127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+):\d+(?:\/\?s=[^&\s#]+)?(?![^\s]*&local=)/);
     const webrtcMatch = output.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
-    const relayMatch = output.match(/http:\/\/[^\s]+[\?&]s=[^&\s#]+[^\s]*/);
+    const relayMatch = output.match(/http:\/\/[^\s]+[\?&]s=[^&\s#]+&local=[^\s]*/);
 
     const isRelayRequested = options.relayURL && options.relayURL !== 'none' && options.relayURL !== 'disabled';
     const hasCompleteOutput = isRelayRequested
@@ -185,8 +186,8 @@ export function startBeamSender(options: {
 
     if (directMatch && hasCompleteOutput) {
       isCheckingPort = true;
-      let localURL = directMatch[0];
-      localURL = localURL.replace(/http:\/\/(192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|0\.0\.0\.0)/, 'http://127.0.0.1');
+      let localURL = numericIPMatch ? numericIPMatch[1] : directMatch[0];
+      localURL = localURL.replace(/http:\/\/(192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+|0\.0\.0\.0)/, 'http://127.0.0.1');
       const port = parseInt(new URL(localURL).port, 10);
 
       // Verify server TCP port is open and listening before returning
@@ -209,13 +210,16 @@ export function startBeamSender(options: {
         }
 
         if (open && !resolved) {
-          let webrtcURL = `${localURL}/?mode=webrtc`;
+          const parsedLocal = new URL(localURL);
+          parsedLocal.searchParams.set('mode', 'webrtc');
+          let webrtcURL = parsedLocal.toString();
           if (webrtcMatch) {
-            webrtcURL = webrtcMatch[0].replace(/http:\/\/(192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|0\.0\.0\.0)/, 'http://127.0.0.1');
+            webrtcURL = webrtcMatch[0].replace(/http:\/\/(192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+|0\.0\.0\.0)/, 'http://127.0.0.1');
           } else {
             const sdpMatch = output.match(/sdp=([^&\s#]+)/);
             if (sdpMatch) {
-              webrtcURL = `${localURL}/?mode=webrtc&sdp=${sdpMatch[1]}`;
+              parsedLocal.searchParams.set('sdp', sdpMatch[1]);
+              webrtcURL = parsedLocal.toString();
             }
           }
 
