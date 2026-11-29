@@ -246,7 +246,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				senderDone = doneCh
 				senderMu.Unlock()
 
-				go func(ctx context.Context, offset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
+				go func(ctx context.Context, reqOffset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
 					defer close(done)
 					if waitPrev != nil {
 						<-waitPrev
@@ -254,7 +254,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					if ctx.Err() != nil {
 						return
 					}
-					streamFileP2P(ctx, dc, filePath, filepath.Base(filePath), fileSize, offset)
+					streamFileP2P(ctx, dc, filePath, filepath.Base(filePath), fileSize, reqOffset)
 				}(ctx, reqOffset, prevDone, doneCh)
 			}
 		})
