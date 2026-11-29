@@ -162,8 +162,11 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 			senderMu.Lock()
 			if activeCancel != nil {
 				activeCancel()
+				prevDone := activeDone
 				senderMu.Unlock()
-				<-activeDone
+				if prevDone != nil {
+					<-prevDone
+				}
 				senderMu.Lock()
 			}
 			transferCtx, cancel := context.WithCancel(context.Background())

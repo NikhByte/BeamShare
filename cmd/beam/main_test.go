@@ -231,8 +231,11 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				senderMu.Lock()
 				if senderCancel != nil {
 					senderCancel()
+					prevDone := senderDone
 					senderMu.Unlock()
-					<-senderDone
+					if prevDone != nil {
+						<-prevDone
+					}
 					senderMu.Lock()
 				}
 				var ctx context.Context
