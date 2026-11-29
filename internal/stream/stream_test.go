@@ -89,17 +89,17 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		},
 	}
 
-	// Hold initial stream in backpressure after META so it is deterministically active when overridden
-	dc.SetBufferedAmount(2 * 1024 * 1024)
-
-	// Trigger first stream, wait until it enters active state, then override with duplicate OFFSET frame
+	// Hold initial stream in backpressure after META so cancellation deterministically
+	// interrupts an active in-flight worker before it emits chunks
+	dc.SetBufferedAmount(1500 * 1024)
 	mgr.StartStream(context.Background(), dc, opts1)
 	require.Eventually(t, func() bool {
 		dc.mu.Lock()
 		defer dc.mu.Unlock()
 		return len(dc.sentTexts) >= 1
-	}, 2*time.Second, 5*time.Millisecond)
+	}, 2*time.Second, 2*time.Millisecond)
 
+	// Override with duplicate OFFSET frame and release backpressure
 	mgr.StartStream(context.Background(), dc, opts2)
 	dc.SetBufferedAmount(0)
 
@@ -280,7 +280,14 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	mgr.StartStream(context.Background(), dc, opts)
 
-	// Wait 50ms while bufferedAmount is 500KB
+	// Wait until the chunk has been sent and bufferedAmount is 500KB
+	require.Eventually(t, func() bool {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.sentChunks) == 1 && dc.bufferedAmount == 500*1024
+	}, 2*time.Second, 2*time.Millisecond)
+
+	// Wait 50ms while bufferedAmount remains 500KB
 	time.Sleep(50 * time.Millisecond)
 
 	dc.mu.Lock()
