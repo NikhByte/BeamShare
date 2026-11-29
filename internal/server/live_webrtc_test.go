@@ -287,6 +287,7 @@ func TestWebRTCDataChannelChunkingAndBackpressure(t *testing.T) {
 
 	select {
 	case <-eofReceived:
+		senderWg.Wait()
 		mu.Lock()
 		defer mu.Unlock()
 		assert.Equal(t, fmt.Sprintf("META:p2p_test.bin:%d", fileSize), receivedMeta)
