@@ -32,25 +32,52 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	receiverPC, err := api.NewPeerConnection(webrtc.Configuration{})
 	require.NoError(t, err)
 
-	var mu sync.Mutex
+	var (
+		mu                sync.Mutex
+		receiverRemoteSet bool
+		senderRemoteSet   bool
+		pendingForRx      []webrtc.ICECandidateInit
+		pendingForTx      []webrtc.ICECandidateInit
+	)
+
 	senderPC.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c != nil {
-			mu.Lock()
-			_ = receiverPC.AddICECandidate(c.ToJSON())
-			mu.Unlock()
+		if c == nil {
+			return
+		}
+		cand := c.ToJSON()
+		mu.Lock()
+		defer mu.Unlock()
+		if receiverRemoteSet {
+			_ = receiverPC.AddICECandidate(cand)
+		} else {
+			pendingForRx = append(pendingForRx, cand)
 		}
 	})
 
 	receiverPC.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c != nil {
-			mu.Lock()
-			_ = senderPC.AddICECandidate(c.ToJSON())
-			mu.Unlock()
+		if c == nil {
+			return
+		}
+		cand := c.ToJSON()
+		mu.Lock()
+		defer mu.Unlock()
+		if senderRemoteSet {
+			_ = senderPC.AddICECandidate(cand)
+		} else {
+			pendingForTx = append(pendingForTx, cand)
 		}
 	})
 
 	rxDCChan := make(chan *webrtc.DataChannel, 1)
+	receiverOpen := make(chan struct{})
+	var rxOpenOnce sync.Once
 	receiverPC.OnDataChannel(func(dc *webrtc.DataChannel) {
+		dc.OnOpen(func() {
+			rxOpenOnce.Do(func() { close(receiverOpen) })
+		})
+		if dc.ReadyState() == webrtc.DataChannelStateOpen {
+			rxOpenOnce.Do(func() { close(receiverOpen) })
+		}
 		rxDCChan <- dc
 	})
 
@@ -60,15 +87,37 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	})
 	require.NoError(t, err)
 
+	senderOpen := make(chan struct{})
+	var txOpenOnce sync.Once
+	senderDC.OnOpen(func() {
+		txOpenOnce.Do(func() { close(senderOpen) })
+	})
+
 	offer, err := senderPC.CreateOffer(nil)
 	require.NoError(t, err)
 	require.NoError(t, senderPC.SetLocalDescription(offer))
 	require.NoError(t, receiverPC.SetRemoteDescription(offer))
 
+	mu.Lock()
+	receiverRemoteSet = true
+	for _, cand := range pendingForRx {
+		_ = receiverPC.AddICECandidate(cand)
+	}
+	pendingForRx = nil
+	mu.Unlock()
+
 	answer, err := receiverPC.CreateAnswer(nil)
 	require.NoError(t, err)
 	require.NoError(t, receiverPC.SetLocalDescription(answer))
 	require.NoError(t, senderPC.SetRemoteDescription(answer))
+
+	mu.Lock()
+	senderRemoteSet = true
+	for _, cand := range pendingForTx {
+		_ = senderPC.AddICECandidate(cand)
+	}
+	pendingForTx = nil
+	mu.Unlock()
 
 	var receiverDC *webrtc.DataChannel
 	select {
@@ -76,16 +125,6 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for receiver DataChannel")
 	}
-
-	senderOpen := make(chan struct{})
-	senderDC.OnOpen(func() {
-		close(senderOpen)
-	})
-
-	receiverOpen := make(chan struct{})
-	receiverDC.OnOpen(func() {
-		close(receiverOpen)
-	})
 
 	select {
 	case <-senderOpen:
