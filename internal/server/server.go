@@ -192,6 +192,11 @@ func (s *Server) Token() string {
 	return s.SessionToken()
 }
 
+// Handler returns the HTTP handler wrapped with authentication middleware.
+func (s *Server) Handler() http.Handler {
+	return s
+}
+
 // SessionToken returns the active session token.
 func (s *Server) SessionToken() string {
 	s.mu.RLock()
@@ -214,22 +219,19 @@ func (s *Server) SetTrustedOrigins(origins []string) {
 }
 
 func (s *Server) validateRequestAuth(r *http.Request) bool {
-	var candidates []string
-	if tok := r.Header.Get("X-Beam-Token"); tok != "" {
-		candidates = append(candidates, tok)
+	q := r.URL.Query()
+	candidates := []string{
+		r.Header.Get("X-Beam-Token"),
+		q.Get("token"),
+		q.Get("t"),
+		q.Get("s"),
 	}
 	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
-		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
+		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
 			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
 		} else {
 			candidates = append(candidates, strings.TrimSpace(authHeader))
 		}
-	}
-	if tok := r.URL.Query().Get("token"); tok != "" {
-		candidates = append(candidates, tok)
-	}
-	if tok := r.URL.Query().Get("s"); tok != "" {
-		candidates = append(candidates, tok)
 	}
 
 	s.mu.RLock()
@@ -238,8 +240,8 @@ func (s *Server) validateRequestAuth(r *http.Request) bool {
 	s.mu.RUnlock()
 
 	if expectedToken != "" {
-		for _, tok := range candidates {
-			if tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(expectedToken)) == 1 {
+		for _, candidate := range candidates {
+			if candidate != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(expectedToken)) == 1 {
 				return true
 			}
 		}
