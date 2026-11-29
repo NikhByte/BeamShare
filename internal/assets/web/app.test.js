@@ -342,7 +342,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     const ssePromise = app.startHTTPSSE();
 
     // Allow microtasks to run so clearIDB completes and onmessage is assigned
-    for (let i = 0; i < 50 && (!mockSourceInstance || !mockSourceInstance.onmessage || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
+    for (let i = 0; i < 50 && (!mockSourceInstance || typeof mockSourceInstance.onmessage !== 'function' || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
 
