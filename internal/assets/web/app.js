@@ -3,19 +3,19 @@ function getSessionToken() {
   let token = params.get('token');
   if (!token) {
     const backend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-    if (backend && backend.includes('token=')) {
+    if (backend && (backend.includes('token=') || backend.includes('s='))) {
       try {
         const u = new URL(backend);
-        token = u.searchParams.get('token');
+        token = u.searchParams.get('token') || u.searchParams.get('s');
       } catch (e) {}
     }
   }
   if (!token) {
     const local = params.get('local');
-    if (local && local.includes('token=')) {
+    if (local && (local.includes('token=') || local.includes('s='))) {
       try {
         const u = new URL(local);
-        token = u.searchParams.get('token');
+        token = u.searchParams.get('token') || u.searchParams.get('s');
       } catch (e) {}
     }
   }
@@ -545,19 +545,28 @@ function getBackendURL() {
 }
 
 function apiPath(path) {
-  const backend = getBackendURL();
+  let backend = getBackendURL();
   const params = new URLSearchParams(window.location.search);
   const s = params.get('s');
   const token = getSessionToken();
-  let fullPath = path;
-  if (s) {
-    fullPath = fullPath.includes('?') ? fullPath + '&s=' + s : fullPath + '?s=' + s;
+  let cleanBackend = backend;
+  if (cleanBackend && cleanBackend.includes('?')) {
+    cleanBackend = cleanBackend.split('?')[0];
   }
-  if (token && !fullPath.includes('token=')) {
+  if (cleanBackend && cleanBackend.endsWith('/')) {
+    cleanBackend = cleanBackend.slice(0, -1);
+  }
+  let fullPath = path;
+  if (s && !fullPath.includes('s=')) {
+    fullPath = fullPath.includes('?') ? fullPath + '&s=' + encodeURIComponent(s) : fullPath + '?s=' + encodeURIComponent(s);
+  }
+  if (token && !fullPath.includes('token=') && token !== s) {
+    fullPath = fullPath.includes('?') ? fullPath + '&token=' + encodeURIComponent(token) : fullPath + '?token=' + encodeURIComponent(token);
+  } else if (token && !s && !fullPath.includes('s=') && !fullPath.includes('token=')) {
     fullPath = fullPath.includes('?') ? fullPath + '&token=' + encodeURIComponent(token) : fullPath + '?token=' + encodeURIComponent(token);
   }
-  if (backend) {
-    return backend + fullPath;
+  if (cleanBackend) {
+    return cleanBackend + fullPath;
   }
   return fullPath;
 }
@@ -583,7 +592,6 @@ function apiPath(path) {
 
 // ── Local QR Code Generator & Renderer ─────────────────────────────────────
 "use strict";
-// var qrcodegen;
 (function (qrcodegen) {
  class QrCode {
  constructor(
@@ -1288,65 +1296,6 @@ const CIRCUMFERENCE   = 2 * Math.PI * 42; // SVG progress ring
 
 // ── State ──────────────────────────────────────────────────────────────────────
 let currentFile      = null;
-
-/**
- * Waits for a WebRTC DataChannel's bufferedAmount to drop to or below targetThreshold.
- * Combines bufferedamountlow listener, post-registration level check, and 250ms timeout fallback.
- *
- * @param {RTCDataChannel} dc
- * @param {number} targetThreshold - Target bufferedAmount in bytes
- * @param {number} timeoutMs - Timeout fallback in milliseconds (default: 250)
- * @returns {Promise<void>}
- */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, timeoutMs = 250) {
-  if (!dc) return Promise.resolve();
-  try {
-    dc.bufferedAmountLowThreshold = targetThreshold;
-  } catch (e) {}
-
-  if (dc.bufferedAmount <= targetThreshold) {
-    return Promise.resolve();
-  }
-
-  return new Promise((resolve) => {
-    let timer = null;
-    let resolved = false;
-
-    const cleanupAndResolve = () => {
-      if (resolved) return;
-      resolved = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      try {
-        dc.removeEventListener('bufferedamountlow', listener);
-      } catch (e) {}
-      resolve();
-    };
-
-    const listener = () => {
-      cleanupAndResolve();
-    };
-
-    try {
-      dc.addEventListener('bufferedamountlow', listener);
-    } catch (e) {
-      cleanupAndResolve();
-      return;
-    }
-
-    // Immediate post-registration check in case threshold was crossed during callback setup
-    if (dc.bufferedAmount <= targetThreshold) {
-      cleanupAndResolve();
-      return;
-    }
-
-    timer = setTimeout(() => {
-      cleanupAndResolve();
-    }, timeoutMs);
-  });
-}
 let transferMode     = 'http';   // 'webrtc' | 'http'
 let startTime        = 0;
 let receivedBytes    = 0;
@@ -2674,13 +2623,25 @@ async function bootstrap() {
       
       const token = getSessionToken();
       let probeBase = localURL;
+      let probeQuery = '';
       if (probeBase.includes('?')) {
-        probeBase = probeBase.split('?')[0];
+        const parts = probeBase.split('?');
+        probeBase = parts[0];
+        probeQuery = parts[1];
       }
       if (probeBase.endsWith('/')) probeBase = probeBase.slice(0, -1);
-      const probeUrl = token ? `${probeBase}/api/meta?token=${encodeURIComponent(token)}` : `${probeBase}/api/meta`;
 
-      const res = await fetch(probeUrl, { signal: controller.signal });
+      const probeParams = new URLSearchParams(probeQuery);
+      if (token && !probeParams.has('token') && !probeParams.has('s')) {
+        probeParams.set('token', token);
+      } else if (!probeParams.has('token') && !probeParams.has('s')) {
+        const sParam = params.get('s');
+        if (sParam) probeParams.set('s', sParam);
+      }
+      const qs = probeParams.toString();
+      const metaURL = qs ? `${probeBase}/api/meta?${qs}` : `${probeBase}/api/meta`;
+
+      const res = await fetch(metaURL, { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2778,6 +2739,15 @@ async function parseDecryptionKeyFromHash(hash) {
 
 async function startHTTPDownload() {
   if (!currentFile) return;
+
+  let decryptionKey = null;
+  if (typeof window !== 'undefined' && window.location && window.location.hash) {
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (err) {
+      console.warn("Failed to parse decryption key from hash:", err);
+    }
+  }
 
   const proceed = await checkRamWarning(currentFile.size);
   if (!proceed) {
@@ -3562,11 +3532,14 @@ async function startWebRTC() {
  */
 function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
   return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState !== 'open') {
+    if (!dc) return resolve();
+    if (dc.readyState !== 'open') {
       return reject(new Error("Data channel is no longer open"));
     }
 
-    dc.bufferedAmountLowThreshold = targetThreshold;
+    try {
+      dc.bufferedAmountLowThreshold = targetThreshold;
+    } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
       return resolve();
@@ -3576,7 +3549,7 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
 
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
-        dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+        try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3589,16 +3562,15 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
       resolve();
     };
 
-    // Attach bufferedamountlow listener
-    dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    try {
+      dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    } catch (e) {}
 
-    // Immediately re-evaluate bufferedAmount after attaching listener
     if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
       return resolve();
     }
 
-    // Polling fallback to check for buffer drain or closed channel
     intervalId = setInterval(() => {
       if (dc.readyState !== 'open') {
         cleanup();
