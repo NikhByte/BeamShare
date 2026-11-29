@@ -131,8 +131,8 @@ func (dr *DecryptingReader) Read(p []byte) (int, error) {
 	}
 
 	length := binary.BigEndian.Uint32(dr.header[:])
-	if length < MinFrameLength || length > MaxFrameLength {
-		return 0, ErrInvalidFrameLength
+	if length < MinFrameLength || length > MaxFramePayloadSize {
+		return 0, ErrFrameTooLarge
 	}
 
 	rawFrame := dr.frameBuf[:length]
