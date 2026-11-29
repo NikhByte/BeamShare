@@ -409,7 +409,9 @@ func TestDecryptingReader_FrameHeaderValidation(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			buf := new(bytes.Buffer)
-			binary.Write(buf, binary.BigEndian, tc.claimLength)
+			if err := binary.Write(buf, binary.BigEndian, tc.claimLength); err != nil {
+				t.Fatalf("failed to write frame length header: %v", err)
+			}
 			buf.Write(make([]byte, 100)) // put payload in buffer
 
 			decReader, err := NewDecryptingReader(buf, key)
@@ -589,8 +591,8 @@ func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if err != io.ErrUnexpectedEOF && !errors.Is(err, ErrInvalidFrameLength) {
-		t.Fatalf("expected io.ErrUnexpectedEOF or ErrInvalidFrameLength, got %v", err)
+	if !errors.Is(err, ErrInvalidFrameLength) {
+		t.Fatalf("expected ErrInvalidFrameLength, got %v", err)
 	}
 }
 
