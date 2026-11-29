@@ -854,8 +854,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	}
 
 	localURL := srv.LocalURL()
-	token := srv.Token()
-	shareURL := fmt.Sprintf("%s/?token=%s", localURL, token)
 
 	// ── Phase 2: mDNS ────────────────────────────────────────────────────────
 	broadcaster := mdns.New("", srv.Port())
@@ -868,7 +866,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	}
 
 	// ── Print URLs ────────────────────────────────────────────────────────────
-	ui.PrintDiscovery(shareURL, mdnsName)
+	ui.PrintDiscovery(localURL, mdnsName)
 
 	if relClient != nil {
 		baseHost := relayURL
@@ -877,7 +875,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 		baseHost = strings.TrimRight(baseHost, "/")
 
-		relayDisplayURL := fmt.Sprintf("%s/?s=%s&local=%s&token=%s", baseHost, relSessionID, url.QueryEscape(localURL), token)
+		relayDisplayURL := fmt.Sprintf("%s/?s=%s&local=%s", baseHost, relSessionID, url.QueryEscape(localURL))
 		if receiverURL != "" {
 			relayDisplayURL += "&backend=" + url.QueryEscape(relayURL)
 		}
@@ -885,7 +883,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		fmt.Printf("    %s    (global relay)\n", relayDisplayURL)
 	} else if receiverURL != "" {
 		baseHost := strings.TrimRight(receiverURL, "/")
-		localDisplayURL := fmt.Sprintf("%s/?backend=%s&token=%s", baseHost, url.QueryEscape(localURL), token)
+		localDisplayURL := fmt.Sprintf("%s/?backend=%s", baseHost, url.QueryEscape(localURL))
 		fmt.Printf("    %s    (custom receiver)\n", localDisplayURL)
 	}
 
@@ -898,7 +896,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 		baseHost = strings.TrimRight(baseHost, "/")
 
-		qrURL = fmt.Sprintf("%s/?s=%s&local=%s&token=%s", baseHost, relSessionID, url.QueryEscape(localURL), token)
+		qrURL = fmt.Sprintf("%s/?s=%s&local=%s", baseHost, relSessionID, url.QueryEscape(localURL))
 		if receiverURL != "" {
 			qrURL += "&backend=" + url.QueryEscape(relayURL)
 		}
@@ -918,7 +916,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	} else {
 		if receiverURL != "" {
 			baseHost := strings.TrimRight(receiverURL, "/")
-			qrURL = fmt.Sprintf("%s/?backend=%s&token=%s", baseHost, url.QueryEscape(localURL), token)
+			qrURL = fmt.Sprintf("%s/?backend=%s", baseHost, url.QueryEscape(localURL))
 			if session != nil {
 				qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
 				if len(parsedTurnServers) > 0 {
@@ -932,9 +930,13 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				}
 			}
 		} else {
-			qrURL = fmt.Sprintf("%s/?token=%s", localURL, token)
+			qrURL = localURL
 			if session != nil {
-				qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				if strings.Contains(qrURL, "?") {
+					qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				} else {
+					qrURL += fmt.Sprintf("/?mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				}
 				if len(parsedTurnServers) > 0 {
 					qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
 					if parsedTurnUsername != "" {
@@ -1063,6 +1065,22 @@ func runReceive(code string) {
 }
 
 func decodeBase64Key(kStr string) ([]byte, error) {
+	kStr = strings.TrimSpace(kStr)
+	if strings.HasPrefix(kStr, "k=") {
+		kStr = kStr[2:]
+	}
+	if strings.HasPrefix(kStr, "k%3D") || strings.HasPrefix(kStr, "k%3d") {
+		kStr = kStr[4:]
+	}
+	if unescaped, err := url.QueryUnescape(kStr); err == nil {
+		kStr = unescaped
+	}
+	kStr = strings.TrimPrefix(kStr, "k=")
+	kStr = strings.TrimSpace(kStr)
+	if kStr == "" {
+		return nil, fmt.Errorf("empty key")
+	}
+
 	encodings := []*base64.Encoding{
 		base64.URLEncoding,
 		base64.RawURLEncoding,
@@ -1086,7 +1104,11 @@ func decodeBase64Key(kStr string) ([]byte, error) {
 	return keyBytes, nil
 }
 
-func downloadFile(code string) error {
+func decodeKey(k string) ([]byte, error) {
+	return decodeBase64Key(k)
+}
+
+func downloadFile(code string, keyOverride ...string) error {
 	if !strings.HasPrefix(code, "http://") && !strings.HasPrefix(code, "https://") {
 		code = "http://" + code
 	}
@@ -1099,27 +1121,66 @@ func downloadFile(code string) error {
 	if backend == "" {
 		backend = u.Scheme + "://" + u.Host
 	}
+	var backendToken string
+	if idx := strings.Index(backend, "?"); idx != -1 {
+		if bVals, err := url.ParseQuery(backend[idx+1:]); err == nil {
+			backendToken = bVals.Get("token")
+			if backendToken == "" {
+				backendToken = bVals.Get("s")
+			}
+		}
+		backend = backend[:idx]
+	}
 	backend = strings.TrimRight(backend, "/")
 
 	s := u.Query().Get("s")
+	tok := u.Query().Get("token")
+	if tok == "" {
+		tok = u.Query().Get("t")
+	}
+	if s == "" && backendToken != "" {
+		s = backendToken
+	}
 	k := extractKeyFromURL(u)
+	if k == "" {
+		k = u.Query().Get("k")
+		if strings.HasPrefix(k, "k=") {
+			k = k[2:]
+		}
+	}
+	if k == "" && len(keyOverride) > 0 && keyOverride[0] != "" {
+		k = keyOverride[0]
+	}
 
 	var keyBytes []byte
 	if k != "" {
 		var err error
-		keyBytes, err = decodeBase64Key(k)
+		keyBytes, err = decodeKey(k)
 		if err != nil {
-			return fmt.Errorf("invalid base64 key encoding: %w", err)
+			return err
 		}
 		if len(keyBytes) != 32 {
 			return fmt.Errorf("invalid encryption key length: expected 32 bytes, got %d", len(keyBytes))
 		}
 	}
 
-	metaURL := backend + "/api/meta"
-	if s != "" {
-		metaURL += "?s=" + s
+	buildAuthQuery := func() string {
+		q := url.Values{}
+		if s != "" {
+			q.Set("s", s)
+		}
+		if tok != "" {
+			q.Set("token", tok)
+		}
+		enc := q.Encode()
+		if enc != "" {
+			return "?" + enc
+		}
+		return ""
 	}
+	authQuery := buildAuthQuery()
+
+	metaURL := backend + "/api/meta" + authQuery
 
 	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
 	respMeta, err := http.Get(metaURL)
@@ -1138,10 +1199,7 @@ func downloadFile(code string) error {
 
 	ui.PrintFileMeta(meta.Name, meta.Size)
 
-	downloadURL := backend + "/api/download"
-	if s != "" {
-		downloadURL += "?s=" + s
-	}
+	downloadURL := backend + "/api/download" + authQuery
 
 	fmt.Printf("  %s\n", dimStr("Starting download..."))
 	respDL, err := http.Get(downloadURL)

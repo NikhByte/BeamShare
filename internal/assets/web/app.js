@@ -502,7 +502,15 @@ function renderQRElements(url, canvasId, imgId) {
 
 function getSessionToken() {
   const params = new URLSearchParams(window.location.search);
-  return params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
+  let tok = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || '';
+  if (!tok) {
+    const backend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+    if (backend && backend.includes('?')) {
+      const bParams = new URLSearchParams(backend.split('?')[1]);
+      tok = bParams.get('token') || bParams.get('t') || bParams.get('s') || '';
+    }
+  }
+  return tok;
 }
 
 function getBackendURL() {
@@ -521,19 +529,52 @@ function getBackendURL() {
 }
 
 function apiPath(path) {
-  const backend = getBackendURL();
+  let backend = getBackendURL();
   const params = new URLSearchParams(window.location.search);
-  const s = params.get('s');
-  const token = getSessionToken();
+  let cleanBackend = backend;
+  let paramName = '';
+  let paramVal = '';
+
+  if (backend && backend.includes('?')) {
+    const [bBase, bQuery] = backend.split('?');
+    cleanBackend = bBase;
+    const bParams = new URLSearchParams(bQuery);
+    if (bParams.get('token') || bParams.get('t')) {
+      paramName = 'token';
+      paramVal = bParams.get('token') || bParams.get('t');
+    } else if (bParams.get('s')) {
+      paramName = 's';
+      paramVal = bParams.get('s');
+    }
+  }
+
+  if (!paramVal) {
+    if (params.get('s')) {
+      paramName = 's';
+      paramVal = params.get('s');
+    } else if (params.get('token') || params.get('t') || window.GAZE_TOKEN) {
+      paramName = 'token';
+      paramVal = params.get('token') || params.get('t') || window.GAZE_TOKEN;
+    }
+  }
+
+  if (cleanBackend && cleanBackend.endsWith('/')) {
+    cleanBackend = cleanBackend.slice(0, -1);
+  }
+
   let fullPath = path;
-  if (s) {
-    fullPath = fullPath.includes('?') ? fullPath + '&s=' + s : fullPath + '?s=' + s;
+  if (paramVal && !fullPath.includes('s=') && !fullPath.includes('token=')) {
+    const sep = fullPath.includes('?') ? '&' : '?';
+    fullPath = fullPath + sep + paramName + '=' + encodeURIComponent(paramVal);
   }
-  if (token) {
-    fullPath = fullPath.includes('?') ? fullPath + '&token=' + encodeURIComponent(token) : fullPath + '?token=' + encodeURIComponent(token);
+  const extraToken = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
+  if (paramName === 's' && extraToken && extraToken !== paramVal && !fullPath.includes('token=')) {
+    const sep = fullPath.includes('?') ? '&' : '?';
+    fullPath = fullPath + sep + 'token=' + encodeURIComponent(extraToken);
   }
-  if (backend) {
-    return backend + fullPath;
+
+  if (cleanBackend) {
+    return cleanBackend + fullPath;
   }
   return fullPath;
 }
@@ -559,7 +600,6 @@ function apiPath(path) {
 
 // ── Local QR Code Generator & Renderer ─────────────────────────────────────
 "use strict";
-// var qrcodegen;
 (function (qrcodegen) {
  class QrCode {
  constructor(
@@ -1264,65 +1304,6 @@ const CIRCUMFERENCE   = 2 * Math.PI * 42; // SVG progress ring
 
 // ── State ──────────────────────────────────────────────────────────────────────
 let currentFile      = null;
-
-/**
- * Waits for a WebRTC DataChannel's bufferedAmount to drop to or below targetThreshold.
- * Combines bufferedamountlow listener, post-registration level check, and 250ms timeout fallback.
- *
- * @param {RTCDataChannel} dc
- * @param {number} targetThreshold - Target bufferedAmount in bytes
- * @param {number} timeoutMs - Timeout fallback in milliseconds (default: 250)
- * @returns {Promise<void>}
- */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, timeoutMs = 250) {
-  if (!dc) return Promise.resolve();
-  try {
-    dc.bufferedAmountLowThreshold = targetThreshold;
-  } catch (e) {}
-
-  if (dc.bufferedAmount <= targetThreshold) {
-    return Promise.resolve();
-  }
-
-  return new Promise((resolve) => {
-    let timer = null;
-    let resolved = false;
-
-    const cleanupAndResolve = () => {
-      if (resolved) return;
-      resolved = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      try {
-        dc.removeEventListener('bufferedamountlow', listener);
-      } catch (e) {}
-      resolve();
-    };
-
-    const listener = () => {
-      cleanupAndResolve();
-    };
-
-    try {
-      dc.addEventListener('bufferedamountlow', listener);
-    } catch (e) {
-      cleanupAndResolve();
-      return;
-    }
-
-    // Immediate post-registration check in case threshold was crossed during callback setup
-    if (dc.bufferedAmount <= targetThreshold) {
-      cleanupAndResolve();
-      return;
-    }
-
-    timer = setTimeout(() => {
-      cleanupAndResolve();
-    }, timeoutMs);
-  });
-}
 let transferMode     = 'http';   // 'webrtc' | 'http'
 let startTime        = 0;
 let receivedBytes    = 0;
@@ -2468,7 +2449,9 @@ function init() {
   document.getElementById('file-upload-input')?.addEventListener('change', handleUploadFile);
   document.getElementById('btn-retry')?.addEventListener('click', () => {
     resetState();
-    setTimeout(bootstrap, 400);
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      setTimeout(bootstrap, 400);
+    }
   });
   document.getElementById('btn-again')?.addEventListener('click', () => {
     window.location.href = window.location.pathname; // strip query params to go to receive-home
@@ -2572,7 +2555,9 @@ function init() {
   });
 
   initSpotlight();
-  bootstrap();
+  if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+    bootstrap();
+  }
 }
 
 function resetState() {
@@ -2601,12 +2586,16 @@ function resetState() {
 }
 
 async function bootstrap() {
+  if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) {
+    return;
+  }
   const params = new URLSearchParams(window.location.search);
   const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer');
   let localURL = params.get('local');
-  const sessionID = params.get('s');
+  const backendParam = params.get('backend') || params.get('b');
+  const sessionID = params.get('s') || getSessionToken();
 
-  if (!localURL && !sessionID) {
+  if (!localURL && !sessionID && !backendParam) {
     if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || /^(\d{1,3}\.){3}\d{1,3}$/.test(window.location.hostname)) {
       localURL = window.location.origin;
     }
@@ -2619,13 +2608,13 @@ async function bootstrap() {
   if (retryBtn) retryBtn.classList.remove('hidden');
 
   const tabHeader = document.getElementById('tab-header');
-  if (localURL || sessionID) {
+  if (localURL || sessionID || backendParam) {
     if (tabHeader) tabHeader.classList.add('hidden');
   } else {
     if (tabHeader) tabHeader.classList.remove('hidden');
   }
 
-  if (!localURL && !sessionID) {
+  if (!localURL && !sessionID && !backendParam) {
     setState('receive-home');
     setMode('ready', 'Gaze is ready');
     return;
@@ -2637,12 +2626,22 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      const token = getSessionToken();
-      let probeUrl = localURL.replace(/\/+$/, '') + '/api/meta';
-      if (token) {
-        probeUrl += '?token=' + encodeURIComponent(token);
+      let metaURL;
+      if (localURL.includes('?')) {
+        const [bBase, bQuery] = localURL.split('?');
+        metaURL = `${bBase.replace(/\/+$/, '')}/api/meta?${bQuery}`;
+      } else {
+        metaURL = `${localURL.replace(/\/+$/, '')}/api/meta`;
+        const explicitTok = params.get('token') || params.get('t') || window.GAZE_TOKEN;
+        const s = params.get('s');
+        if (explicitTok) {
+          metaURL += `?token=${encodeURIComponent(explicitTok)}`;
+        } else if (s) {
+          metaURL += `?s=${encodeURIComponent(s)}`;
+        }
       }
-      const res = await fetch(probeUrl, { signal: controller.signal });
+
+      const res = await fetch(metaURL, { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2825,7 +2824,15 @@ async function startHTTPDownload() {
 
     const reader = res.body.getReader();
     let received = initialOffset;
+    let decryptionKey = null;
     let encBuffer = new Uint8Array(0);
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (e) {
+      console.error("Failed to import decryption key", e);
+      showError("Decryption key error: " + e.message);
+      return;
+    }
 
     while (true) {
       const { done, value } = await reader.read();
@@ -3218,17 +3225,6 @@ async function startWebRTC() {
       receivedChunks = [];
     }
 
-    let decryptionKey = null;
-    try {
-      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-    } catch(e) {
-      console.error("Failed to import decryption key", e);
-      showError("Decryption key error: " + e.message);
-      if (webrtcDataChannel) webrtcDataChannel.close();
-      pc.close();
-      return;
-    }
-
     setState('downloading');
     startTime     = Date.now();
     updateProgress(initialOffset / totalBytes || 0);
@@ -3275,7 +3271,7 @@ async function startWebRTC() {
         }
       });
 
-      encBuffer = new Uint8Array(0);
+      let encBuffer = new Uint8Array(0);
       let decryptChain = Promise.resolve();
 
       dc.onmessage = (e) => {
@@ -3306,7 +3302,6 @@ async function startWebRTC() {
                   }
                   resolve();
                 } catch (err) {
-                  hasError = true;
                   // Handled in chunkQueue onError callback
                 }
               }
@@ -3326,6 +3321,10 @@ async function startWebRTC() {
                 const frame = encBuffer.slice(4, 4 + frameLen);
                 encBuffer = encBuffer.slice(4 + frameLen);
 
+                if (frameLen < 12) {
+                  throw new Error("Invalid frame length: header smaller than nonce size");
+                }
+
                 const nonce = new Uint8Array(frame.subarray(0, 12));
                 const ciphertext = new Uint8Array(frame.subarray(12));
                 const decrypted = await crypto.subtle.decrypt(
@@ -3341,7 +3340,7 @@ async function startWebRTC() {
             }
           }).catch((err) => {
             showError(`Transfer failed: ${err.message}`);
-            dc.close();
+            try { dc.close(); } catch (closeErr) {}
             reject(err);
           });
         } else {
@@ -3380,62 +3379,10 @@ async function startWebRTC() {
             chunkQueue.enqueue(chunk);
           } catch (err) {
             showError(`Transfer failed: ${err.message}`);
-            dc.close();
+            try { dc.close(); } catch (closeErr) {}
             reject(err);
           }
         }
-
-        const chunk = new Uint8Array(e.data);
-        msgChain = msgChain.then(async () => {
-          if (isTerminated) return;
-
-          if (decryptionKey) {
-            let newBuffer = new Uint8Array(encBuffer.length + chunk.length);
-            newBuffer.set(encBuffer, 0);
-            newBuffer.set(chunk, encBuffer.length);
-            encBuffer = newBuffer;
-
-            while (encBuffer.length >= 4) {
-              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
-              const frameLen = dv.getUint32(0, false);
-              if (encBuffer.length >= 4 + frameLen) {
-                const frame = encBuffer.slice(4, 4 + frameLen);
-                encBuffer = encBuffer.slice(4 + frameLen);
-
-                if (frameLen < 12) {
-                  throw new Error("Invalid frame length: header smaller than nonce size");
-                }
-
-                const nonce = new Uint8Array(frame.subarray(0, 12));
-                const ciphertext = new Uint8Array(frame.subarray(12));
-
-                let decrypted;
-                try {
-                  decrypted = await crypto.subtle.decrypt(
-                    { name: "AES-GCM", iv: nonce },
-                    decryptionKey,
-                    ciphertext
-                  );
-                } catch (decryptErr) {
-                  throw new Error("Decryption failed: corrupted frame or invalid key");
-                }
-
-                const decValue = new Uint8Array(decrypted);
-                chunkQueue.enqueue(decValue);
-              } else {
-                break;
-              }
-            }
-          } else {
-            chunkQueue.enqueue(chunk);
-          }
-        }).catch((err) => {
-          if (isTerminated) return;
-          isTerminated = true;
-          showError(`Transfer failed: ${err.message}`);
-          try { dc.close(); } catch (closeErr) {}
-          reject(err);
-        });
       };
 
       dc.onerror = (e) => reject(new Error('data channel error: ' + e));
@@ -3458,11 +3405,14 @@ async function startWebRTC() {
  */
 function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
   return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState !== 'open') {
+    if (!dc) return resolve();
+    if (dc.readyState !== 'open') {
       return reject(new Error("Data channel is no longer open"));
     }
 
-    dc.bufferedAmountLowThreshold = targetThreshold;
+    try {
+      dc.bufferedAmountLowThreshold = targetThreshold;
+    } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
       return resolve();
@@ -3472,7 +3422,9 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
 
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
-        dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+        try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
+        try { dc.removeEventListener('close', onCloseOrError); } catch (e) {}
+        try { dc.removeEventListener('error', onCloseOrError); } catch (e) {}
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3485,16 +3437,22 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
       resolve();
     };
 
-    // Attach bufferedamountlow listener
-    dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    const onCloseOrError = () => {
+      cleanup();
+      reject(new Error("Data channel is no longer open"));
+    };
 
-    // Immediately re-evaluate bufferedAmount after attaching listener
+    try {
+      dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+      dc.addEventListener('close', onCloseOrError);
+      dc.addEventListener('error', onCloseOrError);
+    } catch (e) {}
+
     if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
       return resolve();
     }
 
-    // Polling fallback to check for buffer drain or closed channel
     intervalId = setInterval(() => {
       if (dc.readyState !== 'open') {
         cleanup();
@@ -3509,63 +3467,9 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
   });
 }
 
-function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024) {
-  return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState !== 'open') {
-      return reject(new Error("Data channel is closed or closing"));
-    }
-
-    dc.bufferedAmountLowThreshold = lowWatermark;
-
-    if (dc.bufferedAmount <= highWatermark) {
-      return resolve();
-    }
-
-    let timerId = null;
-
-    const cleanup = () => {
-      if (dc && typeof dc.removeEventListener === 'function') {
-        dc.removeEventListener('bufferedamountlow', onLow);
-        dc.removeEventListener('close', onClose);
-        dc.removeEventListener('error', onClose);
-      }
-      if (timerId !== null) {
-        clearInterval(timerId);
-        timerId = null;
-      }
-    };
-
-    const onLow = () => {
-      cleanup();
-      resolve();
-    };
-
-    const onClose = () => {
-      cleanup();
-      reject(new Error("Data channel is closed or closing"));
-    };
-
-    dc.addEventListener('bufferedamountlow', onLow);
-    dc.addEventListener('close', onClose);
-    dc.addEventListener('error', onClose);
-
-    if (dc.bufferedAmount <= lowWatermark) {
-      cleanup();
-      return resolve();
-    }
-
-    timerId = setInterval(() => {
-      if (!dc || dc.readyState !== 'open') {
-        cleanup();
-        reject(new Error("Data channel is closed or closing"));
-        return;
-      }
-      if (dc.bufferedAmount <= lowWatermark) {
-        cleanup();
-        resolve();
-      }
-    }, 250);
-  });
+function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 250) {
+  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
+  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
 }
 
 // ── Phone-to-Laptop Upload Handler ───────────────────────────────────────────
@@ -3752,7 +3656,8 @@ function showError(msg) {
   if (useOPFS) {
     navigator.storage?.getDirectory().then(root => root.removeEntry('beam_temp').catch(()=>{})).catch(()=>{});
   }
-  document.getElementById('error-msg').textContent = msg;
+  const el = document.getElementById('error-msg');
+  if (el) el.textContent = msg;
   setState('error');
 }
 
@@ -3950,6 +3855,7 @@ async function startSenderSharing() {
     startSenderPolling(backend);
 
   } catch (err) {
+    console.error("startSenderSharing error:", err);
     showError(`Sender setup failed: ${err.message}`);
   }
 }
@@ -4066,8 +3972,8 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
       reader.readAsArrayBuffer(chunkBlob);
     });
 
-    while (dc.bufferedAmount > 1024 * 1024 || senderPaused) {
-      if (dc.readyState !== 'open') throw new Error("Data channel is no longer open");
+    while ((dc && dc.bufferedAmount > 1024 * 1024) || senderPaused) {
+      if (!dc || dc.readyState !== 'open') throw new Error("Data channel is no longer open");
       if (dc.bufferedAmount > 1024 * 1024) {
         await waitForBufferedAmountLow(dc, 512 * 1024);
       } else if (senderPaused) {
@@ -4109,10 +4015,10 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
 
   if (senderAborted) return;
 
-  if (dc.bufferedAmount > 0) {
+  if (dc && dc.bufferedAmount > 0) {
     await waitForBufferedAmountLow(dc, 0);
   }
-  dc.send("EOF");
+  if (dc) dc.send("EOF");
   document.getElementById('send-status-label').textContent = "Transfer Complete!";
 }
 
@@ -4288,7 +4194,9 @@ function switchTab(tab) {
   if (tab === 'receive') {
     receiveBtn?.classList.add('active');
     sendBtn?.classList.remove('active');
-    bootstrap();
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      bootstrap();
+    }
   } else {
     sendBtn?.classList.add('active');
     receiveBtn?.classList.remove('active');
@@ -4744,11 +4652,6 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
     peerConnection.addEventListener('icegatheringstatechange', onStateChange);
     timer = setTimeout(finish, timeoutMs);
   });
-}
-
-function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 25) {
-  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
-  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
 }
 
 if (typeof module !== 'undefined' && module.exports) {
