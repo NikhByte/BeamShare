@@ -196,7 +196,11 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	defer senderSession.Close()
 
 	mainCtx, mainCancel := context.WithCancel(context.Background())
-	defer mainCancel()
+	var senderWg sync.WaitGroup
+	defer func() {
+		mainCancel()
+		senderWg.Wait()
+	}()
 
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
 		close(txDCReady)
@@ -228,19 +232,34 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				}
 
 				senderMu.Lock()
+				if mainCtx.Err() != nil {
+					senderMu.Unlock()
+					return
+				}
 				if senderCancel != nil {
 					senderCancel()
 				}
 				var ctx context.Context
 				ctx, senderCancel = context.WithCancel(mainCtx)
+				senderWg.Add(1)
 				senderMu.Unlock()
 
 				go func(ctx context.Context) {
+					defer senderWg.Done()
+					if ctx.Err() != nil {
+						return
+					}
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
 					}
-					defer file.Close()
+					var closeOnce sync.Once
+					closeFile := func() {
+						closeOnce.Do(func() {
+							_ = file.Close()
+						})
+					}
+					defer closeFile()
 
 					if offset > 0 {
 						_, err = file.Seek(offset, io.SeekStart)
@@ -296,6 +315,8 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 							break
 						}
 					}
+
+					closeFile()
 
 					dc.SetBufferedAmountLowThreshold(0)
 					for dc.BufferedAmount() > 0 {

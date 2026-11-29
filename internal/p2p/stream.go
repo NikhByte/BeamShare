@@ -76,23 +76,33 @@ func WithPollInterval(d time.Duration) StreamOption {
 
 // StreamSender manages WebRTC file streaming lifecycle and state thread-safely.
 type StreamSender struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	mu            sync.Mutex
+	cond          *sync.Cond
+	cancel        context.CancelFunc
+	activeWorkers int
 }
 
 // NewStreamSender creates a new thread-safe StreamSender instance.
 func NewStreamSender() *StreamSender {
-	return &StreamSender{}
+	s := &StreamSender{}
+	s.cond = sync.NewCond(&s.mu)
+	return s
 }
 
-// Stop cancels any active stream context.
+// Stop cancels any active stream context and waits for all worker goroutines to exit.
 func (s *StreamSender) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.cond == nil {
+		s.cond = sync.NewCond(&s.mu)
+	}
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
 	}
+	for s.activeWorkers > 0 {
+		s.cond.Wait()
+	}
+	s.mu.Unlock()
 }
 
 // StartStream cancels any prior active stream context before launching a new worker goroutine.
@@ -109,15 +119,31 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	}
 
 	s.mu.Lock()
+	if s.cond == nil {
+		s.cond = sync.NewCond(&s.mu)
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	s.cancel = cancel
+	s.activeWorkers++
 	s.mu.Unlock()
 
 	go func() {
-		defer cancel()
+		defer func() {
+			cancel()
+			s.mu.Lock()
+			s.activeWorkers--
+			if s.activeWorkers == 0 && s.cond != nil {
+				s.cond.Broadcast()
+			}
+			s.mu.Unlock()
+		}()
+
+		if ctx.Err() != nil {
+			return
+		}
 
 		if dc == nil {
 			if options.OnError != nil {
@@ -133,7 +159,13 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 			}
 			return
 		}
-		defer file.Close()
+		var closeOnce sync.Once
+		closeFile := func() {
+			closeOnce.Do(func() {
+				_ = file.Close()
+			})
+		}
+		defer closeFile()
 
 		if offset > 0 {
 			if _, err := file.Seek(offset, io.SeekStart); err != nil {
@@ -203,6 +235,9 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				return
 			}
 		}
+
+		// Close file handle before buffer drain and EOF/OnComplete signaling to prevent Windows TempDir cleanup locks.
+		closeFile()
 
 		// Flush buffer and send EOF
 		if err := FlushWithInterval(ctx, dc, options.PollInterval); err != nil {

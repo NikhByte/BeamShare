@@ -65,6 +65,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
+	defer os.Remove("received_source.dat")
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
@@ -774,6 +775,9 @@ func TestEndToEndRelayLiveStreamPipeTransfer(t *testing.T) {
 }
 
 func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
+	var senderWg sync.WaitGroup
+	defer senderWg.Wait()
+
 	senderSession, err := signaling.NewSession([]webrtc.ICEServer{}, 10*time.Second)
 	require.NoError(t, err)
 	defer senderSession.Close()
@@ -807,13 +811,21 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 					if len(parts) == 2 {
 						offset, _ = strconv.ParseInt(parts[1], 10, 64)
 					}
+					senderWg.Add(1)
 					go func() {
+						defer senderWg.Done()
 						defer isStreaming.Store(false)
 						file, err := os.Open(filePath)
 						if err != nil {
 							return
 						}
-						defer file.Close()
+						var closeOnce sync.Once
+						closeFile := func() {
+							closeOnce.Do(func() {
+								_ = file.Close()
+							})
+						}
+						defer closeFile()
 
 						if offset > 0 {
 							_, _ = file.Seek(offset, io.SeekStart)
@@ -842,6 +854,8 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 								break
 							}
 						}
+
+						closeFile()
 
 						for dc.BufferedAmount() > 0 {
 							if dc.ReadyState() == webrtc.DataChannelStateClosed {

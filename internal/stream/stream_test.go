@@ -67,6 +67,7 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	var completedCount int32
 	opts1 := StreamOptions{
@@ -138,6 +139,7 @@ func TestStreamManager_ImmutableChunkAllocation(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	done := make(chan struct{})
 	opts := StreamOptions{
@@ -197,6 +199,7 @@ func TestStreamManager_PollingBackpressure(t *testing.T) {
 	dc.SetBufferedAmount(1500 * 1024)
 
 	mgr := NewManager()
+	defer mgr.Stop()
 	done := make(chan struct{})
 
 	opts := StreamOptions{
@@ -245,6 +248,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	var eofSentTime time.Time
 	var bufferClearedTime time.Time
