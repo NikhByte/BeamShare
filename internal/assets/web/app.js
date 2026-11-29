@@ -2703,10 +2703,12 @@ async function startHTTPDownload() {
   if (!currentFile) return;
 
   let decryptionKey = null;
-  try {
-    decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-  } catch (err) {
-    console.error("Failed to import decryption key", err);
+  if (typeof window !== 'undefined' && window.location && window.location.hash) {
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (err) {
+      console.warn("Failed to parse decryption key from hash:", err);
+    }
   }
 
   const proceed = await checkRamWarning(currentFile.size);

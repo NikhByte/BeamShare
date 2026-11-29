@@ -93,6 +93,11 @@ func QrcodeJS() string {
 	return qrcodeJS
 }
 
+// QRCodeJS returns the qrcode.min.js content.
+func QRCodeJS() string {
+	return qrcodeJS
+}
+
 // QriousJS returns the qrious.min.js content.
 func QriousJS() string {
 	return qriousJS
