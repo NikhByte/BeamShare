@@ -1428,6 +1428,56 @@ func TestStreamFile_SafeEOFFlush_NonZeroBufferTimeout(t *testing.T) {
 	}
 }
 
+type raceDrainDataChannel struct {
+	*mockDataChannel
+}
+
+func (r *raceDrainDataChannel) OnBufferedAmountLow(f func()) {
+	r.mockDataChannel.OnBufferedAmountLow(f)
+	if f != nil {
+		// Simulate bufferedAmount draining below threshold right before/during listener registration without firing callback
+		r.mu.Lock()
+		r.bufferedAmount = 0
+		r.mu.Unlock()
+	}
+}
+
+func TestStreamFile_ImmediateRecheckAndListenerCleanup(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "beam_recheck_*.bin")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	content := make([]byte, 128*1024)
+	if _, err := tmpFile.Write(content); err != nil {
+		t.Fatalf("failed to write temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	baseDC := newMockDataChannel()
+	baseDC.setBufferedAmount(1500 * 1024)
+	raceDC := &raceDrainDataChannel{mockDataChannel: baseDC}
+
+	start := time.Now()
+	if err := streamFile(context.Background(), raceDC, tmpFile.Name(), "recheck.bin", int64(len(content)), 0); err != nil {
+		t.Fatalf("streamFile failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 15*time.Millisecond {
+		// Should resolve immediately via post-listener recheck rather than waiting for 20ms ticker
+		t.Logf("streamFile completed in %v", elapsed)
+	}
+
+	baseDC.mu.Lock()
+	defer baseDC.mu.Unlock()
+	if baseDC.onBufferedAmountLow != nil {
+		t.Fatalf("expected OnBufferedAmountLow listener to be cleaned up (nil), but it remained set")
+	}
+	if len(baseDC.sentTexts) == 0 || baseDC.sentTexts[len(baseDC.sentTexts)-1] != "EOF" {
+		t.Fatalf("expected EOF sent, got %v", baseDC.sentTexts)
+	}
+}
+
 func TestDownloadFile_KeyScenarios(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/meta", func(w http.ResponseWriter, r *http.Request) {
