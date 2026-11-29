@@ -1,18 +1,3 @@
-function getToken() {
-  const params = new URLSearchParams(window.location.search);
-  const rawBackend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-  if (rawBackend && rawBackend.includes('?')) {
-    try {
-      const cleanRaw = rawBackend.split('#')[0];
-      const bQuery = cleanRaw.split('?')[1];
-      const bParams = new URLSearchParams(bQuery);
-      const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
-      if (bTok) return bTok;
-    } catch (e) {}
-  }
-  return params.get('token') || params.get('t') || params.get('s') || '';
-}
-
 // ── Client-side QR Code Generator Engine (Zero Network Dependencies) ──────
 var qrcodegen = (function() {
 	function QrCode(version, errorCorrectionLevel, dataCodewords, msk) {
@@ -535,6 +520,12 @@ function getSessionToken() {
       } catch (e) {}
     }
   }
+  if (!token && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const meta = document.querySelector('meta[name="beam-token"]');
+    if (meta && typeof meta.getAttribute === 'function') {
+      token = meta.getAttribute('content') || '';
+    }
+  }
   return token || '';
 }
 
@@ -559,12 +550,37 @@ function getBackendURL() {
   return backend;
 }
 
+function getToken() {
+  const params = new URLSearchParams(window.location.search);
+  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || null;
+  if (!token) {
+    const local = params.get('local') || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL;
+    if (local) {
+      try {
+        const u = new URL(local, window.location.origin);
+        token = u.searchParams.get('token') || u.searchParams.get('t') || u.searchParams.get('s');
+      } catch (e) {}
+    }
+  }
+  if (!token && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const meta = document.querySelector('meta[name="beam-token"]');
+    if (meta && typeof meta.getAttribute === 'function') {
+      token = meta.getAttribute('content') || null;
+    }
+  }
+  if (!token) {
+    token = params.get('s') || null;
+  }
+  return token;
+}
+
 function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
   let rawBackend = customBackend || window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   let backend = customBackend || getBackendURL();
-  let token = null;
-  let paramName = 'token';
+  let sParam = null;
+  let tokenParam = null;
+  let hasBackendQueryAuth = false;
 
   if (rawBackend) {
     const hIdx = rawBackend.indexOf('#');
@@ -572,23 +588,32 @@ function apiPath(path, customBackend) {
     if (rawBackend.includes('?')) {
       const bQuery = rawBackend.split('?')[1];
       const bParams = new URLSearchParams(bQuery);
+      if (bParams.get('s')) {
+        sParam = bParams.get('s');
+        hasBackendQueryAuth = true;
+      }
       if (bParams.get('token') || bParams.get('t')) {
-        token = bParams.get('token') || bParams.get('t');
-        paramName = 'token';
-      } else if (bParams.get('s')) {
-        token = bParams.get('s');
-        paramName = 's';
+        tokenParam = bParams.get('token') || bParams.get('t');
+        hasBackendQueryAuth = true;
       }
     }
   }
 
-  if (!token) {
-    if (params.get('token') || params.get('t') || window.GAZE_TOKEN) {
-      token = params.get('token') || params.get('t') || window.GAZE_TOKEN;
-      paramName = 'token';
-    } else if (params.get('s')) {
-      token = params.get('s');
-      paramName = 's';
+  if (!hasBackendQueryAuth) {
+    sParam = params.get('s');
+    tokenParam = getToken();
+  } else if (!customBackend) {
+    if (!sParam) {
+      const extraS = params.get('s') || '';
+      if (extraS && extraS !== tokenParam) {
+        sParam = extraS;
+      }
+    }
+    if (!tokenParam) {
+      const extraToken = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
+      if (extraToken && extraToken !== sParam) {
+        tokenParam = extraToken;
+      }
     }
   }
 
@@ -605,20 +630,17 @@ function apiPath(path, customBackend) {
   }
 
   let fullPath = path;
-  if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
-    fullPath = fullPath.includes('?')
-      ? fullPath + '&' + paramName + '=' + encodeURIComponent(token)
-      : fullPath + '?' + paramName + '=' + encodeURIComponent(token);
-  }
-  const extraToken = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
-  if (paramName === 's' && extraToken && extraToken !== token && !fullPath.includes('token=')) {
-    const sep = fullPath.includes('?') ? '&' : '?';
-    fullPath = fullPath + sep + 'token=' + encodeURIComponent(extraToken);
-  }
-  const extraS = params.get('s') || '';
-  if (paramName === 'token' && extraS && extraS !== token && !fullPath.includes('s=')) {
-    const sep = fullPath.includes('?') ? '&' : '?';
-    fullPath = fullPath + sep + 's=' + encodeURIComponent(extraS);
+  if (!fullPath.includes('s=') && !fullPath.includes('token=')) {
+    const queryParts = [];
+    if (sParam) {
+      queryParts.push('s=' + encodeURIComponent(sParam));
+    }
+    if (tokenParam && tokenParam !== sParam) {
+      queryParts.push('token=' + encodeURIComponent(tokenParam));
+    }
+    if (queryParts.length > 0) {
+      fullPath = fullPath.includes('?') ? fullPath + '&' + queryParts.join('&') : fullPath + '?' + queryParts.join('&');
+    }
   }
 
   if (cleanBackend) {
@@ -2335,19 +2357,6 @@ function checkRamWarning(size) {
   });
 }
 
-function generateClientQRCodeDataURL(text) {
-  if (typeof generateQRCodeDataURL === 'function') {
-    return generateQRCodeDataURL(text);
-  }
-  if (typeof generateQRCodeSVGDataURL === 'function') {
-    return generateQRCodeSVGDataURL(text);
-  }
-  if (typeof window !== 'undefined' && window.qrcode && typeof window.qrcode.generateQRCodeSVGDataURL === 'function') {
-    return window.qrcode.generateQRCodeSVGDataURL(text);
-  }
-  return '';
-}
-
 // ── QR Scanning ───────────────────────────────────────────────────────────────
 let qrStream = null;
 let qrScanFrame = null;
@@ -2643,6 +2652,7 @@ async function bootstrap() {
   if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) {
     return;
   }
+
   const params = new URLSearchParams(window.location.search);
   const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer');
   let localURL = params.get('local');
@@ -2711,7 +2721,21 @@ async function bootstrap() {
 // ── HTTP mode ─────────────────────────────────────────────────────────────────
 async function fetchMetaAndShowReady() {
   try {
-    const res = await fetch(apiPath('/api/meta'));
+    let res = null;
+    let lastFetchErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        res = await fetch(apiPath('/api/meta'));
+        lastFetchErr = null;
+        break;
+      } catch (fetchErr) {
+        lastFetchErr = fetchErr;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+    }
+    if (lastFetchErr) throw lastFetchErr;
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     currentFile = await res.json();
 
@@ -3297,6 +3321,8 @@ async function startWebRTC() {
         }
       }
 
+      let encBuffer = new Uint8Array(0);
+
       const chunkQueue = new SequentialChunkQueue({
         highWatermark: 16 * 1024 * 1024,
         lowWatermark: 4 * 1024 * 1024,
@@ -3311,137 +3337,126 @@ async function startWebRTC() {
           reject(err);
         },
         writeHandler: async (chunk) => {
-          if (diskWritableStream) {
-            await diskWritableStream.write(chunk);
-          } else if (swPipePort) {
-            swPipePort.postMessage(chunk);
-          } else if (useIndexedDB) {
-            await storeChunkIDB(chunk);
-          } else {
-            receivedChunks.push(chunk);
-          }
+          if (decryptionKey) {
+            let newBuffer = new Uint8Array(encBuffer.length + chunk.length);
+            newBuffer.set(encBuffer, 0);
+            newBuffer.set(chunk, encBuffer.length);
+            encBuffer = newBuffer;
 
-          receivedBytes += chunk.byteLength || chunk.length || 0;
-          maybeSaveProgress();
-          if (totalBytes > 0) {
-            updateProgress(receivedBytes / totalBytes);
-            updateDLStats(receivedBytes, totalBytes);
-            updateSpeed(receivedBytes);
-          }
-        }
-      });
-
-      let msgEncBuffer = new Uint8Array(0);
-      let decryptChain = Promise.resolve();
-
-      dc.onmessage = (e) => {
-        if (decryptionKey) {
-          decryptChain = decryptChain.then(async () => {
-            if (typeof e.data === 'string') {
-              if (e.data === "EOF") {
-                chunkQueue.enqueueEOF();
-                try {
-                  await chunkQueue.drain();
-                  if (diskWritableStream) {
-                    await diskWritableStream.close();
-                    if (useOPFS) {
-                      const file = await diskFileHandle.getFile();
-                      triggerSave(file, currentFile.name);
-                    }
-                  } else if (swPipePort) {
-                    swPipePort.postMessage("EOF");
-                  } else {
-                    let finalBlob;
-                    if (useIndexedDB) {
-                      finalBlob = await getAllChunksIDB(currentFile.mime);
-                      await clearIDB();
-                    } else {
-                      finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
-                    }
-                    triggerSave(finalBlob, currentFile.name);
-                  }
-                  resolve();
-                } catch (err) {
-                  // Handled in chunkQueue onError callback
-                }
-              }
-              return;
-            }
-
-            const value = new Uint8Array(e.data);
-            let newBuffer = new Uint8Array(msgEncBuffer.length + value.length);
-            newBuffer.set(msgEncBuffer, 0);
-            newBuffer.set(value, msgEncBuffer.length);
-            msgEncBuffer = newBuffer;
-
-            while (msgEncBuffer.length >= 4) {
-              const dv = new DataView(msgEncBuffer.buffer, msgEncBuffer.byteOffset, msgEncBuffer.byteLength);
+            while (encBuffer.length >= 4) {
+              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
               const frameLen = dv.getUint32(0, false);
-              if (msgEncBuffer.length >= 4 + frameLen) {
-                const frame = msgEncBuffer.slice(4, 4 + frameLen);
-                msgEncBuffer = msgEncBuffer.slice(4 + frameLen);
-
-                if (frameLen < 12) {
-                  throw new Error("Invalid frame length: header smaller than nonce size");
-                }
+              if (frameLen < 12) {
+                throw new Error("Invalid frame length: shorter than 12-byte nonce size");
+              }
+              if (encBuffer.length >= 4 + frameLen) {
+                const frame = encBuffer.slice(4, 4 + frameLen);
+                encBuffer = encBuffer.slice(4 + frameLen);
 
                 const nonce = new Uint8Array(frame.subarray(0, 12));
                 const ciphertext = new Uint8Array(frame.subarray(12));
-                const decrypted = await crypto.subtle.decrypt(
-                  { name: "AES-GCM", iv: nonce },
-                  decryptionKey,
-                  ciphertext
-                );
+
+                let decrypted;
+                try {
+                  decrypted = await crypto.subtle.decrypt(
+                    { name: "AES-GCM", iv: nonce },
+                    decryptionKey,
+                    ciphertext
+                  );
+                } catch (decryptErr) {
+                  throw new Error("Decryption failed: " + (decryptErr.message || String(decryptErr)));
+                }
+
                 const decValue = new Uint8Array(decrypted);
-                chunkQueue.enqueue(decValue);
+
+                if (diskWritableStream) {
+                  await diskWritableStream.write(decValue);
+                } else if (swPipePort) {
+                  swPipePort.postMessage(decValue);
+                } else if (useIndexedDB) {
+                  await storeChunkIDB(decValue);
+                } else {
+                  receivedChunks.push(decValue);
+                }
+
+                receivedBytes += decValue.length;
+                maybeSaveProgress();
+                if (totalBytes > 0) {
+                  updateProgress(receivedBytes / totalBytes);
+                  updateDLStats(receivedBytes, totalBytes);
+                  updateSpeed(receivedBytes);
+                }
               } else {
                 break;
               }
             }
-          }).catch((err) => {
-            showError(`Transfer failed: ${err.message}`);
-            try { dc.close(); } catch (closeErr) {}
-            reject(err);
-          });
-        } else {
-          try {
-            if (typeof e.data === 'string') {
-              if (e.data === "EOF") {
-                chunkQueue.enqueueEOF();
-                chunkQueue.drain().then(async () => {
-                  if (diskWritableStream) {
-                    await diskWritableStream.close();
-                    if (useOPFS) {
-                      const file = await diskFileHandle.getFile();
-                      triggerSave(file, currentFile.name);
-                    }
-                  } else if (swPipePort) {
-                    swPipePort.postMessage("EOF");
-                  } else {
-                    let finalBlob;
-                    if (useIndexedDB) {
-                      finalBlob = await getAllChunksIDB(currentFile.mime);
-                      await clearIDB();
-                    } else {
-                      finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
-                    }
-                    triggerSave(finalBlob, currentFile.name);
-                  }
-                  resolve();
-                }).catch((err) => {
-                  // Handled in chunkQueue onError callback
-                });
-              }
-              return;
+          } else {
+            if (diskWritableStream) {
+              await diskWritableStream.write(chunk);
+            } else if (swPipePort) {
+              swPipePort.postMessage(chunk);
+            } else if (useIndexedDB) {
+              await storeChunkIDB(chunk);
+            } else {
+              receivedChunks.push(chunk);
             }
 
-            const chunk = new Uint8Array(e.data);
-            chunkQueue.enqueue(chunk);
-          } catch (err) {
-            showError(`Transfer failed: ${err.message}`);
-            try { dc.close(); } catch (closeErr) {}
-            reject(err);
+            receivedBytes += chunk.byteLength || chunk.length || 0;
+            maybeSaveProgress();
+            if (totalBytes > 0) {
+              updateProgress(receivedBytes / totalBytes);
+              updateDLStats(receivedBytes, totalBytes);
+              updateSpeed(receivedBytes);
+            }
           }
+        }
+      });
+
+      dc.onmessage = (e) => {
+        try {
+          if (typeof e.data === 'string') {
+            if (e.data === "EOF") {
+              chunkQueue.enqueueEOF();
+              chunkQueue.drain().then(async () => {
+                if (decryptionKey && encBuffer.length > 0) {
+                  const err = new Error("Truncated encrypted stream: incomplete trailing frame");
+                  showError(`Transfer failed: ${err.message}`);
+                  try { dc.close(); } catch (closeErr) {}
+                  reject(err);
+                  return;
+                }
+                if (diskWritableStream) {
+                  await diskWritableStream.close();
+                  if (useOPFS) {
+                    const file = await diskFileHandle.getFile();
+                    triggerSave(file, currentFile.name);
+                  }
+                } else if (swPipePort) {
+                  swPipePort.postMessage("EOF");
+                } else {
+                  let finalBlob;
+                  if (useIndexedDB) {
+                    finalBlob = await getAllChunksIDB(currentFile.mime);
+                    await clearIDB();
+                  } else {
+                    finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
+                  }
+                  triggerSave(finalBlob, currentFile.name);
+                }
+                resolve();
+              }).catch(() => {
+                // Handled in chunkQueue onError callback
+              });
+            }
+            return;
+          }
+
+          const chunk = new Uint8Array(e.data);
+          chunkQueue.enqueue(chunk);
+        } catch (err) {
+          showError(`Transfer failed: ${err.message}`);
+          try { dc.close(); } catch (closeErr) {}
+          reject(err);
         }
       };
 
@@ -3464,34 +3479,39 @@ async function startWebRTC() {
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
 function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
+  if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
+    return Promise.reject(new Error("Data channel is closed or closing"));
+  }
+  if (dc.readyState !== 'open') {
+    return Promise.reject(new Error("Data channel is no longer open"));
+  }
+
+  try {
+    dc.bufferedAmountLowThreshold = targetThreshold;
+  } catch (e) {}
+
+  if (dc.bufferedAmount <= targetThreshold) {
+    return Promise.resolve();
+  }
+
   return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
-      return reject(new Error("Data channel is closed or closing"));
-    }
-    if (dc.readyState !== 'open') {
-      return reject(new Error("Data channel is no longer open"));
-    }
-
-    try {
-      dc.bufferedAmountLowThreshold = targetThreshold;
-    } catch (e) {}
-
-    if (dc.bufferedAmount <= targetThreshold) {
-      return resolve();
-    }
-
-    let intervalId = null;
+    let timer = null;
+    let resolved = false;
 
     const cleanup = () => {
-      if (dc && typeof dc.removeEventListener === 'function') {
-        try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
-        try { dc.removeEventListener('close', onCloseOrError); } catch (e) {}
-        try { dc.removeEventListener('error', onCloseOrError); } catch (e) {}
+      if (resolved) return;
+      resolved = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
       }
-      if (intervalId !== null) {
-        clearInterval(intervalId);
-        intervalId = null;
-      }
+      try {
+        if (dc && typeof dc.removeEventListener === 'function') {
+          try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
+          try { dc.removeEventListener('close', onClose); } catch (e) {}
+          try { dc.removeEventListener('error', onClose); } catch (e) {}
+        }
+      } catch (e) {}
     };
 
     const onBufferedAmountLow = () => {
@@ -3499,28 +3519,28 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
       resolve();
     };
 
-    const onCloseOrError = () => {
+    const onClose = () => {
       cleanup();
       reject(new Error("Data channel is closed or closing"));
     };
 
-    if (dc && typeof dc.addEventListener === 'function') {
-      try {
+    try {
+      if (dc && typeof dc.addEventListener === 'function') {
         dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
-        dc.addEventListener('close', onCloseOrError);
-        dc.addEventListener('error', onCloseOrError);
-      } catch (e) {}
-    }
+        dc.addEventListener('close', onClose);
+        dc.addEventListener('error', onClose);
+      }
+    } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
       return resolve();
     }
 
-    intervalId = setInterval(() => {
+    // Polling fallback to check for buffer drain or closed channel
+    timer = setInterval(() => {
       if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
-        cleanup();
-        reject(new Error("Data channel is closed or closing"));
+        onClose();
         return;
       }
       if (dc.readyState !== 'open') {
@@ -3809,6 +3829,374 @@ function mimeIcon(mime) {
 }
 
 
+// ── Client-Side QR Code Generator ──
+function QRCodeGenerator(typeNumber, ecl) {
+  var PAD0 = 0xEC, PAD1 = 0x11;
+  var _type = typeNumber || 0, _ecl = ecl === 'L' ? 1 : 0;
+  var _modules = null, _moduleCount = 0, _dataCache = null, _dataList = [];
+  var _this = {};
+
+  _this.addData = function(data) { _dataList.push(QR8BitByte(data)); _dataCache = null; };
+  _this.isDark = function(r, c) { return _modules[r][c]; };
+  _this.getModuleCount = function() { return _moduleCount; };
+
+  _this.make = function() {
+    if (_type < 1) {
+      for (var t = 1; t <= 20; t++) {
+        var rs = QRRSBlock.getRSBlocks(t, _ecl);
+        var buf = QRBitBuffer(), totalData = 0;
+        for (var i = 0; i < rs.length; i++) totalData += rs[i].dataCount;
+        for (var i = 0; i < _dataList.length; i++) {
+          var d = _dataList[i];
+          buf.put(d.mode, 4);
+          buf.put(d.getLength(), t < 10 ? 8 : 16);
+          d.write(buf);
+        }
+        if (buf.length <= totalData * 8) { _type = t; break; }
+      }
+    }
+    makeImpl(getBestMask());
+  };
+
+  var makeImpl = function(mask) {
+    _moduleCount = _type * 4 + 17;
+    _modules = new Array(_moduleCount);
+    for (var r = 0; r < _moduleCount; r++) {
+      _modules[r] = new Array(_moduleCount);
+      for (var c = 0; c < _moduleCount; c++) _modules[r][c] = null;
+    }
+    setupProbe(0, 0); setupProbe(_moduleCount - 7, 0); setupProbe(0, _moduleCount - 7);
+    setupAdjust(); setupTiming(); setupTypeInfo(mask);
+    if (_type >= 7) setupTypeNumber();
+    if (!_dataCache) _dataCache = createData(_type, _ecl, _dataList);
+    mapData(_dataCache, mask);
+  };
+
+  var setupProbe = function(row, col) {
+    for (var r = -1; r <= 7; r++) {
+      if (row + r <= -1 || _moduleCount <= row + r) continue;
+      for (var c = -1; c <= 7; c++) {
+        if (col + c <= -1 || _moduleCount <= col + c) continue;
+        _modules[row + r][col + c] = ((0 <= r && r <= 6 && (c == 0 || c == 6)) || (0 <= c && c <= 6 && (r == 0 || r == 6)) || (2 <= r && r <= 4 && 2 <= c && c <= 4));
+      }
+    }
+  };
+
+  var getBestMask = function() {
+    var minLost = Infinity, best = 0;
+    for (var i = 0; i < 8; i++) {
+      makeImpl(i);
+      var lost = QRUtil.getLostPoint(_this);
+      if (lost < minLost) { minLost = lost; best = i; }
+    }
+    return best;
+  };
+
+  var setupTiming = function() {
+    for (var r = 8; r < _moduleCount - 8; r++) { if (_modules[r][6] == null) _modules[r][6] = (r % 2 == 0); }
+    for (var c = 8; c < _moduleCount - 8; c++) { if (_modules[6][c] == null) _modules[6][c] = (c % 2 == 0); }
+  };
+
+  var setupAdjust = function() {
+    var pos = QRUtil.getPatternPosition(_type);
+    for (var i = 0; i < pos.length; i++) {
+      for (var j = 0; j < pos.length; j++) {
+        var r0 = pos[i], c0 = pos[j];
+        if (_modules[r0][c0] != null) continue;
+        for (var r = -2; r <= 2; r++) {
+          for (var c = -2; c <= 2; c++) {
+            _modules[r0 + r][c0 + c] = (r == -2 || r == 2 || c == -2 || c == 2 || (r == 0 && c == 0));
+          }
+        }
+      }
+    }
+  };
+
+  var setupTypeNumber = function() {
+    var bits = QRUtil.getBCHTypeNumber(_type);
+    for (var i = 0; i < 18; i++) {
+      var mod = (((bits >> i) & 1) == 1);
+      _modules[Math.floor(i / 3)][i % 3 + _moduleCount - 11] = mod;
+      _modules[i % 3 + _moduleCount - 11][Math.floor(i / 3)] = mod;
+    }
+  };
+
+  var setupTypeInfo = function(mask) {
+    var data = (_ecl << 3) | mask;
+    var bits = QRUtil.getBCHTypeInfo(data);
+    for (var i = 0; i < 15; i++) {
+      var mod = (((bits >> i) & 1) == 1);
+      if (i < 6) _modules[i][8] = mod;
+      else if (i < 8) _modules[i + 1][8] = mod;
+      else _modules[_moduleCount - 15 + i][8] = mod;
+
+      if (i < 8) _modules[8][_moduleCount - i - 1] = mod;
+      else if (i < 9) _modules[8][15 - i] = mod;
+      else _modules[8][14 - i] = mod;
+    }
+    _modules[_moduleCount - 8][8] = true;
+  };
+
+  var mapData = function(data, mask) {
+    var inc = -1, row = _moduleCount - 1, bitIndex = 7, byteIndex = 0;
+    for (var col = _moduleCount - 1; col > 0; col -= 2) {
+      if (col == 6) col--;
+      while (true) {
+        for (var c = 0; c < 2; c++) {
+          if (_modules[row][col - c] == null) {
+            var dark = false;
+            if (byteIndex < data.length) dark = (((data[byteIndex] >>> bitIndex) & 1) == 1);
+            if (QRUtil.getMask(mask, row, col - c)) dark = !dark;
+            _modules[row][col - c] = dark;
+            bitIndex--;
+            if (bitIndex == -1) { byteIndex++; bitIndex = 7; }
+          }
+        }
+        row += inc;
+        if (row < 0 || _moduleCount <= row) { row -= inc; inc = -inc; break; }
+      }
+    }
+  };
+
+  var createData = function(type, ecl, dataList) {
+    var rsBlocks = QRRSBlock.getRSBlocks(type, ecl);
+    var buf = QRBitBuffer(), totalData = 0;
+    for (var i = 0; i < rsBlocks.length; i++) totalData += rsBlocks[i].dataCount;
+    for (var i = 0; i < dataList.length; i++) {
+      var d = dataList[i];
+      buf.put(d.mode, 4);
+      buf.put(d.getLength(), type < 10 ? 8 : 16);
+      d.write(buf);
+    }
+    if (buf.length + 4 <= totalData * 8) buf.put(0, 4);
+    while (buf.length % 8 != 0) buf.putBit(false);
+    while (buf.length < totalData * 8) {
+      buf.put(PAD0, 8);
+      if (buf.length < totalData * 8) buf.put(PAD1, 8);
+    }
+    return createBytes(buf, rsBlocks);
+  };
+
+  var createBytes = function(buf, rsBlocks) {
+    var offset = 0, maxDc = 0, maxEc = 0;
+    var dcdata = new Array(rsBlocks.length), ecdata = new Array(rsBlocks.length);
+    for (var r = 0; r < rsBlocks.length; r++) {
+      var dc = rsBlocks[r].dataCount, ec = rsBlocks[r].totalCount - dc;
+      maxDc = Math.max(maxDc, dc); maxEc = Math.max(maxEc, ec);
+      dcdata[r] = new Array(dc);
+      for (var i = 0; i < dc; i++) dcdata[r][i] = 0xff & buf.buffer[i + offset];
+      offset += dc;
+      var rsPoly = QRUtil.getECPoly(ec);
+      var rawPoly = QRPolynomial(dcdata[r], rsPoly.getLength() - 1);
+      var modPoly = rawPoly.mod(rsPoly);
+      ecdata[r] = new Array(rsPoly.getLength() - 1);
+      for (var i = 0; i < ecdata[r].length; i++) {
+        var idx = i + modPoly.getLength() - ecdata[r].length;
+        ecdata[r][i] = (idx >= 0) ? modPoly.get(idx) : 0;
+      }
+    }
+    var totalCodeCount = 0;
+    for (var i = 0; i < rsBlocks.length; i++) totalCodeCount += rsBlocks[i].totalCount;
+    var data = new Array(totalCodeCount), index = 0;
+    for (var i = 0; i < maxDc; i++) {
+      for (var r = 0; r < rsBlocks.length; r++) { if (i < dcdata[r].length) data[index++] = dcdata[r][i]; }
+    }
+    for (var i = 0; i < maxEc; i++) {
+      for (var r = 0; r < rsBlocks.length; r++) { if (i < ecdata[r].length) data[index++] = ecdata[r][i]; }
+    }
+    return data;
+  };
+
+  return _this;
+}
+
+var QRUtil = {
+  PATTERN_POSITION_TABLE: ";6,18;6,22;6,26;6,30;6,34;6,22,38;6,24,42;6,26,46;6,28,50;6,30,54;6,32,58;6,34,62;6,26,46,66;6,26,48,70;6,26,50,74;6,30,54,78;6,30,56,82;6,30,58,86;6,34,62,90;6,28,50,72,94".split(";").map(function(s) { return s ? s.split(",").map(Number) : []; }),
+  G15: 1335, G18: 7973, G15_MASK: 21522,
+  getBCHTypeInfo: function(d) {
+    var dd = d << 10;
+    while (QRUtil.getBCHDigit(dd) - QRUtil.getBCHDigit(QRUtil.G15) >= 0) dd ^= (QRUtil.G15 << (QRUtil.getBCHDigit(dd) - QRUtil.getBCHDigit(QRUtil.G15)));
+    return ((d << 10) | dd) ^ QRUtil.G15_MASK;
+  },
+  getBCHTypeNumber: function(d) {
+    var dd = d << 12;
+    while (QRUtil.getBCHDigit(dd) - QRUtil.getBCHDigit(QRUtil.G18) >= 0) dd ^= (QRUtil.G18 << (QRUtil.getBCHDigit(dd) - QRUtil.getBCHDigit(QRUtil.G18)));
+    return (d << 12) | dd;
+  },
+  getBCHDigit: function(d) {
+    var digit = 0; while (d != 0) { digit++; d >>>= 1; } return digit;
+  },
+  getPatternPosition: function(type) {
+    return QRUtil.PATTERN_POSITION_TABLE[type - 1] || [];
+  },
+  getMask: function(mask, i, j) {
+    switch (mask) {
+      case 0: return (i + j) % 2 == 0;
+      case 1: return i % 2 == 0;
+      case 2: return j % 3 == 0;
+      case 3: return (i + j) % 3 == 0;
+      case 4: return (Math.floor(i / 2) + Math.floor(j / 3)) % 2 == 0;
+      case 5: return (i * j) % 2 + (i * j) % 3 == 0;
+      case 6: return ((i * j) % 2 + (i * j) % 3) % 2 == 0;
+      case 7: return ((i * j) % 3 + (i + j) % 2) % 2 == 0;
+      default: return false;
+    }
+  },
+  getECPoly: function(ecLength) {
+    var a = QRPolynomial([1], 0);
+    for (var i = 0; i < ecLength; i++) a = a.multiply(QRPolynomial([1, QRMath.gexp(i)], 0));
+    return a;
+  },
+  getLostPoint: function(qr) {
+    var count = qr.getModuleCount(), lost = 0;
+    for (var r = 0; r < count; r++) {
+      for (var c = 0; c < count; c++) {
+        var same = 0, dark = qr.isDark(r, c);
+        for (var dr = -1; dr <= 1; dr++) {
+          if (r + dr < 0 || count <= r + dr) continue;
+          for (var dc = -1; dc <= 1; dc++) {
+            if (c + dc < 0 || count <= c + dc || (dr == 0 && dc == 0)) continue;
+            if (dark == qr.isDark(r + dr, c + dc)) same++;
+          }
+        }
+        if (same > 5) lost += (3 + same - 5);
+      }
+    }
+    return lost;
+  }
+};
+
+var QRMath = (function() {
+  var exp = new Uint8Array(256), log = new Uint8Array(256);
+  for (var i = 0, x = 1; i < 255; i++) { exp[i] = x; log[x] = i; x = (x << 1) ^ ((x & 0x80) ? 0x11d : 0); }
+  exp[255] = exp[0];
+  return { glog: function(n) { return log[n]; }, gexp: function(n) { return exp[(n % 255 + 255) % 255]; } };
+})();
+
+function QRPolynomial(num, shift) {
+  var offset = 0; while (offset < num.length && num[offset] == 0) offset++;
+  var _num = new Array(num.length - offset + shift);
+  for (var i = 0; i < num.length - offset; i++) _num[i] = num[i + offset];
+  for (var i = 0; i < shift; i++) _num[num.length - offset + i] = 0;
+  var _this = {};
+  _this.get = function(i) { return _num[i]; };
+  _this.getLength = function() { return _num.length; };
+  _this.multiply = function(e) {
+    var n = new Array(_this.getLength() + e.getLength() - 1);
+    for (var i = 0; i < n.length; i++) n[i] = 0;
+    for (var i = 0; i < _this.getLength(); i++) {
+      for (var j = 0; j < e.getLength(); j++) {
+        n[i + j] ^= QRMath.gexp(QRMath.glog(_this.get(i)) + QRMath.glog(e.get(j)));
+      }
+    }
+    return QRPolynomial(n, 0);
+  };
+  _this.mod = function(e) {
+    if (_this.getLength() - e.getLength() < 0) return _this;
+    var ratio = QRMath.glog(_this.get(0)) - QRMath.glog(e.get(0));
+    var n = new Array(_this.getLength());
+    for (var i = 0; i < _this.getLength(); i++) n[i] = _this.get(i);
+    for (var i = 0; i < e.getLength(); i++) n[i] ^= QRMath.gexp(QRMath.glog(e.get(i)) + ratio);
+    return QRPolynomial(n, 0).mod(e);
+  };
+  return _this;
+}
+
+function QRRSBlock(totalCount, dataCount) { return { totalCount: totalCount, dataCount: dataCount }; }
+
+QRRSBlock.RS_BLOCK_TABLE = "1,26,16;1,26,19|1,44,28;1,44,34|1,70,44;1,70,55|2,50,32;1,100,80|2,67,43;1,134,108|4,43,27;2,86,68|4,49,31;2,98,78|2,60,38,2,61,39;2,121,97|3,58,36,2,59,37;2,146,116|4,69,43,1,70,44;2,86,68,2,87,69|1,80,50,4,81,51;4,101,81|6,58,36,2,59,37;2,116,92,2,117,93|8,59,37,1,60,38;4,133,107|4,64,40,5,65,41;3,145,115,1,146,116|5,65,41,5,66,42;5,109,87,1,110,88|7,73,45,3,74,46;5,122,98,1,123,99|10,74,46,1,75,47;1,135,107,5,136,108|9,69,43,4,70,44;5,150,120,1,151,121|3,70,44,11,71,45;3,141,113,4,142,114|3,67,41,13,68,42;3,135,107,5,136,108".split("|").map(function(s) {
+  return s.split(";").map(function(e) { return e.split(",").map(Number); });
+});
+
+QRRSBlock.getRSBlocks = function(type, ecl) {
+  var row = QRRSBlock.RS_BLOCK_TABLE[type - 1];
+  var rsBlock = row ? row[ecl] : null;
+  if (!rsBlock) throw new Error("bad rs block @ " + type);
+  var list = [];
+  for (var i = 0; i < rsBlock.length; i += 3) {
+    for (var j = 0; j < rsBlock[i]; j++) list.push(QRRSBlock(rsBlock[i + 1], rsBlock[i + 2]));
+  }
+  return list;
+};
+
+function QRBitBuffer() {
+  var _this = { buffer: [], length: 0 };
+  _this.put = function(num, len) { for (var i = 0; i < len; i++) _this.putBit((((num >>> (len - i - 1)) & 1) == 1)); };
+  _this.putBit = function(bit) {
+    var idx = Math.floor(_this.length / 8);
+    if (_this.buffer.length <= idx) _this.buffer.push(0);
+    if (bit) _this.buffer[idx] |= (0x80 >>> (_this.length % 8));
+    _this.length++;
+  };
+  return _this;
+}
+
+function QR8BitByte(data) {
+  var bytes = [];
+  for (var i = 0; i < data.length; i++) {
+    var code = data.charCodeAt(i);
+    if (code < 0x80) bytes.push(code);
+    else if (code < 0x800) { bytes.push(0xc0 | (code >> 6)); bytes.push(0x80 | (code & 0x3f)); }
+    else if (code < 0xd800 || code >= 0xe000) { bytes.push(0xe0 | (code >> 12)); bytes.push(0x80 | ((code >> 6) & 0x3f)); bytes.push(0x80 | (code & 0x3f)); }
+    else { i++; code = 0x10000 + (((code & 0x33f) << 10) | (data.charCodeAt(i) & 0x3ff)); bytes.push(0xf0 | (code >> 18)); bytes.push(0x80 | ((code >> 12) & 0x3f)); bytes.push(0x80 | ((code >> 6) & 0x3f)); bytes.push(0x80 | (code & 0x3f)); }
+  }
+  return { mode: 4, getLength: function() { return bytes.length; }, write: function(b) { for (var i = 0; i < bytes.length; i++) b.put(bytes[i], 8); } };
+}
+
+function generateClientQRCodeDataURL(text) {
+  var qr;
+  try {
+    qr = QRCodeGenerator(0, 'M');
+    qr.addData(text);
+    qr.make();
+  } catch (qrErr) {
+    if (typeof generateQRCodeDataURL === 'function') {
+      return generateQRCodeDataURL(text);
+    }
+    throw qrErr;
+  }
+  var count = qr.getModuleCount();
+  var cellSize = 4, margin = 16;
+  var size = count * cellSize + margin * 2;
+
+  if (typeof document !== 'undefined' && document.createElement) {
+    try {
+      var canvas = document.createElement('canvas');
+      canvas.width = size; canvas.height = size;
+      var ctx = canvas.getContext ? canvas.getContext('2d') : null;
+      if (ctx) {
+        ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, size, size);
+        ctx.fillStyle = '#000000';
+        for (var r = 0; r < count; r++) {
+          for (var c = 0; c < count; c++) {
+            if (qr.isDark(r, c)) ctx.fillRect(c * cellSize + margin, r * cellSize + margin, cellSize, cellSize);
+          }
+        }
+        return canvas.toDataURL('image/png');
+      }
+    } catch (e) {}
+  }
+
+  var d = '';
+  for (var r = 0; r < count; r++) {
+    for (var c = 0; c < count; c++) {
+      if (qr.isDark(r, c)) {
+        var x = c * cellSize + margin, y = r * cellSize + margin;
+        d += 'M' + x + ',' + y + 'h' + cellSize + 'v' + cellSize + 'h-' + cellSize + 'z';
+      }
+    }
+  }
+  var svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + size + ' ' + size + '"><rect width="100%" height="100%" fill="#ffffff"/><path d="' + d + '" fill="#000000"/></svg>';
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
+function renderClientQRCode(text, imgElement) {
+  if (!imgElement) return;
+  imgElement.src = generateClientQRCodeDataURL(text);
+  imgElement.classList.remove('hidden');
+}
+
+
 // ── Web Sender States & Functions ──
 let senderFile = null;
 let senderPeerConnection = null;
@@ -3958,7 +4346,7 @@ function setupSenderDataChannel() {
         const offset = parseInt(e.data.split(':')[1], 10);
         document.getElementById('send-status-label').textContent = "Uploading file…";
         try {
-          await streamFileToDataChannel(offset);
+          await sendWebRTCFile(offset);
         } catch (err) {
           console.error("WebRTC streaming failed:", err);
         }
@@ -4768,6 +5156,9 @@ if (typeof module !== 'undefined' && module.exports) {
     extractKeyFragment,
     parseDecryptionKeyFromHash,
     parseSessionInput,
-    getIceServers
+    getIceServers,
+    generateClientQRCodeDataURL,
+    generateQRCodeDataURL,
+    renderClientQRCode
   };
 }
