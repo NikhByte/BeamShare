@@ -34,7 +34,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	srv, err := server.New("", 0)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
 	// Prepare test file
@@ -641,7 +641,7 @@ func TestEndToEndLiveStdinPipeStreaming(t *testing.T) {
 	srv, err := server.New("", 10*1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
 	// Initial backlog

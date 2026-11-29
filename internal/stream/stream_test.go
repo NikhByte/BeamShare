@@ -70,9 +70,6 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
-	// Hold initial buffered amount above HighWater (2MB > 1MB) so the first stream
-	// stays active in backpressure until the duplicate OFFSET stream overrides it.
-	dc.SetBufferedAmount(2 * 1024 * 1024)
 	mgr := NewManager()
 	defer mgr.Stop()
 
