@@ -327,12 +327,12 @@ func TestNonceUniquenessAcrossChunks(t *testing.T) {
 	}
 }
 
-type trackingReader struct {
+type byteCountReader struct {
 	r     io.Reader
 	nRead int
 }
 
-func (tr *trackingReader) Read(p []byte) (int, error) {
+func (tr *byteCountReader) Read(p []byte) (int, error) {
 	n, err := tr.r.Read(p)
 	tr.nRead += n
 	return n, err
@@ -349,7 +349,7 @@ func TestDecryptingReader_FrameTooLarge(t *testing.T) {
 	binary.Write(buf, binary.BigEndian, uint32(MaxFrameSize+1))
 	buf.Write(make([]byte, 2000)) // trailing payload that shouldn't be read
 
-	tr := &trackingReader{r: buf}
+	tr := &byteCountReader{r: buf}
 	decReader, err := NewDecryptingReader(tr, key)
 	if err != nil {
 		t.Fatalf("NewDecryptingReader failed: %v", err)
@@ -425,12 +425,12 @@ func TestMaxFrameSizeExceeded(t *testing.T) {
 	})
 }
 
-type sliceTrackingReader struct {
+type trackingReader struct {
 	data    []byte
 	readPos int
 }
 
-func (tr *sliceTrackingReader) Read(p []byte) (int, error) {
+func (tr *trackingReader) Read(p []byte) (int, error) {
 	if tr.readPos >= len(tr.data) {
 		return 0, io.EOF
 	}
@@ -449,7 +449,7 @@ func TestOversizedFrameHeader_ImmediateErrorAndNoPayloadRead(t *testing.T) {
 	buf := make([]byte, 4+100)
 	binary.BigEndian.PutUint32(buf[0:4], oversizedLength)
 
-	tr := &sliceTrackingReader{data: buf}
+	tr := &trackingReader{data: buf}
 	decReader, err := NewDecryptingReader(tr, key)
 	if err != nil {
 		t.Fatalf("NewDecryptingReader failed: %v", err)
@@ -522,7 +522,7 @@ func TestDecryptingReader_FrameTooShortBeforeRead(t *testing.T) {
 	binary.Write(buf, binary.BigEndian, uint32(11))
 	buf.Write(make([]byte, 20)) // trailing payload that shouldn't be read
 
-	tr := &trackingReader{r: buf}
+	tr := &byteCountReader{r: buf}
 	decReader, err := NewDecryptingReader(tr, key)
 	if err != nil {
 		t.Fatalf("NewDecryptingReader failed: %v", err)
