@@ -278,6 +278,165 @@ func parseFlags(args []string) ([]string, []webrtc.ICEServer, time.Duration) {
 	return cleanArgs, iceServers, discoveryTimeout
 }
 
+type dataChannelWriter interface {
+	Send(data []byte) error
+	SendText(text string) error
+	BufferedAmount() uint64
+	SetBufferedAmountLowThreshold(th uint64)
+	OnBufferedAmountLow(f func())
+}
+
+type pauser interface {
+	WaitIfPaused() bool
+}
+
+func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName string, fileSize, offset int64, pausers ...pauser) error {
+	var pauseCtrl pauser
+	if len(pausers) > 0 {
+		pauseCtrl = pausers[0]
+	}
+
+	fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
+	file, err := os.Open(filePath)
+	if err != nil {
+		fmt.Printf("  Error opening file: %v\n", err)
+		return err
+	}
+	defer file.Close()
+
+	if offset > 0 {
+		_, err = file.Seek(offset, io.SeekStart)
+		if err != nil {
+			fmt.Printf("  Error seeking file: %v\n", err)
+			return err
+		}
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	// Send META header
+	metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
+	if errSend := dc.SendText(metaHeader); errSend != nil {
+		fmt.Printf("  Error sending meta header: %v\n", errSend)
+		return errSend
+	}
+
+	bufferedAmountLowChan := make(chan struct{}, 1)
+	dc.SetBufferedAmountLowThreshold(512 * 1024)
+	dc.OnBufferedAmountLow(func() {
+		select {
+		case bufferedAmountLowChan <- struct{}{}:
+		default:
+		}
+	})
+
+	readBuf := make([]byte, 32*1024) // 32KB chunk size (under 65,535-byte SCTP threshold)
+	totalSent := offset
+	start := time.Now()
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if pauseCtrl != nil {
+			if !pauseCtrl.WaitIfPaused() {
+				return nil
+			}
+		}
+
+		// Backpressure check: pause if buffered amount > 1MB until it drains below 512KB
+		if dc.BufferedAmount() > 1024*1024 {
+			ticker := time.NewTicker(10 * time.Millisecond)
+			for dc.BufferedAmount() > 512*1024 {
+				select {
+				case <-ctx.Done():
+					ticker.Stop()
+					return ctx.Err()
+				case <-bufferedAmountLowChan:
+				case <-ticker.C:
+				}
+			}
+			ticker.Stop()
+		}
+
+		if pauseCtrl != nil {
+			if !pauseCtrl.WaitIfPaused() {
+				return nil
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		n, readErr := file.Read(readBuf)
+		if n > 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Allocate an independent byte slice copy for async packet send
+			chunk := make([]byte, n)
+			copy(chunk, readBuf[:n])
+
+			errSend := dc.Send(chunk)
+			if errSend != nil {
+				fmt.Printf("\n  Error sending chunk: %v\n", errSend)
+				return errSend
+			}
+			totalSent += int64(n)
+			fmt.Printf("\r  📤 Sending P2P: %s (%s/%s)",
+				ui.FormatPercentage(totalSent, fileSize),
+				ui.FormatBytes(totalSent),
+				ui.FormatBytes(fileSize),
+			)
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	_ = file.Close()
+
+	// Safe EOF flush: wait for buffer to clear before sending EOF
+	dc.SetBufferedAmountLowThreshold(0)
+	if dc.BufferedAmount() > 0 {
+		flushCtx, flushCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer flushCancel()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+
+		for dc.BufferedAmount() > 0 {
+			select {
+			case <-flushCtx.Done():
+				goto SendEOF
+			case <-bufferedAmountLowChan:
+			case <-ticker.C:
+			}
+		}
+	}
+
+SendEOF:
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if errSend := dc.SendText("EOF"); errSend != nil {
+		fmt.Printf("\n  Error sending EOF: %v\n", errSend)
+		return errSend
+	}
+
+	elapsed := time.Since(start)
+	sentInSession := totalSent - offset
+	fmt.Printf("\n  ✅ P2P Transfer Complete! Sent %s in %.1fs (avg %s)\n",
+		ui.FormatBytes(sentInSession),
+		elapsed.Seconds(),
+		ui.FormatSpeed(sentInSession, elapsed),
+	)
+	return nil
+}
+
 func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout time.Duration) {
 	var isLive bool
 	var fileName string
@@ -512,6 +671,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			// Hook up data channel handler
 			session.OnOpen = func(dc *webrtc.DataChannel) {
 				pauseCtrl := newPauseController()
+
 				var (
 					senderMu     sync.Mutex
 					senderCancel context.CancelFunc
@@ -601,9 +761,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 							prevDone := senderDone
 							pauseCtrl = newPauseController()
 							streamPauseCtrl := pauseCtrl
-							var streamCtx context.Context
-							streamCtx, senderCancel = context.WithCancel(mainCtx)
+							streamCtx, cancel := context.WithCancel(mainCtx)
 							doneCh := make(chan struct{})
+							senderCancel = cancel
 							senderDone = doneCh
 							senderMu.Unlock()
 
@@ -611,162 +771,17 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 							go func(ctx context.Context, reqOffset int64, pc *pauseController, waitPrev <-chan struct{}, done chan<- struct{}) {
 								defer close(done)
 								defer pc.Close()
+								defer cancel()
 								if waitPrev != nil {
 									select {
 									case <-waitPrev:
 									case <-time.After(5 * time.Second):
 									}
 								}
-								select {
-								case <-ctx.Done():
-									return
-								default:
-								}
-								fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
-								file, err := os.Open(filePath)
-								if err != nil {
-									fmt.Printf("  Error opening file: %v\n", err)
-									return
-								}
-								defer file.Close()
-
-								if reqOffset > 0 {
-									_, err = file.Seek(reqOffset, io.SeekStart)
-									if err != nil {
-										fmt.Printf("  Error seeking file: %v\n", err)
-										return
-									}
-								}
-
-								select {
-								case <-ctx.Done():
-									return
-								default:
-								}
-
-								// Send META header
-								metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
-								if errSend := dc.SendText(metaHeader); errSend != nil {
-									fmt.Printf("  Error sending meta header: %v\n", errSend)
-									return
-								}
-
-								bufferedAmountLowChan := make(chan struct{}, 1)
-								dc.OnBufferedAmountLow(func() {
-									select {
-									case bufferedAmountLowChan <- struct{}{}:
-									default:
-									}
-								})
-
-								waitForBufferLow := func(targetThreshold uint64) error {
-									dc.SetBufferedAmountLowThreshold(targetThreshold)
-									if uint64(dc.BufferedAmount()) <= targetThreshold {
-										return nil
-									}
-									ticker := time.NewTicker(20 * time.Millisecond)
-									defer ticker.Stop()
-
-									for {
-										if dc.ReadyState() != webrtc.DataChannelStateOpen {
-											return fmt.Errorf("data channel is no longer open")
-										}
-										if uint64(dc.BufferedAmount()) <= targetThreshold {
-											return nil
-										}
-										select {
-										case <-ctx.Done():
-											return ctx.Err()
-										case <-bufferedAmountLowChan:
-											if uint64(dc.BufferedAmount()) <= targetThreshold {
-												return nil
-											}
-										case <-ticker.C:
-											if uint64(dc.BufferedAmount()) <= targetThreshold {
-												return nil
-											}
-										}
-									}
-								}
-
-								buffer := make([]byte, 32*1024) // 32KB chunk size
-								totalSent := reqOffset
-								start := time.Now()
-
-								for {
-									select {
-									case <-ctx.Done():
-										return
-									default:
-									}
-
-									// Backpressure check: wait if buffered amount > 1MB
-									if dc.BufferedAmount() > 1024*1024 {
-										if errWait := waitForBufferLow(512 * 1024); errWait != nil {
-											if ctx.Err() != nil {
-												return
-											}
-											fmt.Printf("\n  Error waiting for buffer drain: %v\n", errWait)
-											return
-										}
-									}
-
-									if !pc.WaitIfPaused() {
-										return
-									}
-
-									n, errRead := file.Read(buffer)
-									if n > 0 {
-										select {
-										case <-ctx.Done():
-											return
-										default:
-										}
-
-										// Isolated heap slice allocation per chunk send
-										chunk := make([]byte, n)
-										copy(chunk, buffer[:n])
-										errSend := dc.Send(chunk)
-										if errSend != nil {
-											fmt.Printf("\n  Error sending chunk: %v\n", errSend)
-											return
-										}
-										totalSent += int64(n)
-										fmt.Printf("\r  📤 Sending P2P: %s (%s/%s)",
-											ui.FormatPercentage(totalSent, fileSize),
-											ui.FormatBytes(totalSent),
-											ui.FormatBytes(fileSize),
-										)
-									}
-									if errRead != nil {
-										break
-									}
-								}
-
-								// Wait for buffer to clear before sending EOF
-								if dc.BufferedAmount() > 0 {
-									if errWait := waitForBufferLow(0); errWait != nil {
-										if ctx.Err() != nil {
-											return
-										}
-										fmt.Printf("\n  Error waiting for buffer drain: %v\n", errWait)
-										return
-									}
-								}
-
 								if ctx.Err() != nil {
 									return
 								}
-
-								dc.SendText("EOF")
-
-								elapsed := time.Since(start)
-								sentInSession := totalSent - reqOffset
-								fmt.Printf("\n  ✅ P2P Transfer Complete! Sent %s in %.1fs (avg %s)\n",
-									ui.FormatBytes(sentInSession),
-									elapsed.Seconds(),
-									ui.FormatSpeed(sentInSession, elapsed),
-								)
+								_ = streamFile(ctx, dc, filePath, fileName, fileSize, reqOffset, pc)
 							}(streamCtx, offset, streamPauseCtrl, prevDone, doneCh)
 						}
 					} else {
@@ -863,6 +878,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	}
 
 	localURL := srv.LocalURL()
+	token := srv.Token()
 
 	// ── Phase 2: mDNS ────────────────────────────────────────────────────────
 	broadcaster := mdns.New("", srv.Port())
@@ -884,7 +900,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 		baseHost = strings.TrimRight(baseHost, "/")
 
-		relayDisplayURL := fmt.Sprintf("%s/?s=%s&local=%s", baseHost, relSessionID, url.QueryEscape(localURL))
+		relayDisplayURL := fmt.Sprintf("%s/?s=%s&token=%s&local=%s", baseHost, relSessionID, token, url.QueryEscape(localURL))
 		if receiverURL != "" {
 			relayDisplayURL += "&backend=" + url.QueryEscape(relayURL)
 		}
@@ -892,7 +908,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		fmt.Printf("    %s    (global relay)\n", relayDisplayURL)
 	} else if receiverURL != "" {
 		baseHost := strings.TrimRight(receiverURL, "/")
-		localDisplayURL := fmt.Sprintf("%s/?backend=%s&s=%s", baseHost, url.QueryEscape(localURL), srv.Token())
+		localDisplayURL := fmt.Sprintf("%s/?backend=%s&s=%s", baseHost, url.QueryEscape(localURL), token)
 		fmt.Printf("    %s    (custom receiver)\n", localDisplayURL)
 	}
 
@@ -905,7 +921,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 		baseHost = strings.TrimRight(baseHost, "/")
 
-		qrURL = fmt.Sprintf("%s/?s=%s&local=%s", baseHost, relSessionID, url.QueryEscape(localURL))
+		qrURL = fmt.Sprintf("%s/?s=%s&token=%s&local=%s", baseHost, relSessionID, token, url.QueryEscape(localURL))
 		if receiverURL != "" {
 			qrURL += "&backend=" + url.QueryEscape(relayURL)
 		}
@@ -925,7 +941,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	} else {
 		if receiverURL != "" {
 			baseHost := strings.TrimRight(receiverURL, "/")
-			qrURL = fmt.Sprintf("%s/?backend=%s&s=%s", baseHost, url.QueryEscape(localURL), srv.Token())
+			qrURL = fmt.Sprintf("%s/?backend=%s&s=%s", baseHost, url.QueryEscape(localURL), token)
 			if session != nil {
 				qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
 				if len(parsedTurnServers) > 0 {
