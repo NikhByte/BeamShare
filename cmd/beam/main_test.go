@@ -196,16 +196,23 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	defer senderSession.Close()
 
 	mainCtx, mainCancel := context.WithCancel(context.Background())
-	defer mainCancel()
+	var (
+		senderCancel context.CancelFunc
+		senderDone   chan struct{}
+		senderMu     sync.Mutex
+	)
+	defer func() {
+		mainCancel()
+		senderMu.Lock()
+		done := senderDone
+		senderMu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}()
 
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
 		close(txDCReady)
-
-		var (
-			senderCancel context.CancelFunc
-			senderDone   chan struct{}
-			senderMu     sync.Mutex
-		)
 
 		dc.OnClose(func() {
 			senderMu.Lock()
