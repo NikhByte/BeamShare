@@ -515,40 +515,60 @@ function getBackendURL() {
   return backend;
 }
 
-function getSessionToken() {
-  const params = new URLSearchParams(window.location.search);
-  let tok = params.get('token') || params.get('t') || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || '';
-  if (tok && tok.includes('/')) {
+function cleanTokenParam(tok) {
+  if (!tok) return '';
+  if (tok.includes('/')) {
     tok = tok.split('/')[0];
   }
-  if (tok && tok.includes('?')) {
+  if (tok.includes('?')) {
     tok = tok.split('?')[0];
   }
-  if (tok && tok.includes('&')) {
+  if (tok.includes('&')) {
     tok = tok.split('&')[0];
   }
   return tok;
 }
 
-function apiPath(path) {
-  const backend = getBackendURL();
+function getSessionToken() {
   const params = new URLSearchParams(window.location.search);
-  const s = params.get('s');
-  const token = getSessionToken();
+  const tok = params.get('token') || params.get('t') || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || '';
+  return cleanTokenParam(tok);
+}
+
+function apiPath(path) {
+  let backend = getBackendURL();
+  const params = new URLSearchParams(window.location.search);
+  let s = cleanTokenParam(params.get('s') || '');
+  let token = getSessionToken();
+  let cleanBackend = backend;
+  if (backend && backend.includes('?')) {
+    const [bBase, bQuery] = backend.split('?');
+    cleanBackend = bBase;
+    const bParams = new URLSearchParams(bQuery);
+    if (!s && bParams.get('s')) {
+      s = cleanTokenParam(bParams.get('s'));
+    }
+    if (!token && (bParams.get('token') || bParams.get('t'))) {
+      token = cleanTokenParam(bParams.get('token') || bParams.get('t'));
+    }
+  }
+  if (cleanBackend && cleanBackend.endsWith('/')) {
+    cleanBackend = cleanBackend.slice(0, -1);
+  }
   let fullPath = path;
   let queryParts = [];
-  if (s) {
+  if (s && !fullPath.includes('s=')) {
     queryParts.push('s=' + encodeURIComponent(s));
   }
-  if (token) {
+  if (token && !fullPath.includes('token=')) {
     queryParts.push('token=' + encodeURIComponent(token));
   }
   if (queryParts.length > 0) {
     const sep = fullPath.includes('?') ? '&' : '?';
     fullPath += sep + queryParts.join('&');
   }
-  if (backend) {
-    return backend + fullPath;
+  if (cleanBackend) {
+    return cleanBackend + fullPath;
   }
   return fullPath;
 }
@@ -574,7 +594,6 @@ function apiPath(path) {
 
 // ── Local QR Code Generator & Renderer ─────────────────────────────────────
 "use strict";
-// qrcodegen declared above
 (function (qrcodegen) {
  class QrCode {
  constructor(
@@ -1277,65 +1296,6 @@ const CIRCUMFERENCE   = 2 * Math.PI * 42; // SVG progress ring
 
 // ── State ──────────────────────────────────────────────────────────────────────
 let currentFile      = null;
-
-/**
- * Waits for a WebRTC DataChannel's bufferedAmount to drop to or below targetThreshold.
- * Combines bufferedamountlow listener, post-registration level check, and 250ms timeout fallback.
- *
- * @param {RTCDataChannel} dc
- * @param {number} targetThreshold - Target bufferedAmount in bytes
- * @param {number} timeoutMs - Timeout fallback in milliseconds (default: 250)
- * @returns {Promise<void>}
- */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, timeoutMs = 250) {
-  if (!dc) return Promise.resolve();
-  try {
-    dc.bufferedAmountLowThreshold = targetThreshold;
-  } catch (e) {}
-
-  if (dc.bufferedAmount <= targetThreshold) {
-    return Promise.resolve();
-  }
-
-  return new Promise((resolve) => {
-    let timer = null;
-    let resolved = false;
-
-    const cleanupAndResolve = () => {
-      if (resolved) return;
-      resolved = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      try {
-        dc.removeEventListener('bufferedamountlow', listener);
-      } catch (e) {}
-      resolve();
-    };
-
-    const listener = () => {
-      cleanupAndResolve();
-    };
-
-    try {
-      dc.addEventListener('bufferedamountlow', listener);
-    } catch (e) {
-      cleanupAndResolve();
-      return;
-    }
-
-    // Immediate post-registration check in case threshold was crossed during callback setup
-    if (dc.bufferedAmount <= targetThreshold) {
-      cleanupAndResolve();
-      return;
-    }
-
-    timer = setTimeout(() => {
-      cleanupAndResolve();
-    }, timeoutMs);
-  });
-}
 let transferMode     = 'http';   // 'webrtc' | 'http'
 let startTime        = 0;
 let receivedBytes    = 0;
@@ -2485,7 +2445,9 @@ function init() {
   document.getElementById('file-upload-input')?.addEventListener('change', handleUploadFile);
   document.getElementById('btn-retry')?.addEventListener('click', () => {
     resetState();
-    setTimeout(bootstrap, 400);
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      setTimeout(bootstrap, 400);
+    }
   });
   document.getElementById('btn-again')?.addEventListener('click', () => {
     window.location.href = window.location.pathname; // strip query params to go to receive-home
@@ -2589,7 +2551,9 @@ function init() {
   });
 
   initSpotlight();
-  bootstrap();
+  if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+    bootstrap();
+  }
 }
 
 function resetState() {
@@ -2618,6 +2582,9 @@ function resetState() {
 }
 
 async function bootstrap() {
+  if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) {
+    return;
+  }
   const params = new URLSearchParams(window.location.search);
   const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer') || window.location.search.includes('mode=webrtc');
   let localURL = params.get('local');
@@ -2655,11 +2622,28 @@ async function bootstrap() {
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
       const token = getSessionToken();
-      let probeURL = `${localURL}/api/meta`;
-      if (token) {
-        probeURL += `?token=${encodeURIComponent(token)}`;
+      const sParam = cleanTokenParam(params.get('s') || '');
+      let metaURL;
+      if (localURL.includes('?')) {
+        const [bBase, bQuery] = localURL.split('?');
+        metaURL = `${bBase.replace(/\/$/, '')}/api/meta?${bQuery}`;
+        if (token && !bQuery.includes('token=')) {
+          metaURL += `&token=${encodeURIComponent(token)}`;
+        }
+      } else {
+        metaURL = `${localURL.replace(/\/$/, '')}/api/meta`;
+        const probeParams = [];
+        if (token) {
+          probeParams.push(`token=${encodeURIComponent(token)}`);
+        } else if (sParam) {
+          probeParams.push(`s=${encodeURIComponent(sParam)}`);
+        }
+        if (probeParams.length > 0) {
+          metaURL += `?${probeParams.join('&')}`;
+        }
       }
-      const res = await fetch(probeURL, { signal: controller.signal });
+
+      const res = await fetch(metaURL, { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2758,6 +2742,15 @@ async function parseDecryptionKeyFromHash(hash) {
 async function startHTTPDownload() {
   if (!currentFile) return;
 
+  let decryptionKey = null;
+  if (typeof window !== 'undefined' && window.location && window.location.hash) {
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (err) {
+      console.warn("Failed to parse decryption key from hash:", err);
+    }
+  }
+
   const proceed = await checkRamWarning(currentFile.size);
   if (!proceed) {
     return;
@@ -2831,13 +2824,6 @@ async function startHTTPDownload() {
 
   setState('downloading');
   updateProgress(initialOffset / totalBytes || 0);
-
-  let decryptionKey = null;
-  try {
-    decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-  } catch (e) {
-    console.warn("Unable to parse decryption key from URL hash:", e);
-  }
 
   try {
     const headers = {};
@@ -3473,11 +3459,14 @@ async function startWebRTC() {
  */
 function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
   return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState !== 'open') {
+    if (!dc) return resolve();
+    if (dc.readyState !== 'open') {
       return reject(new Error("Data channel is no longer open"));
     }
 
-    dc.bufferedAmountLowThreshold = targetThreshold;
+    try {
+      dc.bufferedAmountLowThreshold = targetThreshold;
+    } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
       return resolve();
@@ -3487,7 +3476,7 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
 
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
-        dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+        try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3500,16 +3489,15 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
       resolve();
     };
 
-    // Attach bufferedamountlow listener
-    dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    try {
+      dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    } catch (e) {}
 
-    // Immediately re-evaluate bufferedAmount after attaching listener
     if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
       return resolve();
     }
 
-    // Polling fallback to check for buffer drain or closed channel
     intervalId = setInterval(() => {
       if (dc.readyState !== 'open') {
         cleanup();
@@ -3713,7 +3701,8 @@ function showError(msg) {
   if (useOPFS) {
     navigator.storage?.getDirectory().then(root => root.removeEntry('beam_temp').catch(()=>{})).catch(()=>{});
   }
-  document.getElementById('error-msg').textContent = msg;
+  const el = document.getElementById('error-msg');
+  if (el) el.textContent = msg;
   setState('error');
 }
 
@@ -3911,6 +3900,7 @@ async function startSenderSharing() {
     startSenderPolling(backend);
 
   } catch (err) {
+    console.error("startSenderSharing error:", err);
     showError(`Sender setup failed: ${err.message}`);
   }
 }
@@ -4250,7 +4240,9 @@ function switchTab(tab) {
   if (tab === 'receive') {
     receiveBtn?.classList.add('active');
     sendBtn?.classList.remove('active');
-    bootstrap();
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      bootstrap();
+    }
   } else {
     sendBtn?.classList.add('active');
     receiveBtn?.classList.remove('active');

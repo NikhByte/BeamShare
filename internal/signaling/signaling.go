@@ -185,23 +185,30 @@ func (s *Session) validateToken(r *http.Request) bool {
 		return true
 	}
 
-	var reqToken string
+	var candidates []string
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		parts := strings.SplitN(auth, " ", 2)
 		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-			reqToken = strings.TrimSpace(parts[1])
+			candidates = append(candidates, strings.TrimSpace(parts[1]))
+		} else {
+			candidates = append(candidates, strings.TrimSpace(auth))
 		}
 	}
-	if reqToken == "" {
-		reqToken = r.URL.Query().Get("token")
+	if xTok := r.Header.Get("X-Beam-Token"); xTok != "" {
+		candidates = append(candidates, strings.TrimSpace(xTok))
 	}
-	if reqToken == "" {
-		reqToken = r.URL.Query().Get("t")
+	for _, key := range []string{"token", "t", "s"} {
+		if qTok := r.URL.Query().Get(key); qTok != "" {
+			candidates = append(candidates, qTok)
+		}
 	}
-	if reqToken == "" {
-		return false
+
+	for _, reqToken := range candidates {
+		if reqToken != "" && subtle.ConstantTimeCompare([]byte(reqToken), []byte(tok)) == 1 {
+			return true
+		}
 	}
-	return subtle.ConstantTimeCompare([]byte(reqToken), []byte(tok)) == 1
+	return false
 }
 
 func (s *Session) checkCORSAndPNA(w http.ResponseWriter, r *http.Request, allowedMethods string) bool {
