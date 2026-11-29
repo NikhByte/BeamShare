@@ -60,6 +60,9 @@ func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 	httpClient := newTestHTTPClient()
 	cancels := make([]context.CancelFunc, 0, len(ranges))
 
+	sess := relayServer.getSession(sessID)
+	require.NotNil(t, sess)
+
 	for _, rng := range ranges {
 		reqCtx, reqCancel := context.WithCancel(testCtx)
 		cancels = append(cancels, reqCancel)
@@ -75,12 +78,14 @@ func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 			}
 		}(req)
 
-		// Brief delay to guarantee sequential HTTP request arrival order
-		time.Sleep(10 * time.Millisecond)
+		// Wait until this request reaches EnqueueDownload before launching the next one
+		require.Eventually(t, func() bool {
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			return sess.pendingDownload != nil && sess.pendingDownload.Range == rng
+		}, 2*time.Second, 2*time.Millisecond)
 	}
 
-	sess := relayServer.getSession(sessID)
-	require.NotNil(t, sess)
 	assert.Equal(t, 1, sess.DownloadQueueLen())
 
 	// Poll should yield the latest request in single-slot buffer
@@ -177,7 +182,7 @@ func TestServer_DownloadQueueCleanupOnSessionExpiration(t *testing.T) {
 
 	// Wait for sweeper to clean up expired session
 	assert.Eventually(t, func() bool {
-		return srv.GetSession(sess.ID) == nil
+		return srv.GetSession(sess.ID) == nil && sess.DownloadQueueLen() == 0
 	}, 2*time.Second, 10*time.Millisecond, "Session did not expire in time")
 
 	assert.Equal(t, 0, sess.DownloadQueueLen())
@@ -311,6 +316,7 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 	assert.False(t, uploadChanOpen, "UploadReq channel must be closed on session expiration")
 
 	// Verify goroutine count returns to baseline post-expiration
+	ts.CloseClientConnections()
 	require.Eventually(t, func() bool {
 		return runtime.NumGoroutine() <= baselineGoroutines+1
 	}, 3*time.Second, 20*time.Millisecond, "Goroutine count must return to baseline after long-poll handlers unblock on session expiration")
