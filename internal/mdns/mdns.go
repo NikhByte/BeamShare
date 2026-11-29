@@ -32,6 +32,9 @@ type Registrar interface {
 // RegisterFunc abstracts the zeroconf registration function.
 type RegisterFunc func(instance, service, domain string, port int, text []string, ifaces []net.Interface) (Registrar, error)
 
+// InterfacesFunc abstracts network interface enumeration for testing.
+type InterfacesFunc func() ([]net.Interface, error)
+
 // InterfacesProvider abstracts fetching network interfaces.
 type InterfacesProvider func() ([]net.Interface, error)
 
@@ -46,6 +49,7 @@ type Broadcaster struct {
 	registerFunc   RegisterFunc
 	ifacesFunc     func() ([]net.Interface, error)
 	addrsFunc      func(net.Interface) ([]net.Addr, error)
+	interfacesFunc InterfacesFunc
 	ifacesProvider InterfacesProvider
 	addrsProvider  AddrsProvider
 }
@@ -64,20 +68,20 @@ func FilterActiveInterfaces(ifaces []net.Interface, addrsFn func(net.Interface) 
 	var active []net.Interface
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 {
-			log.Printf("[debug] skipping interface %s: missing FlagUp", iface.Name)
+			log.Printf("[DEBUG] skipping interface %s: interface is down", iface.Name)
 			continue
 		}
 		if iface.Flags&net.FlagLoopback != 0 {
-			log.Printf("[debug] skipping interface %s: loopback interface", iface.Name)
+			log.Printf("[DEBUG] skipping interface %s: loopback interface", iface.Name)
 			continue
 		}
 		if iface.Flags&net.FlagMulticast == 0 {
-			log.Printf("[debug] skipping interface %s: missing FlagMulticast", iface.Name)
+			log.Printf("[DEBUG] skipping interface %s: missing multicast flag", iface.Name)
 			continue
 		}
 		addrs, err := addrsFn(iface)
 		if err != nil || len(addrs) == 0 {
-			log.Printf("[debug] skipping interface %s: no addresses found", iface.Name)
+			log.Printf("[DEBUG] skipping interface %s: no addresses found", iface.Name)
 			continue
 		}
 		hasValidIP := false
@@ -104,7 +108,7 @@ func FilterActiveInterfaces(ifaces []net.Interface, addrsFn func(net.Interface) 
 		if hasValidIP {
 			active = append(active, iface)
 		} else {
-			log.Printf("[debug] skipping interface %s: no valid IP address", iface.Name)
+			log.Printf("[DEBUG] skipping interface %s: no valid non-loopback/unspecified IP", iface.Name)
 		}
 	}
 	return active
@@ -177,12 +181,20 @@ func (b *Broadcaster) Hostname() string { return b.hostname }
 // LocalName returns the full mDNS name (e.g. "beamshare.local").
 func (b *Broadcaster) LocalName() string { return b.hostname + ".local" }
 
+// SetInterfacesFunc sets a custom network interface enumerator (for mocking/testing).
+func (b *Broadcaster) SetInterfacesFunc(fn InterfacesFunc) {
+	b.interfacesFunc = fn
+	b.ifacesFunc = fn
+}
+
 // Start begins advertising the Beam service via mDNS.
 // It is non-blocking; call Stop() to deregister.
 func (b *Broadcaster) Start() error {
 	var ifacesFn func() ([]net.Interface, error)
 	if b.ifacesFunc != nil {
 		ifacesFn = b.ifacesFunc
+	} else if b.interfacesFunc != nil {
+		ifacesFn = b.interfacesFunc
 	} else if b.ifacesProvider != nil {
 		ifacesFn = b.ifacesProvider
 	} else {
@@ -202,11 +214,13 @@ func (b *Broadcaster) Start() error {
 
 	ifaces, err := ifacesFn()
 	if err != nil {
+		log.Printf("[DEBUG] failed to list network interfaces: %v", err)
 		return fmt.Errorf("mdns register: failed to get network interfaces: %w", err)
 	}
 
 	activeIfaces := FilterActiveInterfaces(ifaces, addrsFn)
 	if len(activeIfaces) == 0 {
+		log.Printf("[DEBUG] no active multicast-capable interfaces found for mDNS")
 		return fmt.Errorf("mdns register: no active multicast network interfaces found")
 	}
 
