@@ -16,7 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,17 +24,22 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
+type ctxKey int
+
+const authCheckedKey ctxKey = 1
+
 // Server holds the state for one Beam session.
 type Server struct {
-	token        string
-	filePath     string
-	fileName     string
-	fileSize     int64
-	port         int
-	srv          *http.Server
-	mux          *http.ServeMux
-	mu           sync.RWMutex
-	downloads    int
+	filePath       string
+	fileName       string
+	fileSize       int64
+	port           int
+	sessionToken   string
+	trustedOrigins []string
+	srv            *http.Server
+	mux            *http.ServeMux
+	mu             sync.RWMutex
+	downloads      int
 
 	// Phase 5: Live Pipe
 	isLivePipe   bool
@@ -50,15 +55,17 @@ type FileMeta struct {
 	MIME string `json:"mime"`
 }
 
+func generateSessionToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
 // New creates and configures a new Server. If filePath is empty,
 // it runs in Live Pipe mode.
 func New(filePath string, bufferSize int) (*Server, error) {
-	tokenBytes := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, tokenBytes); err != nil {
-		return nil, fmt.Errorf("generate session token: %w", err)
-	}
-	token := hex.EncodeToString(tokenBytes)
-
 	var fileName string
 	var fileSize int64
 	var isLive bool
@@ -81,16 +88,21 @@ func New(filePath string, bufferSize int) (*Server, error) {
 		return nil, fmt.Errorf("find free port: %w", err)
 	}
 
+	token, err := generateSessionToken()
+	if err != nil {
+		return nil, fmt.Errorf("generate session token: %w", err)
+	}
+
 	mux := http.NewServeMux()
 
 	s := &Server{
-		token:      token,
-		filePath:   filePath,
-		fileName:   fileName,
-		fileSize:   fileSize,
-		port:       port,
-		mux:        mux,
-		isLivePipe: isLive,
+		filePath:     filePath,
+		fileName:     fileName,
+		fileSize:     fileSize,
+		port:         port,
+		sessionToken: token,
+		mux:          mux,
+		isLivePipe:   isLive,
 	}
 
 	if isLive {
@@ -102,14 +114,14 @@ func New(filePath string, bufferSize int) (*Server, error) {
 	mux.HandleFunc("/sw.js", s.handleServiceWorker)
 	mux.HandleFunc("/robots.txt", assets.RobotsTxtHandler)
 	mux.HandleFunc("/sitemap.xml", assets.SitemapXMLHandler)
-	mux.HandleFunc("/api/meta", s.handleMeta)
-	mux.HandleFunc("/api/download", s.handleDownload)
-	mux.HandleFunc("/sw-download-pipe/", s.handleDownload)
-	mux.HandleFunc("/api/upload", s.handleUpload)
-	mux.HandleFunc("/api/qr", s.handleQR)
+	mux.HandleFunc("/api/meta", s.authMiddleware(s.handleMeta))
+	mux.HandleFunc("/api/download", s.authMiddleware(s.handleDownload))
+	mux.HandleFunc("/sw-download-pipe/", s.authMiddleware(s.handleDownload))
+	mux.HandleFunc("/api/upload", s.authMiddleware(s.handleUpload))
+	mux.HandleFunc("/api/qr", s.authMiddleware(s.handleQR))
 
 	if isLive {
-		mux.HandleFunc("/api/live/stream", s.handleLiveStream)
+		mux.HandleFunc("/api/live/stream", s.authMiddleware(s.handleLiveStream))
 	}
 
 	// Static assets (CSS, JS) embedded at compile time.
@@ -117,7 +129,7 @@ func New(filePath string, bufferSize int) (*Server, error) {
 
 	s.srv = &http.Server{
 		Addr:         fmt.Sprintf(":%d", port),
-		Handler:      mux,
+		Handler:      s.rootHandler(),
 		ReadTimeout:  0, // disable read timeout for large uploads
 		WriteTimeout: 0, // disable write timeout for large downloads
 		IdleTimeout:  120 * time.Second,
@@ -166,79 +178,142 @@ func (s *Server) GetLiveBacklog() []byte {
 	return nil
 }
 
-// Token returns the session token.
-func (s *Server) Token() string { return s.token }
-
-func (s *Server) validateToken(r *http.Request) bool {
-	tok := r.Header.Get("X-Beam-Token")
-	if tok == "" {
-		tok = r.URL.Query().Get("token")
-	}
-	if tok == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) == 1
+// Token returns the session token generated for this server session.
+func (s *Server) Token() string {
+	return s.SessionToken()
 }
 
-func (s *Server) isAllowedOrigin(r *http.Request) bool {
-	origin := r.Header.Get("Origin")
-	if origin == "" || origin == "null" {
-		return false
+// SessionToken returns the active session token.
+func (s *Server) SessionToken() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sessionToken
+}
+
+// SetSessionToken explicitly sets a session token.
+func (s *Server) SetSessionToken(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessionToken = token
+}
+
+// SetTrustedOrigins explicitly sets trusted web origins for CORS/PNA.
+func (s *Server) SetTrustedOrigins(origins []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trustedOrigins = append([]string(nil), origins...)
+}
+
+func (s *Server) rootHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			s.AuthMiddleware(s.mux).ServeHTTP(w, r)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) validateRequestAuth(r *http.Request) bool {
+	var candidates []string
+	if tok := r.Header.Get("X-Beam-Token"); tok != "" {
+		candidates = append(candidates, tok)
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
-		return false
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
+			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
+		} else {
+			candidates = append(candidates, strings.TrimSpace(authHeader))
+		}
+	}
+	if tok := r.URL.Query().Get("token"); tok != "" {
+		candidates = append(candidates, tok)
+	}
+	if tok := r.URL.Query().Get("s"); tok != "" {
+		candidates = append(candidates, tok)
 	}
 
-	host := u.Hostname()
-	portStr := u.Port()
-	if portStr == "" {
-		if u.Scheme == "http" {
-			portStr = "80"
-		} else if u.Scheme == "https" {
-			portStr = "443"
+	s.mu.RLock()
+	expectedToken := s.sessionToken
+	trustedOrigins := append([]string(nil), s.trustedOrigins...)
+	s.mu.RUnlock()
+
+	if expectedToken != "" {
+		for _, tok := range candidates {
+			if tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(expectedToken)) == 1 {
+				return true
+			}
 		}
 	}
 
-	reqHost := r.Host
-	reqPort := strconv.Itoa(s.port)
-	if h, p, err := net.SplitHostPort(r.Host); err == nil {
-		reqHost = h
-		reqPort = p
+	origin := r.Header.Get("Origin")
+	if origin != "" {
+		for _, trusted := range trustedOrigins {
+			if strings.EqualFold(origin, trusted) {
+				return true
+			}
+		}
 	}
 
-	if portStr != reqPort && portStr != strconv.Itoa(s.port) {
-		return false
-	}
-
-	localIP := GetLocalIP()
-	allowedHosts := map[string]bool{
-		"127.0.0.1": true,
-		"localhost": true,
-		"::1":       true,
-		localIP:     true,
-	}
-	if reqHost != "" {
-		allowedHosts[reqHost] = true
-	}
-
-	return allowedHosts[host]
+	return false
 }
 
-func (s *Server) setCORSHeaders(w http.ResponseWriter, r *http.Request) {
-	origin := r.Header.Get("Origin")
-	if origin != "" && s.isAllowedOrigin(r) {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
+func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return s.AuthMiddleware(next).ServeHTTP
+}
+
+// AuthMiddleware wraps an http.Handler with session token authentication and token-gated CORS/PNA headers.
+func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Value(authCheckedKey) != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		if !s.validateRequestAuth(r) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error": "unauthorized: missing or invalid session token",
+			})
+			return
+		}
+
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
 		w.Header().Set("Access-Control-Allow-Private-Network", "true")
-	}
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
+
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			reqHeaders := r.Header.Get("Access-Control-Request-Headers")
+			if reqHeaders != "" {
+				w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
+			} else {
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, Authorization, X-Beam-Token")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), authCheckedKey, true)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 // Mux returns the underlying ServeMux.
 func (s *Server) Mux() *http.ServeMux { return s.mux }
 
-// LocalURL returns the http://lan-ip:port URL for this session with embedded session token.
+// LocalURL returns the http://lan-ip:port/?token=<token> URL for this session.
 func (s *Server) LocalURL() string {
-	return fmt.Sprintf("http://%s:%d/?token=%s", GetLocalIP(), s.port, s.token)
+	tok := s.SessionToken()
+	if tok != "" {
+		return fmt.Sprintf("http://%s:%d/?token=%s", GetLocalIP(), s.port, tok)
+	}
+	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
 }
 
 // Port returns the bound port.
@@ -249,8 +324,12 @@ func (s *Server) Serve() error {
 	return s.srv.ListenAndServe()
 }
 
-// Shutdown gracefully stops the server.
+// Shutdown gracefully stops the server and invalidates the session token.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.sessionToken = ""
+	s.trustedOrigins = nil
+	s.mu.Unlock()
 	return s.srv.Shutdown(ctx)
 }
 
@@ -292,20 +371,7 @@ func (s *Server) fileSnapshot() fileSnapshot {
 }
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
-	if !s.validateToken(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	s.setCORSHeaders(w, r)
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "X-Beam-Token, Content-Type")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-
 	w.Header().Set("Content-Type", "application/json")
-
 	snap := s.fileSnapshot()
 	json.NewEncoder(w).Encode(FileMeta{
 		Name: snap.fileName,
@@ -315,20 +381,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
-	if !s.validateToken(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	s.setCORSHeaders(w, r)
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "X-Beam-Token, Range, Content-Type")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-
 	snap := s.fileSnapshot()
-
 	s.mu.Lock()
 	s.downloads++
 	count := s.downloads
@@ -373,18 +426,6 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
-	if !s.validateToken(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	s.setCORSHeaders(w, r)
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "X-Beam-Token, Content-Type")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -555,17 +596,6 @@ func guessMIME(name string) string {
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	if !s.validateToken(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	s.setCORSHeaders(w, r)
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "X-Beam-Token, Content-Type")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -696,28 +726,17 @@ func (s *Server) UpdateSharedFile(filePath string, fileName string, fileSize int
 }
 
 func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
-	if !s.validateToken(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	s.setCORSHeaders(w, r)
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "X-Beam-Token, Content-Type")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-
 	urlParam := r.URL.Query().Get("url")
 	if urlParam == "" {
 		http.Error(w, "missing url parameter", http.StatusBadRequest)
 		return
 	}
 
-	if parsedURL, err := url.Parse(urlParam); err == nil {
+	if parsedURL, err := url.Parse(urlParam); err == nil && parsedURL.Scheme != "" && parsedURL.Host != "" {
 		q := parsedURL.Query()
-		if q.Get("token") == "" {
-			q.Set("token", s.token)
+		tok := s.SessionToken()
+		if tok != "" && q.Get("token") == "" && q.Get("s") == "" {
+			q.Set("token", tok)
 			parsedURL.RawQuery = q.Encode()
 			urlParam = parsedURL.String()
 		}
