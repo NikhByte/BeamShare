@@ -66,35 +66,49 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
+	// Hold initial stream in backpressure once started so override deterministically cancels an in-flight worker
+	dc.SetBufferedAmount(1500 * 1024)
 	mgr := NewManager()
 
 	var completedCount int32
 	opts1 := StreamOptions{
-		FilePath: filePath,
-		FileName: "test_large.dat",
-		FileSize: int64(len(fileData)),
-		Offset:   0,
+		FilePath:     filePath,
+		FileName:     "test_large.dat",
+		FileSize:     int64(len(fileData)),
+		Offset:       0,
+		PollInterval: 5 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
 			atomic.AddInt32(&completedCount, 1)
 		},
 	}
 
 	opts2 := StreamOptions{
-		FilePath: filePath,
-		FileName: "test_large.dat",
-		FileSize: int64(len(fileData)),
-		Offset:   250 * 1024,
+		FilePath:     filePath,
+		FileName:     "test_large.dat",
+		FileSize:     int64(len(fileData)),
+		Offset:       250 * 1024,
+		PollInterval: 5 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
 			atomic.AddInt32(&completedCount, 1)
 		},
 	}
 
-	// Trigger first stream, then immediately override with duplicate OFFSET frame
+	// Trigger first stream, wait until it is actively in-flight (META sent), then override with duplicate OFFSET frame
 	mgr.StartStream(context.Background(), dc, opts1)
-	mgr.StartStream(context.Background(), dc, opts2)
-
-	// Wait for transfer to finish
 	require.Eventually(t, func() bool {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.sentTexts) >= 1
+	}, 3*time.Second, 5*time.Millisecond)
+
+	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
+
+	// Wait for transfer and OnComplete callback to finish
+	require.Eventually(t, func() bool {
+		if atomic.LoadInt32(&completedCount) < 1 {
+			return false
+		}
 		dc.mu.Lock()
 		defer dc.mu.Unlock()
 		for _, text := range dc.sentTexts {
