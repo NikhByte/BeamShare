@@ -22,12 +22,16 @@ type mockDataChannel struct {
 	sentTexts      []string
 	sentChunks     [][]byte
 	sendHook       func(data []byte)
+	sendTextHook   func(text string)
 }
 
 func (m *mockDataChannel) SendText(text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sentTexts = append(m.sentTexts, text)
+	if m.sendTextHook != nil {
+		m.sendTextHook(text)
+	}
 	return nil
 }
 
@@ -66,7 +70,11 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
+	// Hold initial buffered amount above HighWater (2MB > 1MB) so the first stream
+	// stays active in backpressure until the duplicate OFFSET stream overrides it.
+	dc.SetBufferedAmount(2 * 1024 * 1024)
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	var completedCount int32
 	opts1 := StreamOptions{
@@ -89,9 +97,16 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		},
 	}
 
-	// Trigger first stream, then immediately override with duplicate OFFSET frame
+	// Trigger first stream, wait until it enters active transfer (sends META), then override with duplicate OFFSET frame
 	mgr.StartStream(context.Background(), dc, opts1)
+	require.Eventually(t, func() bool {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.sentTexts) >= 1
+	}, 3*time.Second, 5*time.Millisecond)
+
 	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
 
 	// Wait for transfer to finish
 	require.Eventually(t, func() bool {
@@ -138,6 +153,7 @@ func TestStreamManager_ImmutableChunkAllocation(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	done := make(chan struct{})
 	opts := StreamOptions{
@@ -197,6 +213,7 @@ func TestStreamManager_PollingBackpressure(t *testing.T) {
 	dc.SetBufferedAmount(1500 * 1024)
 
 	mgr := NewManager()
+	defer mgr.Stop()
 	done := make(chan struct{})
 
 	opts := StreamOptions{
@@ -245,16 +262,22 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
-	var eofSentTime time.Time
-	var bufferClearedTime time.Time
+	var bufferCleared atomic.Bool
+	var eofAfterBufferCleared atomic.Bool
 
 	done := make(chan struct{})
 
-	// Hook into Send to track when buffer clears and EOF is sent
+	// Hook into Send and SendText to track when buffer clears and EOF is sent
 	dc.sendHook = func(data []byte) {
 		// Simulation: when chunks are sent, simulate buffered data in DataChannel
 		dc.bufferedAmount = 500 * 1024
+	}
+	dc.sendTextHook = func(text string) {
+		if text == "EOF" && bufferCleared.Load() && dc.bufferedAmount == 0 {
+			eofAfterBufferCleared.Store(true)
+		}
 	}
 
 	opts := StreamOptions{
@@ -270,6 +293,13 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	mgr.StartStream(context.Background(), dc, opts)
 
+	// Wait until the chunk has been sent and bufferedAmount is simulated at 500KB
+	require.Eventually(t, func() bool {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.sentChunks) == 1 && dc.bufferedAmount == 500*1024
+	}, 3*time.Second, 5*time.Millisecond)
+
 	// Wait 50ms while bufferedAmount is 500KB
 	time.Sleep(50 * time.Millisecond)
 
@@ -284,17 +314,16 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	dc.mu.Unlock()
 
 	// Set bufferedAmount to 0
-	bufferClearedTime = time.Now()
+	bufferCleared.Store(true)
 	dc.SetBufferedAmount(0)
 
 	select {
 	case <-done:
-		eofSentTime = time.Now()
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for stream completion after EOF flush")
 	}
 
-	assert.True(t, eofSentTime.After(bufferClearedTime) || eofSentTime.Equal(bufferClearedTime))
+	assert.True(t, eofAfterBufferCleared.Load(), "EOF must only be sent after BufferedAmount reaches 0")
 
 	dc.mu.Lock()
 	require.Contains(t, dc.sentTexts, "EOF")

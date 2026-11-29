@@ -1043,17 +1043,6 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !sess.EnqueueDownload(DownloadRequest{Offset: offset, Range: rangeHdr}) {
-		http.Error(w, "Download queue full", http.StatusServiceUnavailable)
-		return
-	}
-
-	if hasRange {
-		w.WriteHeader(http.StatusPartialContent)
-	} else {
-		w.WriteHeader(http.StatusOK)
-	}
-
 	pr, pw := io.Pipe()
 
 	sess.mu.Lock()
@@ -1070,6 +1059,18 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		sess.ClosePipesIfMatch(pr, pw, downloadErr)
 	}()
+
+	if !sess.EnqueueDownload(DownloadRequest{Offset: offset, Range: rangeHdr}) {
+		downloadErr = fmt.Errorf("download queue full")
+		http.Error(w, "Download queue full", http.StatusServiceUnavailable)
+		return
+	}
+
+	if hasRange {
+		w.WriteHeader(http.StatusPartialContent)
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
 
 	done := make(chan struct{})
 	defer close(done)

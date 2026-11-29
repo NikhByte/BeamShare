@@ -794,6 +794,12 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 	err = os.WriteFile(filePath, testPayload, 0644)
 	require.NoError(t, err)
 
+	var senderWg sync.WaitGroup
+	defer func() {
+		senderSession.Close()
+		senderWg.Wait()
+	}()
+
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 			if msg.IsString {
@@ -807,7 +813,9 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 					if len(parts) == 2 {
 						offset, _ = strconv.ParseInt(parts[1], 10, 64)
 					}
+					senderWg.Add(1)
 					go func() {
+						defer senderWg.Done()
 						defer isStreaming.Store(false)
 						file, err := os.Open(filePath)
 						if err != nil {

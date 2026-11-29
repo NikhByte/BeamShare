@@ -20,6 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
+	doneCh     chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -44,20 +45,35 @@ type StreamOptions struct {
 
 // StartStream cancels any active worker goroutine and starts a new worker streaming from the requested offset.
 func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts StreamOptions) {
-	m.mu.Lock()
-	if m.cancelFunc != nil {
-		m.cancelFunc()
-	}
-
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 
+	m.mu.Lock()
+	if m.cancelFunc != nil {
+		m.cancelFunc()
+	}
+	prevDone := m.doneCh
+
 	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	m.cancelFunc = cancel
+	m.doneCh = done
 	m.mu.Unlock()
 
-	go m.runWorker(ctx, dc, opts)
+	go func() {
+		defer close(done)
+		defer cancel()
+		if prevDone != nil {
+			<-prevDone
+		}
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		m.runWorker(ctx, dc, opts)
+	}()
 }
 
 func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
@@ -198,12 +214,17 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 	}
 }
 
-// Stop cancels any currently active streaming worker.
+// Stop cancels any currently active streaming worker and waits for it to exit.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 		m.cancelFunc = nil
+	}
+	done := m.doneCh
+	m.mu.Unlock()
+
+	if done != nil {
+		<-done
 	}
 }
