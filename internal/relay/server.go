@@ -1248,6 +1248,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if part.FormName() == "file" {
+			filename := part.FileName()
+
 			sess.mu.Lock()
 			if sess.UploadPipeR != nil || sess.UploadPipeW != nil {
 				sess.closePipesIfMatchLocked(sess.UploadPipeR, sess.UploadPipeW, fmt.Errorf("replaced by new upload request"))
@@ -1260,9 +1262,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			// Notify sender
 			if !sess.closed && sess.UploadReq != nil {
 				select {
-				case sess.UploadReq <- part.FileName():
+				case sess.UploadReq <- filename:
 				default:
 				}
+			}
+			var sessDone <-chan struct{}
+			if sess.ctx != nil {
+				sessDone = sess.ctx.Done()
 			}
 			sess.mu.Unlock()
 
@@ -1271,10 +1277,16 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				sess.ClosePipesIfMatch(pr, pw, uploadErr)
 			}()
 
+			rc := http.NewResponseController(w)
 			done := make(chan struct{})
-			defer close(done)
+			watcherDone := make(chan struct{})
+			defer func() {
+				close(done)
+				<-watcherDone
+			}()
 
 			go func() {
+				defer close(watcherDone)
 				select {
 				case <-done:
 					return
@@ -1283,13 +1295,69 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 					case <-done:
 						return
 					default:
+						_ = rc.SetReadDeadline(time.Now())
 						sess.ClosePipesIfMatch(pr, pw, fmt.Errorf("upload context cancelled: %w", r.Context().Err()))
+					}
+				case <-sessDone:
+					select {
+					case <-done:
+						return
+					default:
+						_ = rc.SetReadDeadline(time.Now())
+						sess.ClosePipesIfMatch(pr, pw, fmt.Errorf("session expired"))
+					}
+				}
+			}()
+
+			chunkCh := make(chan []byte, 16)
+			readErrCh := make(chan error, 1)
+			readerStop := make(chan struct{})
+			readerDone := make(chan struct{})
+
+			go func() {
+				defer close(readerDone)
+				defer close(chunkCh)
+				buf := make([]byte, 32*1024)
+				for {
+					n, readErr := part.Read(buf)
+					if n > 0 {
+						chunk := make([]byte, n)
+						copy(chunk, buf[:n])
+						select {
+						case chunkCh <- chunk:
+						case <-readerStop:
+							readErrCh <- io.ErrClosedPipe
+							return
+						}
+					}
+					if readErr != nil {
+						if readErr != io.EOF {
+							readErrCh <- readErr
+							sess.ClosePipesIfMatch(pr, pw, readErr)
+						} else {
+							readErrCh <- nil
+						}
+						return
 					}
 				}
 			}()
 
 			// Stream data to pipe
-			_, uploadErr = io.Copy(pw, part)
+			for chunk := range chunkCh {
+				if _, wErr := pw.Write(chunk); wErr != nil {
+					uploadErr = wErr
+					break
+				}
+			}
+			close(readerStop)
+			if uploadErr != nil {
+				_ = rc.SetReadDeadline(time.Now())
+			}
+			<-readerDone
+			if rErr := <-readErrCh; rErr != nil && uploadErr == nil {
+				uploadErr = rErr
+			}
+
 			if uploadErr != nil {
 				pw.CloseWithError(uploadErr)
 				part.Close()
@@ -1299,13 +1367,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			pw.Close()
 			part.Close()
 
-			if uploadErr != nil {
-				http.Error(w, fmt.Sprintf("upload error: %v", uploadErr), http.StatusInternalServerError)
-				return
-			}
-
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": part.FileName()})
+			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": filename})
 			return
 		}
 		part.Close()
