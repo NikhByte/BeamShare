@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -82,6 +83,87 @@ func (pc *pauseController) WaitIfPaused() bool {
 		pc.cond.Wait()
 	}
 	return !pc.closed
+}
+
+func (pc *pauseController) WaitIfPausedContext(ctx context.Context) bool {
+	stop := context.AfterFunc(ctx, func() {
+		pc.mu.Lock()
+		pc.cond.Broadcast()
+		pc.mu.Unlock()
+	})
+	defer stop()
+
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	for pc.paused && !pc.closed && ctx.Err() == nil {
+		pc.cond.Wait()
+	}
+	return !pc.closed && ctx.Err() == nil
+}
+
+type p2pFileStreamController struct {
+	mu           sync.Mutex
+	streamCancel context.CancelFunc
+	streamDone   chan struct{}
+	wg           sync.WaitGroup
+	stopped      bool
+}
+
+func (c *p2pFileStreamController) Cancel() {
+	c.mu.Lock()
+	cancel := c.streamCancel
+	c.streamCancel = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *p2pFileStreamController) Stop() {
+	c.mu.Lock()
+	c.stopped = true
+	cancel := c.streamCancel
+	c.streamCancel = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	c.wg.Wait()
+}
+
+func (c *p2pFileStreamController) Start(parentCtx context.Context, fn func(ctx context.Context)) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
+	prevCancel := c.streamCancel
+	prevDone := c.streamDone
+	if prevCancel != nil {
+		prevCancel()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	c.streamCancel = cancel
+	c.streamDone = done
+	c.wg.Add(1)
+	c.mu.Unlock()
+
+	go func(prevDone <-chan struct{}) {
+		defer c.wg.Done()
+		defer close(done)
+		defer cancel()
+		if prevDone != nil {
+			<-prevDone
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		fn(ctx)
+	}(prevDone)
 }
 
 func main() {
@@ -319,46 +401,106 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 		return errSend
 	}
 
-	bufferedAmountLowChan := make(chan struct{}, 1)
-	dc.SetBufferedAmountLowThreshold(512 * 1024)
-	dc.OnBufferedAmountLow(func() {
-		select {
-		case bufferedAmountLowChan <- struct{}{}:
-		default:
+	checkReadyState := func() error {
+		if rs, ok := dc.(interface{ ReadyState() webrtc.DataChannelState }); ok {
+			if rs.ReadyState() != webrtc.DataChannelStateOpen {
+				return fmt.Errorf("data channel is no longer open")
+			}
 		}
-	})
+		return nil
+	}
+
+	waitForBufferedAmountLow := func(waitCtx context.Context, targetThreshold uint64) error {
+		dc.SetBufferedAmountLowThreshold(targetThreshold)
+		if dc.BufferedAmount() <= targetThreshold {
+			return nil
+		}
+
+		notifyChan := make(chan struct{}, 1)
+		dc.OnBufferedAmountLow(func() {
+			select {
+			case notifyChan <- struct{}{}:
+			default:
+			}
+		})
+		defer dc.OnBufferedAmountLow(nil)
+
+		// Immediate recheck after registering listener
+		if dc.BufferedAmount() <= targetThreshold {
+			return nil
+		}
+
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			if err := checkReadyState(); err != nil {
+				return err
+			}
+			if dc.BufferedAmount() <= targetThreshold {
+				return nil
+			}
+
+			select {
+			case <-waitCtx.Done():
+				return waitCtx.Err()
+			case <-notifyChan:
+				if dc.BufferedAmount() <= targetThreshold {
+					return nil
+				}
+			case <-ticker.C:
+				if dc.BufferedAmount() <= targetThreshold {
+					return nil
+				}
+			}
+		}
+	}
 
 	readBuf := make([]byte, 64*1024) // 64KB chunk size
 	totalSent := offset
 	start := time.Now()
+
+	waitPaused := func() (bool, error) {
+		if pauseCtrl == nil {
+			return true, nil
+		}
+		if cp, ok := pauseCtrl.(interface{ WaitIfPausedContext(context.Context) bool }); ok {
+			if !cp.WaitIfPausedContext(ctx) {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				return false, nil
+			}
+			return true, nil
+		}
+		if !pauseCtrl.WaitIfPaused() {
+			return false, nil
+		}
+		return true, nil
+	}
 
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		if pauseCtrl != nil {
-			if !pauseCtrl.WaitIfPaused() {
-				return nil
-			}
+		if ok, errPause := waitPaused(); !ok {
+			return errPause
 		}
 
 		// Backpressure check: pause if buffered amount > 1MB until it drains below 512KB
 		if dc.BufferedAmount() > 1024*1024 {
-			for dc.BufferedAmount() > 512*1024 {
-				select {
-				case <-ctx.Done():
+			if errWait := waitForBufferedAmountLow(ctx, 512*1024); errWait != nil {
+				if ctx.Err() != nil {
 					return ctx.Err()
-				case <-bufferedAmountLowChan:
-				case <-time.After(25 * time.Millisecond):
 				}
+				fmt.Printf("\n  Error waiting for buffer drain: %v\n", errWait)
+				return errWait
 			}
 		}
 
-		if pauseCtrl != nil {
-			if !pauseCtrl.WaitIfPaused() {
-				return nil
-			}
+		if ok, errPause := waitPaused(); !ok {
+			return errPause
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -366,6 +508,9 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 
 		n, readErr := file.Read(readBuf)
 		if n > 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			// Allocate an independent byte slice copy for async packet send
 			chunk := make([]byte, n)
 			copy(chunk, readBuf[:n])
@@ -393,19 +538,19 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 	dc.SetBufferedAmountLowThreshold(0)
 	if dc.BufferedAmount() > 0 {
 		flushCtx, flushCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer flushCancel()
-
-		for dc.BufferedAmount() > 0 {
-			select {
-			case <-flushCtx.Done():
-				goto SendEOF
-			case <-bufferedAmountLowChan:
-			case <-time.After(25 * time.Millisecond):
+		errWait := waitForBufferedAmountLow(flushCtx, 0)
+		flushCancel()
+		if errWait != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !errors.Is(errWait, context.DeadlineExceeded) {
+				fmt.Printf("\n  Error waiting for buffer drain: %v\n", errWait)
+				return errWait
 			}
 		}
 	}
 
-SendEOF:
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -662,21 +807,11 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			// Hook up data channel handler
 			session.OnOpen = func(dc *webrtc.DataChannel) {
 				pauseCtrl := newPauseController()
-
-				var (
-					transferCancel context.CancelFunc
-					transferDone   chan struct{}
-					transferMu     sync.Mutex
-				)
+				streamCtrl := &p2pFileStreamController{}
 
 				dc.OnClose(func() {
 					pauseCtrl.Close()
-					transferMu.Lock()
-					if transferCancel != nil {
-						transferCancel()
-						transferCancel = nil
-					}
-					transferMu.Unlock()
+					streamCtrl.Cancel()
 				})
 
 				// Upload state variables for incoming files from receiver
@@ -738,34 +873,13 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 							if len(parts) == 2 {
 								offset, _ = strconv.ParseInt(parts[1], 10, 64)
 							}
-							transferMu.Lock()
-							prevCancel := transferCancel
-							prevDone := transferDone
-							ctx, cancel := context.WithCancel(mainCtx)
-							done := make(chan struct{})
-							transferCancel = cancel
-							transferDone = done
-							transferMu.Unlock()
+							pauseCtrl.Resume()
+							reqOffset := offset
 
-							if prevCancel != nil {
-								prevCancel()
-								pauseCtrl.Resume()
-								if prevDone != nil {
-									<-prevDone
-								}
-							}
-
-							if ctx.Err() != nil {
-								close(done)
-								return
-							}
-
-							// File sender goroutine (Direct-to-Disk + Backpressure)
-							go func(ctx context.Context, done chan struct{}) {
-								defer close(done)
-								defer cancel()
-								_ = streamFile(ctx, dc, filePath, fileName, fileSize, offset, pauseCtrl)
-							}(ctx, done)
+							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
+							streamCtrl.Start(mainCtx, func(ctx context.Context) {
+								_ = streamFile(ctx, dc, filePath, fileName, fileSize, reqOffset, pauseCtrl)
+							})
 						}
 					} else {
 						if uploadFile != nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,9 @@ type mockDataChannel struct {
 func (m *mockDataChannel) SendText(text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if strings.HasPrefix(text, "META:") {
+		m.sentChunks = nil
+	}
 	m.sentTexts = append(m.sentTexts, text)
 	if m.sendTextHook != nil {
 		m.sendTextHook(text)
@@ -263,8 +267,10 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	mgr := NewManager()
 	defer mgr.Stop()
 
-	var bufferCleared atomic.Bool
-	var eofObservedAfterClear atomic.Bool
+	var seq atomic.Int64
+	var clearSeq atomic.Int64
+	var eofSeq atomic.Int64
+	var clearedWhenEOFSent atomic.Bool
 
 	done := make(chan struct{})
 
@@ -274,8 +280,11 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 		dc.bufferedAmount = 500 * 1024
 	}
 	dc.sendTextHook = func(text string) {
-		if text == "EOF" && bufferCleared.Load() && dc.bufferedAmount == 0 {
-			eofObservedAfterClear.Store(true)
+		if text == "EOF" {
+			eofSeq.Store(seq.Add(1))
+			if dc.bufferedAmount == 0 {
+				clearedWhenEOFSent.Store(true)
+			}
 		}
 	}
 
@@ -312,8 +321,8 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	assert.False(t, eofFound, "EOF must not be sent while BufferedAmount > 0")
 	dc.mu.Unlock()
 
-	// Clear bufferedAmount to 0 and verify EOF flushes
-	bufferCleared.Store(true)
+	// Set bufferedAmount to 0
+	clearSeq.Store(seq.Add(1))
 	dc.SetBufferedAmount(0)
 
 	select {
@@ -322,7 +331,8 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 		t.Fatal("timed out waiting for stream completion after EOF flush")
 	}
 
-	assert.True(t, eofObservedAfterClear.Load(), "EOF should only be sent after BufferedAmount drops to 0")
+	assert.True(t, clearedWhenEOFSent.Load(), "EOF must only be sent when BufferedAmount == 0")
+	assert.Greater(t, eofSeq.Load(), clearSeq.Load(), "EOF must be sent after buffer cleared")
 
 	dc.mu.Lock()
 	require.Contains(t, dc.sentTexts, "EOF")
