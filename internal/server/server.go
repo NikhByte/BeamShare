@@ -137,13 +137,18 @@ func New(filePath string, bufferSize int) (*Server, error) {
 	return s, nil
 }
 
-// ServeHTTP wraps the ServeMux with session token authentication on API endpoints.
+// ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
 		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
 		return
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// Handler returns the HTTP handler wrapped with session token authentication middleware.
+func (s *Server) Handler() http.Handler {
+	return s
 }
 
 // WriteLive broadcasts new input to all connected SSE clients.
@@ -186,6 +191,11 @@ func (s *Server) GetLiveBacklog() []byte {
 	return nil
 }
 
+// BaseURL returns the http://lan-ip:port URL without query parameters.
+func (s *Server) BaseURL() string {
+	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
+}
+
 // Token returns the cryptographic session token generated for this server session.
 func (s *Server) Token() string {
 	return s.SessionToken()
@@ -213,20 +223,19 @@ func (s *Server) SetTrustedOrigins(origins []string) {
 }
 
 func (s *Server) validateRequestAuth(r *http.Request) bool {
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		token = r.URL.Query().Get("s")
+	q := r.URL.Query()
+	candidates := []string{
+		q.Get("token"),
+		q.Get("s"),
+		q.Get("t"),
+		r.Header.Get("X-Beam-Token"),
 	}
-	if token == "" {
-		authHeader := r.Header.Get("Authorization")
-		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-			token = strings.TrimSpace(authHeader[7:])
-		} else if authHeader != "" {
-			token = strings.TrimSpace(authHeader)
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
+		} else {
+			candidates = append(candidates, strings.TrimSpace(authHeader))
 		}
-	}
-	if token == "" {
-		token = r.Header.Get("X-Beam-Token")
 	}
 
 	s.mu.RLock()
@@ -234,9 +243,11 @@ func (s *Server) validateRequestAuth(r *http.Request) bool {
 	trustedOrigins := append([]string(nil), s.trustedOrigins...)
 	s.mu.RUnlock()
 
-	if token != "" && expectedToken != "" {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(expectedToken)) == 1 {
-			return true
+	if expectedToken != "" {
+		for _, candidate := range candidates {
+			if candidate != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(expectedToken)) == 1 {
+				return true
+			}
 		}
 	}
 
