@@ -183,17 +183,15 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 
 			go func(ctx context.Context, offset int64, prevDone, curDone chan struct{}) {
 				defer close(curDone)
+				if prevDone != nil {
+					<-prevDone
+				}
+				if ctx.Err() != nil {
+					return
+				}
 				if activeSendersCount != nil {
 					atomic.AddInt32(activeSendersCount, 1)
 					defer atomic.AddInt32(activeSendersCount, -1)
-				}
-
-				if prevDone != nil {
-					select {
-					case <-prevDone:
-					case <-ctx.Done():
-						return
-					}
 				}
 
 				file, err := os.Open(filePath)

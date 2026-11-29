@@ -242,11 +242,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				go func(ctx context.Context, offset int64, prevDone, curDone chan struct{}) {
 					defer close(curDone)
 					if prevDone != nil {
-						select {
-						case <-prevDone:
-						case <-ctx.Done():
-							return
-						}
+						<-prevDone
+					}
+					if ctx.Err() != nil {
+						return
 					}
 					file, err := os.Open(filePath)
 					if err != nil {
