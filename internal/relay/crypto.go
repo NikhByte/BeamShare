@@ -10,6 +10,9 @@ import (
 	"io"
 )
 
+// MaxFramePayloadSize is the maximum allowable payload size for an encrypted frame (65,564 bytes).
+// EncryptingReader chunks plaintext into 64KB (65,536 bytes) blocks, which with AES-GCM 12-byte nonce
+// and 16-byte tag produces frames of at most 65,564 bytes.
 const (
 	MinFrameLength = 28
 	MaxFrameLength = 65564
@@ -20,8 +23,10 @@ const (
 
 var (
 	// ErrInvalidFrameLength is returned when a frame length header is invalid.
-	ErrInvalidFrameLength   = errors.New("invalid frame length")
-	ErrFrameTooLarge        = ErrInvalidFrameLength
+	ErrInvalidFrameLength = errors.New("invalid frame length")
+	// ErrFrameTooLarge is returned when a frame length header exceeds MaxFramePayloadSize.
+	ErrFrameTooLarge = ErrInvalidFrameLength
+	// ErrMaxFrameSizeExceeded is an alias for ErrFrameTooLarge.
 	ErrMaxFrameSizeExceeded = ErrFrameTooLarge
 )
 
@@ -128,8 +133,8 @@ func (dr *DecryptingReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	length := binary.BigEndian.Uint32(dr.header[:])
-	if length < MinFrameLength || length > MaxFrameLength {
-		return 0, ErrInvalidFrameLength
+	if length < MinFrameLength || length > MaxFramePayloadSize {
+		return 0, ErrFrameTooLarge
 	}
 
 	frameData := dr.frameBuf[:length]
