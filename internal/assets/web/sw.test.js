@@ -5,8 +5,6 @@ describe('Service Worker Stream Cleanup & RFC 6266 Tests', () => {
   let listeners = {};
   let mockSelf;
 
-  const originalSelf = global.self;
-
   beforeEach(() => {
     listeners = {};
     mockSelf = {
@@ -23,14 +21,10 @@ describe('Service Worker Stream Cleanup & RFC 6266 Tests', () => {
   });
 
   afterEach(() => {
-    if (typeof originalSelf !== 'undefined') {
-      global.self = originalSelf;
-    } else {
-      delete global.self;
-    }
+    delete global.self;
   });
 
-  test('Service worker posts PORT_READY message on port upon INIT_PORT', () => {
+  test('Service worker posts READY message on port upon INIT_PORT', () => {
     const { streamMap } = require('./sw.js');
     const url = '/sw-download-pipe/test-port-ready';
 
@@ -330,7 +324,7 @@ describe('Service Worker Stream Cleanup & RFC 6266 Tests', () => {
       onmessageerror: null,
       close: () => {},
       postMessage: (msg) => {
-        if (msg && msg.type === 'READY') {
+        if (msg && (msg.type === 'READY' || msg.type === 'PORT_READY')) {
           readyPosted = true;
         }
       }
