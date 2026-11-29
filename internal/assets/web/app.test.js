@@ -193,6 +193,50 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.equal(document.getElementById('state-done').classList.contains('hidden'), false);
   });
 
+  test('Service Worker Registration & data-sw-ready attribute', async () => {
+    const origFetch = global.fetch;
+    global.fetch = window.fetch = () => new Promise(() => {});
+
+    let readyResolver;
+    const readyPromise = new Promise(resolve => { readyResolver = resolve; });
+    const mockSW = {
+      register: async () => ({ active: {} }),
+      ready: readyPromise,
+      addEventListener: () => {}
+    };
+
+    Object.defineProperty(window.navigator, 'serviceWorker', {
+      value: mockSW,
+      configurable: true,
+      writable: true
+    });
+    if (typeof global.navigator !== 'undefined') {
+      try {
+        Object.defineProperty(global.navigator, 'serviceWorker', {
+          value: mockSW,
+          configurable: true,
+          writable: true
+        });
+      } catch (e) {}
+    }
+
+    app.init();
+
+    assert.equal(document.documentElement.getAttribute('data-sw-ready'), null);
+
+    readyResolver({ active: {} });
+    await readyPromise;
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    assert.equal(document.documentElement.getAttribute('data-sw-ready'), 'true');
+
+    delete window.navigator.serviceWorker;
+    if (typeof global.navigator !== 'undefined') {
+      delete global.navigator.serviceWorker;
+    }
+    global.fetch = window.fetch = origFetch;
+  });
+
   test('Render File Metadata Card', () => {
     const fileMeta = {
       name: 'document.pdf',
@@ -702,6 +746,7 @@ describe('Gaze Web Sender Test Suite', () => {
   let dom;
   let window;
   let document;
+  let app;
   let fetchedURLs = [];
 
   beforeEach(() => {
@@ -814,11 +859,12 @@ describe('Gaze Web Sender Test Suite', () => {
   });
 
   test('startSenderSharing generates AES-GCM key and appends #k fragment with client-side QR generation', async () => {
+    app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
     window.fetch = async (url) => {
       externalRequests.push(url.toString());
-      return { ok: true, json: async () => ({ session: 'mock-session-123' }) };
+      return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
 
     await app.startSenderSharing();
@@ -1251,7 +1297,7 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
 
     await promise;
     const elapsed = Date.now() - start;
-    assert.equal(elapsed >= 15, true, 'Resolved via periodic timer fallback');
+    assert.equal(elapsed >= 200, true, 'Resolved via 250ms periodic timer fallback');
     assert.equal(dc.listeners.get('bufferedamountlow')?.size || 0, 0, 'Listeners must be cleaned up');
   });
 
@@ -1262,7 +1308,7 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     dc.readyState = 'closed';
     dc.emit('close');
 
-    await assert.rejects(promise, { message: /closed or closing/i });
+    await assert.rejects(promise, { message: /no longer open|closed or closing/i });
     assert.equal(dc.listeners.get('bufferedamountlow')?.size || 0, 0, 'Listeners must be cleaned up on rejection');
   });
 
@@ -1270,7 +1316,7 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     const dc = new MockDataChannel(2 * 1024 * 1024, 'closed');
     await assert.rejects(
       app.waitForDataChannelBuffer(dc, 1024 * 1024, 512 * 1024),
-      { message: /closed or closing/i }
+      { message: /no longer open|closed or closing/i }
     );
   });
 
