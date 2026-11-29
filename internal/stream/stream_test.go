@@ -66,6 +66,8 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
+	// Hold initial stream in backpressure so it is deterministically active when overridden
+	dc.SetBufferedAmount(2 * 1024 * 1024)
 	mgr := NewManager()
 
 	var completedCount int32
@@ -92,6 +94,7 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	// Trigger first stream, then immediately override with duplicate OFFSET frame
 	mgr.StartStream(context.Background(), dc, opts1)
 	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
 
 	// Wait for transfer to finish
 	require.Eventually(t, func() bool {

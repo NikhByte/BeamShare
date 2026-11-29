@@ -20,6 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
+	doneChan   chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -48,19 +49,29 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 	}
+	prevDone := m.doneChan
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	m.cancelFunc = cancel
+	m.doneChan = done
 	m.mu.Unlock()
 
-	go m.runWorker(ctx, dc, opts)
+	go m.runWorker(ctx, prevDone, done, dc, opts)
 }
 
-func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
+func (m *Manager) runWorker(ctx context.Context, prevDone, done chan struct{}, dc DataChannel, opts StreamOptions) {
+	defer close(done)
+	if prevDone != nil {
+		<-prevDone
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = 64 * 1024
 	}
@@ -126,8 +137,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 				select {
 				case <-ctx.Done():
 					return
-				default:
-					time.Sleep(opts.PollInterval)
+				case <-time.After(opts.PollInterval):
 				}
 			}
 		}
@@ -173,8 +183,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			time.Sleep(opts.PollInterval)
+		case <-time.After(opts.PollInterval):
 		}
 	}
 
