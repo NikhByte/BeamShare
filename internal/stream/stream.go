@@ -67,15 +67,10 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 		if prevDone != nil {
 			<-prevDone
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		timer := time.NewTimer(1500 * time.Microsecond)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return
-		case <-timer.C:
+		default:
 		}
 		m.runWorker(ctx, dc, opts)
 	}()
