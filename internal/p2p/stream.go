@@ -78,6 +78,7 @@ func WithPollInterval(d time.Duration) StreamOption {
 type StreamSender struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	doneCh chan struct{}
 }
 
 // NewStreamSender creates a new thread-safe StreamSender instance.
@@ -112,12 +113,23 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	if s.cancel != nil {
 		s.cancel()
 	}
+	prevDone := s.doneCh
 	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	s.cancel = cancel
+	s.doneCh = done
 	s.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		defer cancel()
+
+		if prevDone != nil {
+			<-prevDone
+		}
+		if ctx.Err() != nil {
+			return
+		}
 
 		if dc == nil {
 			if options.OnError != nil {
@@ -176,6 +188,10 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 
 			n, readErr := file.Read(readBuf)
 			if n > 0 {
+				if ctx.Err() != nil {
+					return
+				}
+
 				// Per-chunk buffer isolation: allocate independent chunk slice for every read
 				chunk := make([]byte, n)
 				copy(chunk, readBuf[:n])
