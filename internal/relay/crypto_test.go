@@ -451,6 +451,70 @@ func TestOversizedFrameHeader_NoAllocationOrOOM(t *testing.T) {
 	}
 }
 
+func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	// Frame length = 11 bytes (GCM nonce is 12 bytes)
+	buf := make([]byte, 4+11)
+	binary.BigEndian.PutUint32(buf[0:4], 11)
+
+	decReader, err := NewDecryptingReader(bytes.NewReader(buf), key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	out := make([]byte, 64)
+	_, err = decReader.Read(out)
+	if err != io.ErrUnexpectedEOF && !errors.Is(err, ErrInvalidFrameLength) {
+		t.Fatalf("expected io.ErrUnexpectedEOF or ErrInvalidFrameLength, got %v", err)
+	}
+}
+
+func TestZeroAllocationsPerFrame(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	// Prepare multiple chunks of data encrypted with EncryptingReader
+	plaintext := make([]byte, 64*1024*5) // 5 frames of 64KB
+	if _, err := io.ReadFull(rand.Reader, plaintext); err != nil {
+		t.Fatalf("failed to generate plaintext: %v", err)
+	}
+
+	encReader, err := NewEncryptingReader(bytes.NewReader(plaintext), key)
+	if err != nil {
+		t.Fatalf("NewEncryptingReader failed: %v", err)
+	}
+
+	encrypted, err := io.ReadAll(encReader)
+	if err != nil {
+		t.Fatalf("reading encrypted data failed: %v", err)
+	}
+
+	decReader, err := NewDecryptingReader(bytes.NewReader(encrypted), key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	outBuf := make([]byte, 64*1024)
+
+	// Measure heap allocations during frame read loop
+	allocs := testing.AllocsPerRun(5, func() {
+		_, err := decReader.Read(outBuf)
+		if err != nil && err != io.EOF {
+			t.Fatalf("unexpected error during read: %v", err)
+		}
+	})
+
+	if allocs > 0 {
+		t.Fatalf("expected 0 per-frame heap allocations, got %f allocs/run", allocs)
+	}
+}
+
 func TestFrameSizeZeroOrSmallerThanNonce(t *testing.T) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
