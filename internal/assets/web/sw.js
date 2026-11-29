@@ -121,8 +121,6 @@ self.addEventListener('message', (event) => {
     streamMap.set(cleanUrl, { stream, filename, size, mime, cleanup, ttlTimer, port });
     try {
       port.postMessage({ type: 'PORT_READY' });
-      port.postMessage({ type: 'READY' });
-      port.postMessage({ type: 'PORT_READY' });
     } catch (_) {}
   }
 });

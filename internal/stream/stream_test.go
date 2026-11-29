@@ -70,7 +70,14 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
+	var hookOnce sync.Once
+	dc.sendHook = func(data []byte) {
+		hookOnce.Do(func() {
+			time.Sleep(10 * time.Millisecond)
+		})
+	}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	var completedCount int32
 	opts1 := StreamOptions{
@@ -152,6 +159,7 @@ func TestStreamManager_ImmutableChunkAllocation(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	done := make(chan struct{})
 	opts := StreamOptions{
@@ -211,6 +219,7 @@ func TestStreamManager_PollingBackpressure(t *testing.T) {
 	dc.SetBufferedAmount(1500 * 1024)
 
 	mgr := NewManager()
+	defer mgr.Stop()
 	done := make(chan struct{})
 
 	opts := StreamOptions{
@@ -259,6 +268,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	var eofSentTime time.Time
 	var bufferClearedTime time.Time
