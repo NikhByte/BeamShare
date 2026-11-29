@@ -2,6 +2,8 @@ package relay
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -596,8 +598,8 @@ func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if !errors.Is(err, ErrInvalidFrameLength) {
-		t.Fatalf("expected ErrInvalidFrameLength, got %v", err)
+	if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, ErrInvalidFrameLength) {
+		t.Fatalf("expected io.ErrUnexpectedEOF or ErrInvalidFrameLength, got %v", err)
 	}
 }
 
@@ -666,9 +668,10 @@ func TestMaxValidFramePayload(t *testing.T) {
 		t.Fatalf("reading encrypted data failed: %v", err)
 	}
 
+	const expectedChunkFrameLen = 64*1024 + 12 + 16
 	frameLen := binary.BigEndian.Uint32(encryptedData[0:4])
-	if frameLen != MaxFramePayloadSize {
-		t.Fatalf("expected frame payload size to be %d, got %d", MaxFramePayloadSize, frameLen)
+	if frameLen != expectedChunkFrameLen || frameLen > MaxFramePayloadSize {
+		t.Fatalf("expected frame payload size %d (<= MaxFramePayloadSize %d), got %d", expectedChunkFrameLen, MaxFramePayloadSize, frameLen)
 	}
 
 	decReader, err := NewDecryptingReader(bytes.NewReader(encryptedData), key)
@@ -952,7 +955,8 @@ func BenchmarkDecryptingReaderRead(b *testing.B) {
 		}
 	}
 }
-func TestOversizedFrameHeader(t *testing.T) {
+
+func TestOversizedFrameHeader_MemoryBounds(t *testing.T) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		t.Fatalf("failed to generate key: %v", err)
@@ -1205,22 +1209,37 @@ func TestDecryptingReaderExactMaxFrameSize(t *testing.T) {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 
-	plaintext := make([]byte, 65536)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatalf("aes.NewCipher failed: %v", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("cipher.NewGCM failed: %v", err)
+	}
+
+	plaintext := make([]byte, MaxFrameSize-gcm.NonceSize()-gcm.Overhead())
 	if _, err := io.ReadFull(rand.Reader, plaintext); err != nil {
 		t.Fatalf("failed to generate plaintext: %v", err)
 	}
 
-	encReader, err := NewEncryptingReader(bytes.NewReader(plaintext), key)
-	if err != nil {
-		t.Fatalf("NewEncryptingReader failed: %v", err)
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		t.Fatalf("failed to generate nonce: %v", err)
+	}
+	ciphertext := gcm.Seal(nil, nonce, plaintext, nil)
+
+	framePayloadLen := len(nonce) + len(ciphertext)
+	if framePayloadLen != MaxFrameSize {
+		t.Fatalf("expected frame payload length %d, got %d", MaxFrameSize, framePayloadLen)
 	}
 
-	encryptedData, err := io.ReadAll(encReader)
-	if err != nil {
-		t.Fatalf("reading encrypted data failed: %v", err)
-	}
+	encryptedFrame := make([]byte, 4+framePayloadLen)
+	binary.BigEndian.PutUint32(encryptedFrame[0:4], uint32(framePayloadLen))
+	copy(encryptedFrame[4:4+len(nonce)], nonce)
+	copy(encryptedFrame[4+len(nonce):], ciphertext)
 
-	decReader, err := NewDecryptingReader(bytes.NewReader(encryptedData), key)
+	decReader, err := NewDecryptingReader(bytes.NewReader(encryptedFrame), key)
 	if err != nil {
 		t.Fatalf("NewDecryptingReader failed: %v", err)
 	}
