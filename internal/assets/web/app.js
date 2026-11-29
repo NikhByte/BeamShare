@@ -1255,88 +1255,6 @@ const CIRCUMFERENCE   = 2 * Math.PI * 42; // SVG progress ring
 
 // ── State ──────────────────────────────────────────────────────────────────────
 let currentFile      = null;
-
-/**
- * Waits for a WebRTC DataChannel's bufferedAmount to drop to or below targetThreshold.
- * Combines bufferedamountlow listener, post-registration level check, and 250ms timeout fallback.
- *
- * @param {RTCDataChannel} dc
- * @param {number} targetThreshold - Target bufferedAmount in bytes
- * @param {number} timeoutMs - Timeout fallback in milliseconds (default: 250)
- * @returns {Promise<void>}
- */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, timeoutMs = 250) {
-  if (!dc || dc.readyState !== 'open') return Promise.reject(new Error("Data channel is no longer open"));
-  try {
-    dc.bufferedAmountLowThreshold = targetThreshold;
-  } catch (e) {}
-
-  if (dc.bufferedAmount <= targetThreshold) {
-    return Promise.resolve();
-  }
-
-  return new Promise((resolve, reject) => {
-    let timer = null;
-    let resolved = false;
-
-    const cleanup = () => {
-      if (resolved) return;
-      resolved = true;
-      if (timer !== null) {
-        clearInterval(timer);
-        clearTimeout(timer);
-        timer = null;
-      }
-      try {
-        dc.removeEventListener('bufferedamountlow', listener);
-      } catch (e) {}
-    };
-
-    const cleanupAndResolve = () => {
-      cleanup();
-      resolve();
-    };
-
-    const cleanupAndReject = (err) => {
-      cleanup();
-      reject(err);
-    };
-
-    const listener = () => {
-      cleanupAndResolve();
-    };
-
-    try {
-      dc.addEventListener('bufferedamountlow', listener);
-    } catch (e) {
-      cleanupAndResolve();
-      return;
-    }
-
-    // Immediate post-registration check in case threshold was crossed during callback setup
-    if (dc.bufferedAmount <= targetThreshold) {
-      cleanupAndResolve();
-      return;
-    }
-
-    const pollMs = typeof timeoutMs === 'number' && timeoutMs <= 50 ? timeoutMs : 25;
-    let elapsed = 0;
-    timer = setInterval(() => {
-      if (dc.readyState !== 'open') {
-        cleanupAndReject(new Error("Data channel is no longer open"));
-        return;
-      }
-      if (dc.bufferedAmount <= targetThreshold) {
-        cleanupAndResolve();
-        return;
-      }
-      elapsed += pollMs;
-      if (timeoutMs > 50 && elapsed >= timeoutMs) {
-        cleanupAndResolve();
-      }
-    }, pollMs);
-  });
-}
 let transferMode     = 'http';   // 'webrtc' | 'http'
 let startTime        = 0;
 let receivedBytes    = 0;
@@ -2834,7 +2752,15 @@ async function startHTTPDownload() {
 
     const reader = res.body.getReader();
     let received = initialOffset;
+    let decryptionKey = null;
     let encBuffer = new Uint8Array(0);
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (e) {
+      console.error("Failed to import decryption key", e);
+      showError("Decryption key error: " + e.message);
+      return;
+    }
 
     while (true) {
       const { done, value } = await reader.read();
@@ -3369,8 +3295,9 @@ async function startWebRTC() {
                     } else {
                       finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
                     }
-                    resolve();
+                    triggerSave(finalBlob, currentFile.name);
                   }
+                  resolve();
                 } catch (err) {
                   hasError = true;
                   // Handled in chunkQueue onError callback
@@ -3519,16 +3446,19 @@ async function startWebRTC() {
 // ── WebRTC Buffer Backpressure Helper ─────────────────────────────────────────
 /**
  * Helper function to wait for WebRTC DataChannel bufferedAmount to drop <= targetThreshold.
+ * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
+ * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForDataChannelBuffer(dc, maxBufferedAmount = 1024 * 1024, targetThreshold = 512 * 1024, pollMs = 250) {
+function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
   if (!dc || dc.readyState !== 'open') {
-    return Promise.reject(new Error("Data channel is closed or closing"));
+    return Promise.reject(new Error("Data channel is no longer open"));
   }
 
-  const target = (typeof targetThreshold === 'number') ? targetThreshold : maxBufferedAmount;
-  dc.bufferedAmountLowThreshold = target;
+  try {
+    dc.bufferedAmountLowThreshold = targetThreshold;
+  } catch (e) {}
 
-  if (dc.bufferedAmount <= target) {
+  if (dc.bufferedAmount <= targetThreshold) {
     return Promise.resolve();
   }
 
@@ -3559,7 +3489,7 @@ function waitForDataChannelBuffer(dc, maxBufferedAmount = 1024 * 1024, targetThr
 
     const onClose = () => {
       cleanup();
-      reject(new Error("Data channel is closed or closing"));
+      reject(new Error("Data channel is no longer open"));
     };
 
     try {
@@ -3570,22 +3500,29 @@ function waitForDataChannelBuffer(dc, maxBufferedAmount = 1024 * 1024, targetThr
       }
     } catch (e) {}
 
-    if (dc.bufferedAmount <= target) {
+    // Immediately re-evaluate bufferedAmount after attaching listener
+    if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
       return resolve();
     }
 
+    // Polling fallback to check for buffer drain or closed channel
     timer = setInterval(() => {
       if (!dc || dc.readyState !== 'open') {
         onClose();
         return;
       }
-      if (dc.bufferedAmount <= target) {
+      if (dc.bufferedAmount <= targetThreshold) {
         cleanup();
         resolve();
       }
     }, pollMs);
   });
+}
+
+function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 250) {
+  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
+  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
 }
 
 // ── Phone-to-Laptop Upload Handler ───────────────────────────────────────────
@@ -4086,8 +4023,8 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
       reader.readAsArrayBuffer(chunkBlob);
     });
 
-    while (dc.bufferedAmount > 1024 * 1024 || senderPaused) {
-      if (dc.readyState !== 'open') throw new Error("Data channel is no longer open");
+    while ((dc && dc.bufferedAmount > 1024 * 1024) || senderPaused) {
+      if (!dc || dc.readyState !== 'open') throw new Error("Data channel is no longer open");
       if (dc.bufferedAmount > 1024 * 1024) {
         await waitForBufferedAmountLow(dc, 512 * 1024);
       } else if (senderPaused) {
@@ -4129,10 +4066,10 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
 
   if (senderAborted) return;
 
-  if (dc.bufferedAmount > 0) {
+  if (dc && dc.bufferedAmount > 0) {
     await waitForBufferedAmountLow(dc, 0);
   }
-  dc.send("EOF");
+  if (dc) dc.send("EOF");
   document.getElementById('send-status-label').textContent = "Transfer Complete!";
 }
 
@@ -4766,14 +4703,8 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
   });
 }
 
-function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 25) {
-  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
-  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
-}
-
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    init,
     waitForBufferedAmountLow,
     waitForDataChannelBuffer,
     waitForInitialICECandidate,

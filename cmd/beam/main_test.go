@@ -203,6 +203,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 		var (
 			senderCancel context.CancelFunc
+			senderDone   chan struct{}
 			senderMu     sync.Mutex
 		)
 
@@ -230,23 +231,41 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				senderMu.Lock()
 				if senderCancel != nil {
 					senderCancel()
+					done := senderDone
+					senderMu.Unlock()
+					if done != nil {
+						select {
+						case <-done:
+						case <-time.After(500 * time.Millisecond):
+						}
+					}
+					senderMu.Lock()
 				}
 				var ctx context.Context
 				ctx, senderCancel = context.WithCancel(mainCtx)
+				doneChan := make(chan struct{})
+				senderDone = doneChan
 				senderMu.Unlock()
 
-				go func(ctx context.Context) {
+				go func(ctx context.Context, reqOffset int64, done chan struct{}) {
+					defer close(done)
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
 					}
 					defer file.Close()
 
-					if offset > 0 {
-						_, err = file.Seek(offset, io.SeekStart)
+					if reqOffset > 0 {
+						_, err = file.Seek(reqOffset, io.SeekStart)
 						if err != nil {
 							return
 						}
+					}
+
+					select {
+					case <-ctx.Done():
+						return
+					default:
 					}
 
 					metaHeader := fmt.Sprintf("META:%s:%d", filepath.Base(filePath), fileSize)
@@ -264,7 +283,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					})
 
 					buffer := make([]byte, 32*1024)
-					totalSent := offset
+					totalSent := reqOffset
 
 					for {
 						select {
@@ -284,6 +303,11 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 						n, err := file.Read(buffer)
 						if n > 0 {
+							select {
+							case <-ctx.Done():
+								return
+							default:
+							}
 							chunk := make([]byte, n)
 							copy(chunk, buffer[:n])
 							errSend := dc.Send(chunk)
@@ -312,7 +336,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 
 					dc.SendText("EOF")
-				}(ctx)
+				}(ctx, offset, doneChan)
 			}
 		})
 	}
