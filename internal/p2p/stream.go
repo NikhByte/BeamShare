@@ -78,6 +78,7 @@ func WithPollInterval(d time.Duration) StreamOption {
 type StreamSender struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // NewStreamSender creates a new thread-safe StreamSender instance.
@@ -93,6 +94,7 @@ func (s *StreamSender) Stop() {
 		s.cancel()
 		s.cancel = nil
 	}
+	s.done = nil
 }
 
 // StartStream cancels any prior active stream context before launching a new worker goroutine.
@@ -109,15 +111,29 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	}
 
 	s.mu.Lock()
-	if s.cancel != nil {
-		s.cancel()
-	}
+	prevCancel := s.cancel
+	prevDone := s.done
 	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	s.cancel = cancel
+	s.done = done
 	s.mu.Unlock()
 
+	if prevCancel != nil {
+		prevCancel()
+	}
+
 	go func() {
+		defer close(done)
 		defer cancel()
+
+		if prevDone != nil {
+			select {
+			case <-prevDone:
+			case <-ctx.Done():
+				return
+			}
+		}
 
 		if dc == nil {
 			if options.OnError != nil {
@@ -242,6 +258,7 @@ func WaitBufferedAmountWithInterval(ctx context.Context, dc DataChannel, targetT
 		default:
 		}
 	})
+	defer dc.OnBufferedAmountLow(nil)
 
 	if dc.BufferedAmount() <= targetThreshold {
 		return nil
@@ -292,6 +309,7 @@ func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Du
 		default:
 		}
 	})
+	defer dc.OnBufferedAmountLow(nil)
 
 	if dc.BufferedAmount() == 0 {
 		return dc.SendText("EOF")

@@ -653,6 +653,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									default:
 									}
 								})
+								defer dc.OnBufferedAmountLow(nil)
 
 								waitForBufferLow := func(targetThreshold uint64) error {
 									dc.SetBufferedAmountLowThreshold(targetThreshold)
