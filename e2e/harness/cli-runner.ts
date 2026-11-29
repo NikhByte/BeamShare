@@ -180,7 +180,7 @@ export function startBeamSender(options: {
     const webrtcMatch = output.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
     const relayMatch =
       output.match(/(http:\/\/[^\s]+)\s+\(global relay\)/) ||
-      output.match(/http:\/\/[^\s]+[\?&]s=[^&\s#]+&local=[^\s]*/);
+      output.match(/http:\/\/[^\s]+[\?&](?:s|token)=[^&\s#]+&local=[^\s]*/);
 
     const isRelayRequested = options.relayURL && options.relayURL !== 'none' && options.relayURL !== 'disabled';
     const hasCompleteOutput = isRelayRequested
