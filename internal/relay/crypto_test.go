@@ -344,7 +344,7 @@ func TestDecryptingReader_FrameTooLarge(t *testing.T) {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 
-	// Create a length header of MaxFrameSize + 1 (131,073 bytes) followed by payload data
+	// Create a length header of MaxFrameSize + 1 followed by payload data
 	buf := new(bytes.Buffer)
 	binary.Write(buf, binary.BigEndian, uint32(MaxFrameSize+1))
 	buf.Write(make([]byte, 2000)) // trailing payload that shouldn't be read
@@ -357,7 +357,7 @@ func TestDecryptingReader_FrameTooLarge(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if err != ErrFrameTooLarge {
+	if !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("expected ErrFrameTooLarge, got %v", err)
 	}
 
