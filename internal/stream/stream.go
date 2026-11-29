@@ -147,8 +147,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 				select {
 				case <-ctx.Done():
 					return
-				default:
-					time.Sleep(opts.PollInterval)
+				case <-time.After(opts.PollInterval):
 				}
 			}
 		}
@@ -201,8 +200,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			time.Sleep(opts.PollInterval)
+		case <-time.After(opts.PollInterval):
 		}
 	}
 
