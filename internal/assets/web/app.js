@@ -532,8 +532,8 @@ function getSessionToken() {
 function getBackendURL() {
   const params = new URLSearchParams(window.location.search);
   let backend = window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
-  if (!backend) {
-    backend = window.location.origin;
+  if (!backend || backend === 'null') {
+    backend = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
     if (backend.includes('vercel.app') || backend.startsWith('file://')) {
       backend = 'https://beamshare.onrender.com';
     }
@@ -2914,7 +2914,7 @@ async function startHTTPDownload() {
           while (encBuffer.length >= 4) {
             const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
             const frameLen = dv.getUint32(0, false);
-            const maxFrameSize = 65536 + 12 + 16; // 64KB chunk + 12B nonce + 16B tag
+            const maxFrameSize = 1024 * 1024; // 1MB maximum frame limit
             if (frameLen < 12 || frameLen > maxFrameSize) {
               console.error("Invalid encrypted frame size:", frameLen);
               encBuffer = new Uint8Array(0);
@@ -3569,9 +3569,72 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pol
   });
 }
 
-function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 250) {
-  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
-  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
+function waitForDataChannelBuffer(dc, targetAmount = 1024 * 1024, lowThreshold = 512 * 1024, pollMs = 250) {
+  return new Promise((resolve, reject) => {
+    if (!dc || dc.readyState !== 'open') {
+      return reject(new Error("Data channel is closed or closing"));
+    }
+
+    const threshold = lowThreshold !== undefined && lowThreshold !== null ? lowThreshold : targetAmount;
+    dc.bufferedAmountLowThreshold = threshold;
+
+    if (dc.bufferedAmount <= targetAmount) {
+      return resolve();
+    }
+
+    let timer = null;
+    let resolved = false;
+
+    const cleanup = () => {
+      if (resolved) return;
+      resolved = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      try {
+        dc.removeEventListener('bufferedamountlow', onLow);
+        dc.removeEventListener('close', onClose);
+        dc.removeEventListener('error', onClose);
+      } catch (e) {}
+    };
+
+    const onLow = () => {
+      cleanup();
+      resolve();
+    };
+
+    const onClose = () => {
+      cleanup();
+      reject(new Error("Data channel is closed or closing"));
+    };
+
+    try {
+      dc.addEventListener('bufferedamountlow', onLow);
+      dc.addEventListener('close', onClose);
+      dc.addEventListener('error', onClose);
+    } catch (e) {
+      cleanup();
+      return resolve();
+    }
+
+    // Immediate post-listener re-check
+    if (dc.bufferedAmount <= threshold) {
+      cleanup();
+      return resolve();
+    }
+
+    // Periodic fallback timer
+    timer = setInterval(() => {
+      if (!dc || dc.readyState !== 'open') {
+        onClose();
+        return;
+      }
+      if (dc.bufferedAmount <= threshold) {
+        onLow();
+      }
+    }, pollMs);
+  });
 }
 
 // ── Phone-to-Laptop Upload Handler ───────────────────────────────────────────
@@ -4302,7 +4365,8 @@ async function startSenderSharing() {
     senderStatePublished = true;
     publishCandidateUpdate();
 
-    const shareURL = new URL(window.location.origin);
+    const baseOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
+    const shareURL = new URL(baseOrigin);
     shareURL.searchParams.set('s', senderSessionID);
     shareURL.searchParams.set('backend', backend);
     shareURL.searchParams.set('mode', 'webrtc');
