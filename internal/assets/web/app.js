@@ -502,20 +502,30 @@ function renderQRElements(url, canvasId, imgId) {
 
 function getSessionToken() {
   const params = new URLSearchParams(window.location.search);
-  let tok = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || '';
-  if (!tok) {
-    const backend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-    if (backend && backend.includes('?')) {
-      const bParams = new URLSearchParams(backend.split('?')[1]);
-      tok = bParams.get('token') || bParams.get('t') || bParams.get('s') || '';
+  const activeBackend = window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || '';
+  if (activeBackend && activeBackend.includes('?')) {
+    try {
+      const bParams = new URLSearchParams(activeBackend.split('?')[1]);
+      const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
+      if (bTok) return bTok;
+    } catch (e) {}
+  }
+  let token = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || '';
+  if (!token) {
+    const rawLocal = params.get('local') || '';
+    if (rawLocal && rawLocal.includes('?')) {
+      try {
+        const localParams = new URLSearchParams(rawLocal.split('?')[1]);
+        token = localParams.get('token') || localParams.get('t') || localParams.get('s') || '';
+      } catch (e) {}
     }
   }
-  return tok;
+  return token || '';
 }
 
 function getBackendURL() {
   const params = new URLSearchParams(window.location.search);
-  let backend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let backend = window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   if (!backend) {
     backend = window.location.origin;
     if (backend.includes('vercel.app') || backend.startsWith('file://')) {
@@ -523,10 +533,10 @@ function getBackendURL() {
     }
   }
   if (backend) {
-    const qIdx = backend.indexOf('?');
-    if (qIdx !== -1) backend = backend.substring(0, qIdx);
     const hIdx = backend.indexOf('#');
     if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    const qIdx = backend.indexOf('?');
+    if (qIdx !== -1) backend = backend.substring(0, qIdx);
     if (backend.endsWith('/')) {
       backend = backend.slice(0, -1);
     }
@@ -536,10 +546,10 @@ function getBackendURL() {
 
 function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
-  let rawBackend = customBackend || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let rawBackend = customBackend || window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   let backend = customBackend || getBackendURL();
-  let paramName = '';
-  let paramVal = '';
+  let token = null;
+  let paramName = 'token';
 
   if (rawBackend) {
     const hIdx = rawBackend.indexOf('#');
@@ -547,23 +557,23 @@ function apiPath(path, customBackend) {
     if (rawBackend.includes('?')) {
       const bQuery = rawBackend.split('?')[1];
       const bParams = new URLSearchParams(bQuery);
-      if (bParams.get('s')) {
-        paramName = 's';
-        paramVal = bParams.get('s');
-      } else if (bParams.get('token') || bParams.get('t')) {
+      if (bParams.get('token') || bParams.get('t')) {
+        token = bParams.get('token') || bParams.get('t');
         paramName = 'token';
-        paramVal = bParams.get('token') || bParams.get('t');
+      } else if (bParams.get('s')) {
+        token = bParams.get('s');
+        paramName = 's';
       }
     }
   }
 
-  if (!paramVal) {
-    if (params.get('s')) {
-      paramName = 's';
-      paramVal = params.get('s');
-    } else if (params.get('token') || params.get('t') || window.GAZE_TOKEN) {
+  if (!token) {
+    if (params.get('token') || params.get('t') || window.GAZE_TOKEN) {
+      token = params.get('token') || params.get('t') || window.GAZE_TOKEN;
       paramName = 'token';
-      paramVal = params.get('token') || params.get('t') || window.GAZE_TOKEN;
+    } else if (params.get('s')) {
+      token = params.get('s');
+      paramName = 's';
     }
   }
 
@@ -580,12 +590,13 @@ function apiPath(path, customBackend) {
   }
 
   let fullPath = path;
-  if (paramVal && !fullPath.includes('s=') && !fullPath.includes('token=')) {
-    const sep = fullPath.includes('?') ? '&' : '?';
-    fullPath = fullPath + sep + paramName + '=' + encodeURIComponent(paramVal);
+  if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
+    fullPath = fullPath.includes('?')
+      ? fullPath + '&' + paramName + '=' + encodeURIComponent(token)
+      : fullPath + '?' + paramName + '=' + encodeURIComponent(token);
   }
   const extraToken = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
-  if (paramName === 's' && extraToken && extraToken !== paramVal && !fullPath.includes('token=')) {
+  if (paramName === 's' && extraToken && extraToken !== token && !fullPath.includes('token=')) {
     const sep = fullPath.includes('?') ? '&' : '?';
     fullPath = fullPath + sep + 'token=' + encodeURIComponent(extraToken);
   }
@@ -2742,15 +2753,6 @@ async function parseDecryptionKeyFromHash(hash) {
 async function startHTTPDownload() {
   if (!currentFile) return;
 
-  let decryptionKey = null;
-  if (typeof window !== 'undefined' && window.location && window.location.hash) {
-    try {
-      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-    } catch (err) {
-      console.warn("Failed to parse decryption key from hash:", err);
-    }
-  }
-
   const proceed = await checkRamWarning(currentFile.size);
   if (!proceed) {
     return;
@@ -2833,19 +2835,23 @@ async function startHTTPDownload() {
     const res = await fetch(apiPath('/api/download'), { headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
+    let decryptionKey = null;
+    try {
+      const hash = (typeof window !== 'undefined' && window.location) ? window.location.hash : '';
+      decryptionKey = await parseDecryptionKeyFromHash(hash);
+    } catch (e) {
+      console.error("Failed to import decryption key", e);
+      showError("Decryption key error: " + e.message);
+      return;
+    }
+
     const reader = res.body.getReader();
     let received = initialOffset;
     let encBuffer = new Uint8Array(0);
-    if (!decryptionKey && typeof window !== 'undefined' && window.location && window.location.hash) {
-      try {
-        decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-      } catch (e) {
-        console.warn("Failed to import decryption key", e);
-      }
-    }
 
     while (true) {
       const { done, value } = await reader.read();
+      if (done) break;
 
       if (value && value.length > 0) {
         if (decryptionKey) {
@@ -3611,7 +3617,7 @@ function renderFileCard(meta) {
 
 function triggerSave(blob, name) {
   const url = URL.createObjectURL(blob);
-  const a   = Object.assign(document.createElement('a'), { href: url, download: name, target: '_blank', rel: 'noopener' });
+  const a   = Object.assign(document.createElement('a'), { href: url, download: name });
   document.body.appendChild(a);
   a.click();
   setTimeout(() => {
@@ -4665,6 +4671,7 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    init,
     waitForBufferedAmountLow,
     waitForDataChannelBuffer,
     waitForInitialICECandidate,

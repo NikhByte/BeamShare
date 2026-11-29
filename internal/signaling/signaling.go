@@ -172,9 +172,6 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if w.Header().Get("Access-Control-Allow-Origin") == "" {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-		}
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"sdp":        s.rawOffer,
 			"type":       "offer",
@@ -186,11 +183,8 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 	// Answer endpoint — receiver POSTs its SDP answer here.
 	mux.HandleFunc("/api/signal/answer", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
-			if w.Header().Get("Access-Control-Allow-Origin") == "" {
-				w.Header().Set("Access-Control-Allow-Origin", "*")
-			}
 			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Beam-Token, Authorization")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Beam-Token")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -210,9 +204,6 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		if w.Header().Get("Access-Control-Allow-Origin") == "" {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-		}
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 
 		// Unblock WaitForAnswer.
@@ -231,9 +222,6 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if w.Header().Get("Access-Control-Allow-Origin") == "" {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-		}
 		cands := s.GetCandidates()
 		json.NewEncoder(w).Encode(cands)
 	})
