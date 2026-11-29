@@ -775,9 +775,6 @@ func TestEndToEndRelayLiveStreamPipeTransfer(t *testing.T) {
 }
 
 func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
-	var senderWg sync.WaitGroup
-	defer senderWg.Wait()
-
 	senderSession, err := signaling.NewSession([]webrtc.ICEServer{}, 10*time.Second)
 	require.NoError(t, err)
 	defer senderSession.Close()
@@ -798,6 +795,12 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 	filePath := filepath.Join(tempDir, "single_flight_test.bin")
 	err = os.WriteFile(filePath, testPayload, 0644)
 	require.NoError(t, err)
+
+	var senderWg sync.WaitGroup
+	defer func() {
+		senderSession.Close()
+		senderWg.Wait()
+	}()
 
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
