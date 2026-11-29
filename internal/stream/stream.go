@@ -54,6 +54,7 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 		m.cancelFunc()
 	}
 	prevDone := m.doneCh
+
 	ctx, cancel := context.WithCancel(parentCtx)
 	doneCh := make(chan struct{})
 	m.cancelFunc = cancel
