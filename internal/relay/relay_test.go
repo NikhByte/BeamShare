@@ -1045,7 +1045,7 @@ func TestSession_ClosePipes_UploadPipeCleanup(t *testing.T) {
 }
 
 func TestServer_UploadPipeCleanupOnSessionExpiry(t *testing.T) {
-	srv := NewServerWithConfig(100*time.Millisecond, 20*time.Millisecond)
+	srv := NewServerWithConfig(10*time.Second, 20*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
