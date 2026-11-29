@@ -174,13 +174,18 @@ func isLocalHost(host string) bool {
 	return false
 }
 
-// ServeHTTP wraps the ServeMux with session token authentication on API endpoints.
+// ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
 		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
 		return
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// Handler returns the HTTP handler wrapped with session token authentication middleware.
+func (s *Server) Handler() http.Handler {
+	return s
 }
 
 // WriteLive broadcasts new input to all connected SSE clients.
@@ -223,14 +228,14 @@ func (s *Server) GetLiveBacklog() []byte {
 	return nil
 }
 
+// BaseURL returns the http://lan-ip:port URL without query parameters.
+func (s *Server) BaseURL() string {
+	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
+}
+
 // Token returns the cryptographic session token generated for this server session.
 func (s *Server) Token() string {
 	return s.SessionToken()
-}
-
-// Handler returns the HTTP handler wrapped with authentication middleware.
-func (s *Server) Handler() http.Handler {
-	return s
 }
 
 // SessionToken returns the active session token.
