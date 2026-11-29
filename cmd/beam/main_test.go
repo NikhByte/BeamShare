@@ -197,8 +197,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 	mainCtx, mainCancel := context.WithCancel(context.Background())
 	var (
-		senderMu   sync.Mutex
-		senderDone chan struct{}
+		senderCancel context.CancelFunc
+		senderDone   chan struct{}
+		senderMu     sync.Mutex
 	)
 	defer func() {
 		mainCancel()
@@ -211,10 +212,6 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	}()
 
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
-		close(txDCReady)
-
-		var senderCancel context.CancelFunc
-
 		dc.OnClose(func() {
 			senderMu.Lock()
 			if senderCancel != nil {
@@ -231,9 +228,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 			dataStr := string(msg.Data)
 			if strings.HasPrefix(dataStr, "OFFSET:") {
 				parts := strings.SplitN(dataStr, ":", 2)
-				var offset int64
+				var reqOffset int64
 				if len(parts) == 2 {
-					offset, _ = strconv.ParseInt(parts[1], 10, 64)
+					reqOffset, _ = strconv.ParseInt(parts[1], 10, 64)
 				}
 
 				senderMu.Lock()
@@ -241,24 +238,21 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					senderCancel()
 				}
 				prevDone := senderDone
-				myDone := make(chan struct{})
-				senderDone = myDone
 				ctx, cancel := context.WithCancel(mainCtx)
+				doneCh := make(chan struct{})
 				senderCancel = cancel
+				senderDone = doneCh
 				senderMu.Unlock()
 
-				go func(ctx context.Context, cancelFn context.CancelFunc, reqOffset int64) {
-					defer close(myDone)
+				go func(ctx context.Context, cancelFn context.CancelFunc, reqOffset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
+					defer close(done)
 					defer cancelFn()
-
-					if prevDone != nil {
-						<-prevDone
+					if waitPrev != nil {
+						<-waitPrev
 					}
-
 					if ctx.Err() != nil {
 						return
 					}
-
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
@@ -347,9 +341,11 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 
 					dc.SendText("EOF")
-				}(ctx, cancel, offset)
+				}(ctx, cancel, reqOffset, prevDone, doneCh)
 			}
 		})
+
+		close(txDCReady)
 	}
 
 	rxPC, err := signaling.NewWebRTCAPI().NewPeerConnection(webrtc.Configuration{})

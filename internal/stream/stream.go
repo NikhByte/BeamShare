@@ -20,7 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
-	done       chan struct{}
+	doneCh     chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -53,15 +53,15 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 	}
-	prevDone := m.done
-	myDone := make(chan struct{})
-	m.done = myDone
+	prevDone := m.doneCh
 	ctx, cancel := context.WithCancel(parentCtx)
+	doneCh := make(chan struct{})
 	m.cancelFunc = cancel
+	m.doneCh = doneCh
 	m.mu.Unlock()
 
 	go func() {
-		defer close(myDone)
+		defer close(doneCh)
 		defer cancel()
 		if prevDone != nil {
 			<-prevDone
@@ -222,7 +222,7 @@ func (m *Manager) Stop() {
 		m.cancelFunc()
 		m.cancelFunc = nil
 	}
-	done := m.done
+	done := m.doneCh
 	m.mu.Unlock()
 	if done != nil {
 		<-done

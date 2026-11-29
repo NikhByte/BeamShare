@@ -78,7 +78,7 @@ func WithPollInterval(d time.Duration) StreamOption {
 type StreamSender struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
-	done   chan struct{}
+	doneCh chan struct{}
 }
 
 // NewStreamSender creates a new thread-safe StreamSender instance.
@@ -93,7 +93,7 @@ func (s *StreamSender) Stop() {
 		s.cancel()
 		s.cancel = nil
 	}
-	done := s.done
+	done := s.doneCh
 	s.mu.Unlock()
 	if done != nil {
 		<-done
@@ -117,15 +117,15 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	if s.cancel != nil {
 		s.cancel()
 	}
-	prevDone := s.done
-	myDone := make(chan struct{})
-	s.done = myDone
+	prevDone := s.doneCh
 	ctx, cancel := context.WithCancel(parentCtx)
+	doneCh := make(chan struct{})
 	s.cancel = cancel
+	s.doneCh = doneCh
 	s.mu.Unlock()
 
 	go func() {
-		defer close(myDone)
+		defer close(doneCh)
 		defer cancel()
 
 		if prevDone != nil {
