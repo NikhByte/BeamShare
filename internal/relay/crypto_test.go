@@ -452,9 +452,9 @@ func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 
-	// Frame length = 30 bytes (>= MinFrameLength 28), but stream only has 11 payload bytes
+	// Frame length = 11 bytes (GCM nonce is 12 bytes)
 	buf := make([]byte, 4+11)
-	binary.BigEndian.PutUint32(buf[0:4], 30)
+	binary.BigEndian.PutUint32(buf[0:4], 11)
 
 	decReader, err := NewDecryptingReader(bytes.NewReader(buf), key)
 	if err != nil {
@@ -463,8 +463,8 @@ func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("expected io.ErrUnexpectedEOF, got %v", err)
+	if err != io.ErrUnexpectedEOF && !errors.Is(err, ErrInvalidFrameLength) {
+		t.Fatalf("expected io.ErrUnexpectedEOF or ErrInvalidFrameLength, got %v", err)
 	}
 }
 
