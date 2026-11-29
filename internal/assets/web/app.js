@@ -1774,7 +1774,7 @@ class OPFSStreamWriter {
       const blob = new Blob([workerCode], { type: 'application/javascript' });
       const url = URL.createObjectURL(blob);
       this.worker = new Worker(url);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
 
       return new Promise((resolve, reject) => {
         const handleMsg = (e) => {
@@ -3768,7 +3768,7 @@ function renderFileCard(meta) {
 function triggerSave(blob, name) {
   const url = URL.createObjectURL(blob);
   triggerSaveURL(url, name);
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 function triggerSaveURL(url, name) {
