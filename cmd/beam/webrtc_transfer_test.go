@@ -35,15 +35,16 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	var mu sync.Mutex
 	var senderCandidates []webrtc.ICECandidateInit
 	var receiverCandidates []webrtc.ICECandidateInit
-	var senderRemoteDescSet, receiverRemoteDescSet bool
+	var senderRemoteSet, receiverRemoteSet bool
 
 	senderPC.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c != nil {
+			cand := c.ToJSON()
 			mu.Lock()
-			if receiverRemoteDescSet {
-				_ = receiverPC.AddICECandidate(c.ToJSON())
+			if receiverRemoteSet {
+				_ = receiverPC.AddICECandidate(cand)
 			} else {
-				receiverCandidates = append(receiverCandidates, c.ToJSON())
+				senderCandidates = append(senderCandidates, cand)
 			}
 			mu.Unlock()
 		}
@@ -51,11 +52,12 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 
 	receiverPC.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c != nil {
+			cand := c.ToJSON()
 			mu.Lock()
-			if senderRemoteDescSet {
-				_ = senderPC.AddICECandidate(c.ToJSON())
+			if senderRemoteSet {
+				_ = senderPC.AddICECandidate(cand)
 			} else {
-				senderCandidates = append(senderCandidates, c.ToJSON())
+				receiverCandidates = append(receiverCandidates, cand)
 			}
 			mu.Unlock()
 		}
@@ -78,11 +80,11 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	require.NoError(t, receiverPC.SetRemoteDescription(offer))
 
 	mu.Lock()
-	receiverRemoteDescSet = true
-	for _, c := range receiverCandidates {
-		_ = receiverPC.AddICECandidate(c)
+	receiverRemoteSet = true
+	for _, cand := range senderCandidates {
+		_ = receiverPC.AddICECandidate(cand)
 	}
-	receiverCandidates = nil
+	senderCandidates = nil
 	mu.Unlock()
 
 	answer, err := receiverPC.CreateAnswer(nil)
@@ -91,11 +93,11 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	require.NoError(t, senderPC.SetRemoteDescription(answer))
 
 	mu.Lock()
-	senderRemoteDescSet = true
-	for _, c := range senderCandidates {
-		_ = senderPC.AddICECandidate(c)
+	senderRemoteSet = true
+	for _, cand := range receiverCandidates {
+		_ = senderPC.AddICECandidate(cand)
 	}
-	senderCandidates = nil
+	receiverCandidates = nil
 	mu.Unlock()
 
 	var receiverDC *webrtc.DataChannel
