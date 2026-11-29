@@ -1436,4 +1436,32 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     assert.equal(sent.length, 4, 'Should send 3 chunks and EOF');
     assert.equal(sent[3], 'EOF');
   });
+
+  test('getToken reads beam-token meta tag fallback and apiPath preserves both s and token', () => {
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'beam-token');
+    meta.setAttribute('content', 'meta-secret-token');
+    document.head.appendChild(meta);
+
+    assert.equal(app.getToken(), 'meta-secret-token');
+    assert.equal(app.apiPath('/api/meta'), 'http://localhost:8080/api/meta?token=meta-secret-token');
+
+    const relayDom = new JSDOM(htmlContent, {
+      url: 'http://127.0.0.1:9000/?s=relay-sess-123&token=cli-token-456'
+    });
+    global.window = relayDom.window;
+    global.document = relayDom.window.document;
+    global.location = relayDom.window.location;
+    global.URLSearchParams = relayDom.window.URLSearchParams;
+    relayDom.window.__BEAM_TEST_ENV__ = true;
+
+    delete require.cache[require.resolve('./app.js')];
+    const relayApp = require('./app.js');
+
+    assert.equal(relayApp.getToken(), 'cli-token-456');
+    assert.equal(
+      relayApp.apiPath('/api/meta'),
+      'http://127.0.0.1:9000/api/meta?s=relay-sess-123&token=cli-token-456'
+    );
+  });
 });

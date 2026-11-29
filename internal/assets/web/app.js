@@ -1,18 +1,3 @@
-function getToken() {
-  const params = new URLSearchParams(window.location.search);
-  const rawBackend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-  if (rawBackend && rawBackend.includes('?')) {
-    try {
-      const cleanRaw = rawBackend.split('#')[0];
-      const bQuery = cleanRaw.split('?')[1];
-      const bParams = new URLSearchParams(bQuery);
-      const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
-      if (bTok) return bTok;
-    } catch (e) {}
-  }
-  return params.get('token') || params.get('t') || params.get('s') || '';
-}
-
 // ── Client-side QR Code Generator Engine (Zero Network Dependencies) ──────
 var qrcodegen = (function() {
 	function QrCode(version, errorCorrectionLevel, dataCodewords, msk) {
@@ -535,6 +520,12 @@ function getSessionToken() {
       } catch (e) {}
     }
   }
+  if (!token && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const meta = document.querySelector('meta[name="beam-token"]');
+    if (meta && typeof meta.getAttribute === 'function') {
+      token = meta.getAttribute('content') || '';
+    }
+  }
   return token || '';
 }
 
@@ -559,12 +550,37 @@ function getBackendURL() {
   return backend;
 }
 
+function getToken() {
+  const params = new URLSearchParams(window.location.search);
+  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || null;
+  if (!token) {
+    const local = params.get('local') || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL;
+    if (local) {
+      try {
+        const u = new URL(local, window.location.origin);
+        token = u.searchParams.get('token') || u.searchParams.get('t') || u.searchParams.get('s');
+      } catch (e) {}
+    }
+  }
+  if (!token && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const meta = document.querySelector('meta[name="beam-token"]');
+    if (meta && typeof meta.getAttribute === 'function') {
+      token = meta.getAttribute('content') || null;
+    }
+  }
+  if (!token) {
+    token = params.get('s') || null;
+  }
+  return token;
+}
+
 function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
   let rawBackend = customBackend || window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   let backend = customBackend || getBackendURL();
-  let token = null;
-  let paramName = 'token';
+  let sParam = null;
+  let tokenParam = null;
+  let hasBackendQueryAuth = false;
 
   if (rawBackend) {
     const hIdx = rawBackend.indexOf('#');
@@ -572,23 +588,32 @@ function apiPath(path, customBackend) {
     if (rawBackend.includes('?')) {
       const bQuery = rawBackend.split('?')[1];
       const bParams = new URLSearchParams(bQuery);
+      if (bParams.get('s')) {
+        sParam = bParams.get('s');
+        hasBackendQueryAuth = true;
+      }
       if (bParams.get('token') || bParams.get('t')) {
-        token = bParams.get('token') || bParams.get('t');
-        paramName = 'token';
-      } else if (bParams.get('s')) {
-        token = bParams.get('s');
-        paramName = 's';
+        tokenParam = bParams.get('token') || bParams.get('t');
+        hasBackendQueryAuth = true;
       }
     }
   }
 
-  if (!token) {
-    if (params.get('token') || params.get('t') || window.GAZE_TOKEN) {
-      token = params.get('token') || params.get('t') || window.GAZE_TOKEN;
-      paramName = 'token';
-    } else if (params.get('s')) {
-      token = params.get('s');
-      paramName = 's';
+  if (!hasBackendQueryAuth) {
+    sParam = params.get('s');
+    tokenParam = getToken();
+  } else if (!customBackend) {
+    if (!sParam) {
+      const extraS = params.get('s') || '';
+      if (extraS && extraS !== tokenParam) {
+        sParam = extraS;
+      }
+    }
+    if (!tokenParam) {
+      const extraToken = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
+      if (extraToken && extraToken !== sParam) {
+        tokenParam = extraToken;
+      }
     }
   }
 
@@ -605,20 +630,17 @@ function apiPath(path, customBackend) {
   }
 
   let fullPath = path;
-  if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
-    fullPath = fullPath.includes('?')
-      ? fullPath + '&' + paramName + '=' + encodeURIComponent(token)
-      : fullPath + '?' + paramName + '=' + encodeURIComponent(token);
-  }
-  const extraToken = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
-  if (paramName === 's' && extraToken && extraToken !== token && !fullPath.includes('token=')) {
-    const sep = fullPath.includes('?') ? '&' : '?';
-    fullPath = fullPath + sep + 'token=' + encodeURIComponent(extraToken);
-  }
-  const extraS = params.get('s') || '';
-  if (paramName === 'token' && extraS && extraS !== token && !fullPath.includes('s=')) {
-    const sep = fullPath.includes('?') ? '&' : '?';
-    fullPath = fullPath + sep + 's=' + encodeURIComponent(extraS);
+  if (!fullPath.includes('s=') && !fullPath.includes('token=')) {
+    const queryParts = [];
+    if (sParam) {
+      queryParts.push('s=' + encodeURIComponent(sParam));
+    }
+    if (tokenParam && tokenParam !== sParam) {
+      queryParts.push('token=' + encodeURIComponent(tokenParam));
+    }
+    if (queryParts.length > 0) {
+      fullPath = fullPath.includes('?') ? fullPath + '&' + queryParts.join('&') : fullPath + '?' + queryParts.join('&');
+    }
   }
 
   if (cleanBackend) {
