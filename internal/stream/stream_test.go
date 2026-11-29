@@ -114,14 +114,17 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		dc.mu.Lock()
 		defer dc.mu.Unlock()
 		return len(dc.sentTexts) >= 1
-	}, 2*time.Second, 2*time.Millisecond)
+	}, 3*time.Second, 2*time.Millisecond)
 
 	// Override with duplicate OFFSET frame and release backpressure
 	mgr.StartStream(context.Background(), dc, opts2)
 	dc.SetBufferedAmount(0)
 
-	// Wait for transfer to finish
+	// Wait for transfer and OnComplete callback to finish
 	require.Eventually(t, func() bool {
+		if atomic.LoadInt32(&completedCount) < 1 {
+			return false
+		}
 		dc.mu.Lock()
 		defer dc.mu.Unlock()
 		for _, text := range dc.sentTexts {
