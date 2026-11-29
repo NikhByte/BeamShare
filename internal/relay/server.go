@@ -130,6 +130,52 @@ func (s *Session) ClosePipesIfMatch(pr *io.PipeReader, pw *io.PipeWriter, err er
 	s.closePipesIfMatchLocked(pr, pw, err)
 }
 
+func (s *Session) CloseUploadPipes(err error) {
+	s.CloseUploadPipesIfMatch(nil, nil, err)
+}
+
+func (s *Session) CloseUploadPipesIfMatch(pr *io.PipeReader, pw *io.PipeWriter, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeUploadPipesIfMatchLocked(pr, pw, err)
+}
+
+func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
+	if pr == nil || s.UploadPipeR == pr {
+		if s.UploadPipeW != nil {
+			if err != nil {
+				s.UploadPipeW.CloseWithError(err)
+			} else {
+				s.UploadPipeW.Close()
+			}
+			s.UploadPipeW = nil
+		}
+		if s.UploadPipeR != nil {
+			if err != nil {
+				s.UploadPipeR.CloseWithError(err)
+			} else {
+				s.UploadPipeR.Close()
+			}
+			s.UploadPipeR = nil
+		}
+	} else {
+		if pw != nil {
+			if err != nil {
+				pw.CloseWithError(err)
+			} else {
+				pw.Close()
+			}
+		}
+		if pr != nil {
+			if err != nil {
+				pr.CloseWithError(err)
+			} else {
+				pr.Close()
+			}
+		}
+	}
+}
+
 func (s *Session) closeUploadPipesLocked(err error) {
 	if s.UploadPipeR != nil {
 		if err != nil {
@@ -147,14 +193,6 @@ func (s *Session) closeUploadPipesLocked(err error) {
 		}
 		s.UploadPipeW = nil
 	}
-}
-
-func (s *Session) CloseUploadPipes(err error) {
-	s.ClosePipesIfMatch(nil, nil, err)
-}
-
-func (s *Session) CloseUploadPipesIfMatch(pr *io.PipeReader, pw *io.PipeWriter, err error) {
-	s.ClosePipesIfMatch(pr, pw, err)
 }
 
 func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
@@ -1255,6 +1293,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	sess := s.getSession(r.URL.Query().Get("s"))
@@ -1284,8 +1323,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 		if part.FormName() == "file" {
 			sess.mu.Lock()
+			if sess.closed {
+				sess.mu.Unlock()
+				http.Error(w, "session closed", http.StatusGone)
+				return
+			}
 			if sess.UploadPipeR != nil || sess.UploadPipeW != nil {
-				sess.closePipesIfMatchLocked(sess.UploadPipeR, sess.UploadPipeW, fmt.Errorf("replaced by new upload request"))
+				sess.closeUploadPipesIfMatchLocked(sess.UploadPipeR, sess.UploadPipeW, fmt.Errorf("replaced by new upload request"))
 			}
 
 			pr, pw := io.Pipe()
@@ -1303,7 +1347,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 			var uploadErr error
 			defer func() {
-				sess.ClosePipesIfMatch(pr, pw, uploadErr)
+				if uploadErr != nil || r.Context().Err() != nil {
+					err := uploadErr
+					if err == nil {
+						err = r.Context().Err()
+					}
+					sess.CloseUploadPipesIfMatch(pr, pw, err)
+				}
 			}()
 
 			done := make(chan struct{})
@@ -1321,15 +1371,24 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 						if r.Body != nil {
 							r.Body.Close()
 						}
-						sess.ClosePipesIfMatch(pr, pw, fmt.Errorf("uploader context cancelled: %w", r.Context().Err()))
+						sess.CloseUploadPipesIfMatch(pr, pw, fmt.Errorf("upload context cancelled: %w", r.Context().Err()))
 					}
 				}
 			}()
 
 			// Stream data to pipe
 			_, uploadErr = io.Copy(pw, part)
+			select {
+			case <-r.Context().Done():
+				if uploadErr == nil {
+					uploadErr = fmt.Errorf("upload context cancelled: %w", r.Context().Err())
+				}
+			default:
+			}
+
 			if uploadErr != nil {
 				pw.CloseWithError(uploadErr)
+				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
 				rc := http.NewResponseController(w)
 				_ = rc.SetReadDeadline(time.Now())
 				w.Header().Set("Connection", "close")
@@ -1340,6 +1399,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			pw.Close()
 			part.Close()
 
+			if r.Context().Err() != nil {
+				http.Error(w, r.Context().Err().Error(), http.StatusInternalServerError)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": part.FileName()})
 			return
@@ -1371,9 +1434,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 
 	var pullErr error
 	defer func() {
-		if pullErr != nil {
-			sess.ClosePipesIfMatch(pr, pw, pullErr)
-		}
+		sess.CloseUploadPipesIfMatch(pr, pw, pullErr)
 	}()
 
 	done := make(chan struct{})
@@ -1388,11 +1449,18 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 			case <-done:
 				return
 			default:
-				sess.ClosePipesIfMatch(pr, pw, fmt.Errorf("pull context cancelled: %w", r.Context().Err()))
+				sess.CloseUploadPipesIfMatch(pr, pw, fmt.Errorf("pull context cancelled: %w", r.Context().Err()))
 			}
 		}
 	}()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	_, pullErr = io.Copy(w, pr)
+	select {
+	case <-r.Context().Done():
+		if pullErr == nil {
+			pullErr = fmt.Errorf("pull context cancelled: %w", r.Context().Err())
+		}
+	default:
+	}
 }
