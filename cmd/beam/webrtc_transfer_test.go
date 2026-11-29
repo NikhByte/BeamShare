@@ -90,8 +90,9 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 
 	offer, err := senderPC.CreateOffer(nil)
 	require.NoError(t, err)
+	gatherSender := webrtc.GatheringCompletePromise(senderPC)
 	require.NoError(t, senderPC.SetLocalDescription(offer))
-	<-webrtc.GatheringCompletePromise(senderPC)
+	<-gatherSender
 	require.NoError(t, receiverPC.SetRemoteDescription(*senderPC.LocalDescription()))
 
 	mu.Lock()
@@ -104,8 +105,9 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 
 	answer, err := receiverPC.CreateAnswer(nil)
 	require.NoError(t, err)
+	gatherReceiver := webrtc.GatheringCompletePromise(receiverPC)
 	require.NoError(t, receiverPC.SetLocalDescription(answer))
-	<-webrtc.GatheringCompletePromise(receiverPC)
+	<-gatherReceiver
 	require.NoError(t, senderPC.SetRemoteDescription(*receiverPC.LocalDescription()))
 
 	mu.Lock()
@@ -194,9 +196,9 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 		dataStr := string(msg.Data)
 		if strings.HasPrefix(dataStr, "OFFSET:") {
 			parts := strings.SplitN(dataStr, ":", 2)
-			var offset int64
+			var reqOffset int64
 			if len(parts) == 2 {
-				offset, _ = strconv.ParseInt(parts[1], 10, 64)
+				reqOffset, _ = strconv.ParseInt(parts[1], 10, 64)
 			}
 
 			senderMu.Lock()
@@ -309,10 +311,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 
 					n, errRead := file.Read(buffer)
 					if n > 0 {
-						select {
-						case <-ctx.Done():
+						if ctx.Err() != nil {
 							return
-						default:
 						}
 						chunkCopy := make([]byte, n)
 						copy(chunkCopy, buffer[:n])
@@ -339,7 +339,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 
 				_ = sendText(ctx, "EOF")
-			}(transferCtx, offset)
+			}(transferCtx, reqOffset)
 		}
 	})
 
