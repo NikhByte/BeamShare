@@ -36,6 +36,7 @@ var (
 	liveFinished         bool
 	relayURL             string
 	receiverURL          string
+	keyFlag              string
 	liveBufferSize       int = 10 * 1024 * 1024 // 10MB
 	parsedTurnServers    []string
 	parsedTurnUsername   string
@@ -230,6 +231,15 @@ func parseFlags(args []string) ([]string, []webrtc.ICEServer, time.Duration) {
 				}
 				i++
 			}
+		} else if strings.HasPrefix(arg, "--key=") {
+			keyFlag = strings.TrimPrefix(arg, "--key=")
+		} else if arg == "--key" || arg == "-k" {
+			if i+1 < len(args) {
+				keyFlag = args[i+1]
+				i++
+			}
+		} else if strings.HasPrefix(arg, "-k=") {
+			keyFlag = strings.TrimPrefix(arg, "-k=")
 		} else {
 			cleanArgs = append(cleanArgs, arg)
 		}
@@ -604,7 +614,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
 							go func(ctx context.Context, reqOffset int64) {
 								defer isStreaming.Store(false)
-
 								fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
 								file, err := os.Open(filePath)
 								if err != nil {
@@ -673,7 +682,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									}
 								}
 
-								buffer := make([]byte, 64*1024) // 64KB chunk size
+								buffer := make([]byte, 32*1024) // 32KB chunk size
 								totalSent := reqOffset
 								start := time.Now()
 
@@ -684,13 +693,12 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									default:
 									}
 
-									if !pauseCtrl.WaitIfPaused() {
-										return
-									}
-
 									// Backpressure check: wait if buffered amount > 1MB
 									if dc.BufferedAmount() > 1024*1024 {
 										if errWait := waitForBufferLow(512 * 1024); errWait != nil {
+											if ctx.Err() != nil {
+												return
+											}
 											fmt.Printf("\n  Error waiting for buffer drain: %v\n", errWait)
 											return
 										}
@@ -731,15 +739,16 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 								// Wait for buffer to clear before sending EOF
 								if dc.BufferedAmount() > 0 {
 									if errWait := waitForBufferLow(0); errWait != nil {
+										if ctx.Err() != nil {
+											return
+										}
 										fmt.Printf("\n  Error waiting for buffer drain: %v\n", errWait)
 										return
 									}
 								}
 
-								select {
-								case <-ctx.Done():
+								if ctx.Err() != nil {
 									return
-								default:
 								}
 
 								dc.SendText("EOF")
@@ -925,7 +934,11 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		} else {
 			qrURL = localURL
 			if session != nil {
-				qrURL += fmt.Sprintf("/?mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				if strings.Contains(qrURL, "?") {
+					qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				} else {
+					qrURL += fmt.Sprintf("/?mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				}
 				if len(parsedTurnServers) > 0 {
 					qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
 					if parsedTurnUsername != "" {
@@ -1045,21 +1058,6 @@ func extractKeyFromURL(u *url.URL) string {
 	return ""
 }
 
-func decodeBase64Key(k string) ([]byte, error) {
-	if b, err := base64.URLEncoding.DecodeString(k); err == nil {
-		return b, nil
-	}
-	if b, err := base64.RawURLEncoding.DecodeString(k); err == nil {
-		return b, nil
-	}
-	if b, err := base64.StdEncoding.DecodeString(k); err == nil {
-		return b, nil
-	}
-	if b, err := base64.RawStdEncoding.DecodeString(k); err == nil {
-		return b, nil
-	}
-	return nil, fmt.Errorf("failed to decode base64 key")
-}
 func runReceive(code string) {
 	err := downloadFile(code)
 	if err != nil {
@@ -1068,7 +1066,51 @@ func runReceive(code string) {
 	}
 }
 
-func downloadFile(code string) error {
+func decodeBase64Key(kStr string) ([]byte, error) {
+	kStr = strings.TrimSpace(kStr)
+	if strings.HasPrefix(kStr, "k=") {
+		kStr = kStr[2:]
+	}
+	if strings.HasPrefix(kStr, "k%3D") || strings.HasPrefix(kStr, "k%3d") {
+		kStr = kStr[4:]
+	}
+	if unescaped, err := url.QueryUnescape(kStr); err == nil {
+		kStr = unescaped
+	}
+	kStr = strings.TrimPrefix(kStr, "k=")
+	kStr = strings.TrimSpace(kStr)
+	if kStr == "" {
+		return nil, fmt.Errorf("empty key")
+	}
+
+	encodings := []*base64.Encoding{
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+	}
+	var keyBytes []byte
+	var err error
+	for _, enc := range encodings {
+		keyBytes, err = enc.DecodeString(kStr)
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid base64 key encoding: %w", err)
+	}
+	if len(keyBytes) != 32 {
+		return nil, fmt.Errorf("invalid encryption key length: expected 32 bytes, got %d", len(keyBytes))
+	}
+	return keyBytes, nil
+}
+
+func decodeKey(k string) ([]byte, error) {
+	return decodeBase64Key(k)
+}
+
+func downloadFile(code string, keyOverride ...string) error {
 	if !strings.HasPrefix(code, "http://") && !strings.HasPrefix(code, "https://") {
 		code = "http://" + code
 	}
@@ -1085,16 +1127,25 @@ func downloadFile(code string) error {
 
 	s := u.Query().Get("s")
 	k := extractKeyFromURL(u)
+	if k == "" {
+		k = u.Query().Get("k")
+		if strings.HasPrefix(k, "k=") {
+			k = k[2:]
+		}
+	}
+	if k == "" && len(keyOverride) > 0 && keyOverride[0] != "" {
+		k = keyOverride[0]
+	}
 
 	var keyBytes []byte
 	if k != "" {
 		var err error
-		keyBytes, err = decodeBase64Key(k)
+		keyBytes, err = decodeKey(k)
 		if err != nil {
-			return fmt.Errorf("invalid key: %w", err)
+			return err
 		}
 		if len(keyBytes) != 32 {
-			return fmt.Errorf("invalid key length: key must be exactly 32 bytes, got %d bytes", len(keyBytes))
+			return fmt.Errorf("invalid encryption key length: expected 32 bytes, got %d", len(keyBytes))
 		}
 	}
 
@@ -1136,26 +1187,11 @@ func downloadFile(code string) error {
 	}
 
 	var r io.Reader = respDL.Body
-	if k != "" {
-		keyBytes, err := base64.URLEncoding.DecodeString(k)
-		if err != nil {
-			keyBytes, err = base64.StdEncoding.DecodeString(k)
-		}
-		if err != nil {
-			keyBytes, err = base64.RawURLEncoding.DecodeString(k)
-		}
-		if err != nil {
-			keyBytes, err = base64.RawStdEncoding.DecodeString(k)
-		}
-		if err != nil {
-			return fmt.Errorf("invalid decryption key encoding: %w", err)
-		}
-		if len(keyBytes) != 32 {
-			return fmt.Errorf("invalid decryption key length: expected 32 bytes, got %d", len(keyBytes))
-		}
-		r, err = relay.NewDecryptingReader(respDL.Body, keyBytes)
-		if err != nil {
-			return fmt.Errorf("failed to initialize decryptor: %w", err)
+	if len(keyBytes) == 32 {
+		var errDec error
+		r, errDec = relay.NewDecryptingReader(respDL.Body, keyBytes)
+		if errDec != nil {
+			return fmt.Errorf("failed to initialize decryptor: %w", errDec)
 		}
 		fmt.Printf("  %s\n", greenStr("End-to-End Encryption Enabled"))
 	}
