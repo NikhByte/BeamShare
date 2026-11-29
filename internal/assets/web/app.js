@@ -500,27 +500,6 @@ function renderQRElements(url, canvasId, imgId) {
   return canvasRendered || imageRendered;
 }
 
-function getBackendURL() {
-  const params = new URLSearchParams(window.location.search);
-  let backend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-  if (!backend) {
-    backend = window.location.origin;
-    if (backend.includes('vercel.app') || backend.startsWith('file://')) {
-      backend = 'https://beamshare.onrender.com';
-    }
-  }
-  if (backend) {
-    const qIdx = backend.indexOf('?');
-    if (qIdx !== -1) backend = backend.substring(0, qIdx);
-    const hIdx = backend.indexOf('#');
-    if (hIdx !== -1) backend = backend.substring(0, hIdx);
-    if (backend.endsWith('/')) {
-      backend = backend.slice(0, -1);
-    }
-  }
-  return backend;
-}
-
 function cleanTokenParam(tok) {
   if (!tok) return '';
   if (tok.includes('/')) {
@@ -537,13 +516,54 @@ function cleanTokenParam(tok) {
 
 function getSessionToken() {
   const params = new URLSearchParams(window.location.search);
-  const tok = params.get('token') || params.get('t') || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || '';
+  const activeBackend = window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || '';
+  if (activeBackend && activeBackend.includes('?')) {
+    try {
+      const bParams = new URLSearchParams(activeBackend.split('?')[1]);
+      const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
+      if (bTok) return cleanTokenParam(bTok);
+    } catch (e) {}
+  }
+  let tok = params.get('token') || params.get('t') || '';
+  if (!tok) {
+    const rawLocal = params.get('local') || '';
+    if (rawLocal && rawLocal.includes('?')) {
+      try {
+        const localParams = new URLSearchParams(rawLocal.split('?')[1]);
+        tok = localParams.get('token') || localParams.get('t') || localParams.get('s') || '';
+      } catch (e) {}
+    }
+  }
+  if (!tok) {
+    tok = window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || '';
+  }
   return cleanTokenParam(tok);
+}
+
+function getBackendURL() {
+  const params = new URLSearchParams(window.location.search);
+  let backend = window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
+  if (!backend) {
+    backend = window.location.origin;
+    if (backend.includes('vercel.app') || backend.startsWith('file://')) {
+      backend = 'https://beamshare.onrender.com';
+    }
+  }
+  if (backend) {
+    const hIdx = backend.indexOf('#');
+    if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    const qIdx = backend.indexOf('?');
+    if (qIdx !== -1) backend = backend.substring(0, qIdx);
+    if (backend.endsWith('/')) {
+      backend = backend.slice(0, -1);
+    }
+  }
+  return backend;
 }
 
 function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
-  let rawBackend = customBackend || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let rawBackend = customBackend || window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   let backend = customBackend || getBackendURL();
   let s = cleanTokenParam(params.get('s') || '');
   let token = getSessionToken();
@@ -574,6 +594,7 @@ function apiPath(path, customBackend) {
       cleanBackend = cleanBackend.slice(0, -1);
     }
   }
+
   let fullPath = path;
   let queryParts = [];
   if (s && !fullPath.includes('s=')) {
@@ -2830,18 +2851,22 @@ async function startHTTPDownload() {
     const res = await fetch(apiPath('/api/download'), { headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
-    const reader = res.body.getReader();
-    let received = initialOffset;
-    let encBuffer = new Uint8Array(0);
     let decryptionKey = null;
     try {
       decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-    } catch (e) {
-      console.warn("Failed to import decryption key", e);
+    } catch(e) {
+      console.error("Failed to import decryption key", e);
+      showError("Decryption key error: " + e.message);
+      return;
     }
+
+    const reader = res.body.getReader();
+    let received = initialOffset;
+    let encBuffer = new Uint8Array(0);
 
     while (true) {
       const { done, value } = await reader.read();
+      if (done) break;
 
       if (value && value.length > 0) {
         if (decryptionKey) {
@@ -3596,7 +3621,7 @@ function renderFileCard(meta) {
 
 function triggerSave(blob, name) {
   const url = URL.createObjectURL(blob);
-  const a   = Object.assign(document.createElement('a'), { href: url, download: name, target: '_blank', rel: 'noopener' });
+  const a   = Object.assign(document.createElement('a'), { href: url, download: name });
   document.body.appendChild(a);
   a.click();
   setTimeout(() => {
@@ -4651,6 +4676,7 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    init,
     waitForBufferedAmountLow,
     waitForDataChannelBuffer,
     waitForInitialICECandidate,

@@ -874,6 +874,7 @@ describe('Gaze Web Sender Test Suite', () => {
       if (url.includes('/poll')) return { ok: false, status: 404 };
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
+    global.fetch = window.fetch;
 
     await app.startSenderSharing();
 
