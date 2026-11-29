@@ -246,7 +246,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				senderDone = doneCh
 				senderMu.Unlock()
 
-				go func(ctx context.Context, offset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
+				go func(ctx context.Context, reqOffset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
 					defer close(done)
 					if waitPrev != nil {
 						<-waitPrev
@@ -260,8 +260,8 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 					defer file.Close()
 
-					if offset > 0 {
-						_, err = file.Seek(offset, io.SeekStart)
+					if reqOffset > 0 {
+						_, err = file.Seek(reqOffset, io.SeekStart)
 						if err != nil {
 							return
 						}
@@ -286,7 +286,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					})
 
 					buffer := make([]byte, 32*1024)
-					totalSent := offset
+					totalSent := reqOffset
 
 					for {
 						select {
