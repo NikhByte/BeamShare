@@ -37,8 +37,6 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	token := srv.Token()
-
 	// Prepare test file
 	fileSize := 1024 * 1024 // 1MB
 	testPayload := make([]byte, fileSize)
@@ -60,7 +58,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	err = writer.Close()
 	require.NoError(t, err)
 
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+token, body)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+srv.SessionToken(), body)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
@@ -77,7 +75,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	assert.Equal(t, "ok", uploadResp["status"])
 
 	// Download file
-	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
+	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+srv.SessionToken(), nil)
 	require.NoError(t, err)
 
 	downloadResp, err := http.DefaultClient.Do(downloadReq)
@@ -650,7 +648,7 @@ func TestEndToEndLiveStdinPipeStreaming(t *testing.T) {
 	srv.WriteLive([]byte("line 1\nline 2\n"))
 
 	// Connect SSE client
-	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?token="+srv.Token(), nil)
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?s="+srv.SessionToken(), nil)
 	require.NoError(t, err)
 
 	resp, err := http.DefaultClient.Do(req)
