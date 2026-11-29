@@ -501,8 +501,10 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				}()
 			}
 
-			// Register /api/signal/* routes on the server's mux.
-			session.RegisterHandlers(srv.Mux())
+			// Register /api/signal/* routes on the server's mux wrapped with auth middleware.
+			signalMux := http.NewServeMux()
+			session.RegisterHandlers(signalMux)
+			srv.Mux().Handle("/api/signal/", srv.AuthMiddleware(signalMux))
 
 			session.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 				if state == webrtc.ICEConnectionStateFailed {
@@ -516,6 +518,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				var (
 					streamMu     sync.Mutex
 					streamCancel context.CancelFunc
+					streamDone   chan struct{}
 				)
 
 				dc.OnClose(func() {
@@ -595,9 +598,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 							if isLive {
 								return
 							}
-							if !isStreaming.CompareAndSwap(false, true) {
-								return
-							}
 							parts := strings.SplitN(dataStr, ":", 2)
 							var offset int64
 							if len(parts) == 2 {
@@ -607,12 +607,24 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 							if streamCancel != nil {
 								streamCancel()
 							}
+							prevDone := streamDone
+							done := make(chan struct{})
+							streamDone = done
 							var streamCtx context.Context
 							streamCtx, streamCancel = context.WithCancel(mainCtx)
 							streamMu.Unlock()
 
 							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
-							go func(ctx context.Context, reqOffset int64) {
+							go func(ctx context.Context, reqOffset int64, waitCh <-chan struct{}, doneCh chan<- struct{}) {
+								defer close(doneCh)
+								if waitCh != nil {
+									select {
+									case <-waitCh:
+									case <-ctx.Done():
+										return
+									}
+								}
+								isStreaming.Store(true)
 								defer isStreaming.Store(false)
 								fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
 								file, err := os.Open(filePath)
@@ -760,7 +772,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									elapsed.Seconds(),
 									ui.FormatSpeed(sentInSession, elapsed),
 								)
-							}(streamCtx, offset)
+							}(streamCtx, offset, prevDone, done)
 						}
 					} else {
 						if uploadFile != nil {
@@ -885,7 +897,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		fmt.Printf("    %s    (global relay)\n", relayDisplayURL)
 	} else if receiverURL != "" {
 		baseHost := strings.TrimRight(receiverURL, "/")
-		localDisplayURL := fmt.Sprintf("%s/?backend=%s", baseHost, url.QueryEscape(localURL))
+		localDisplayURL := fmt.Sprintf("%s/?backend=%s&s=%s", baseHost, url.QueryEscape(localURL), srv.Token())
 		fmt.Printf("    %s    (custom receiver)\n", localDisplayURL)
 	}
 
@@ -918,7 +930,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	} else {
 		if receiverURL != "" {
 			baseHost := strings.TrimRight(receiverURL, "/")
-			qrURL = fmt.Sprintf("%s/?backend=%s", baseHost, url.QueryEscape(localURL))
+			qrURL = fmt.Sprintf("%s/?backend=%s&s=%s", baseHost, url.QueryEscape(localURL), srv.Token())
 			if session != nil {
 				qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
 				if len(parsedTurnServers) > 0 {
@@ -934,7 +946,11 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		} else {
 			qrURL = localURL
 			if session != nil {
-				qrURL += fmt.Sprintf("/?mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				if strings.Contains(qrURL, "?") {
+					qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				} else {
+					qrURL += fmt.Sprintf("/?mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				}
 				if len(parsedTurnServers) > 0 {
 					qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
 					if parsedTurnUsername != "" {
@@ -1063,6 +1079,22 @@ func runReceive(code string) {
 }
 
 func decodeBase64Key(kStr string) ([]byte, error) {
+	kStr = strings.TrimSpace(kStr)
+	if strings.HasPrefix(kStr, "k=") {
+		kStr = kStr[2:]
+	}
+	if strings.HasPrefix(kStr, "k%3D") || strings.HasPrefix(kStr, "k%3d") {
+		kStr = kStr[4:]
+	}
+	if unescaped, err := url.QueryUnescape(kStr); err == nil {
+		kStr = unescaped
+	}
+	kStr = strings.TrimPrefix(kStr, "k=")
+	kStr = strings.TrimSpace(kStr)
+	if kStr == "" {
+		return nil, fmt.Errorf("empty key")
+	}
+
 	encodings := []*base64.Encoding{
 		base64.URLEncoding,
 		base64.RawURLEncoding,
@@ -1086,7 +1118,11 @@ func decodeBase64Key(kStr string) ([]byte, error) {
 	return keyBytes, nil
 }
 
-func downloadFile(code string) error {
+func decodeKey(k string) ([]byte, error) {
+	return decodeBase64Key(k)
+}
+
+func downloadFile(code string, keyOverride ...string) error {
 	if !strings.HasPrefix(code, "http://") && !strings.HasPrefix(code, "https://") {
 		code = "http://" + code
 	}
@@ -1103,13 +1139,22 @@ func downloadFile(code string) error {
 
 	s := u.Query().Get("s")
 	k := extractKeyFromURL(u)
+	if k == "" {
+		k = u.Query().Get("k")
+		if strings.HasPrefix(k, "k=") {
+			k = k[2:]
+		}
+	}
+	if k == "" && len(keyOverride) > 0 && keyOverride[0] != "" {
+		k = keyOverride[0]
+	}
 
 	var keyBytes []byte
 	if k != "" {
 		var err error
-		keyBytes, err = decodeBase64Key(k)
+		keyBytes, err = decodeKey(k)
 		if err != nil {
-			return fmt.Errorf("invalid base64 key encoding: %w", err)
+			return err
 		}
 		if len(keyBytes) != 32 {
 			return fmt.Errorf("invalid encryption key length: expected 32 bytes, got %d", len(keyBytes))

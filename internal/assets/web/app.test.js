@@ -118,12 +118,7 @@ describe('Gaze Web Receiver Test Suite', () => {
       window.HTMLCanvasElement.prototype.toDataURL = () => 'data:image/png;base64,mock';
     }
 
-    let QRious;
-    try {
-      QRious = require('./qrious.min.js');
-    } catch (e) {
-      QRious = class {};
-    }
+    const QRious = require('./qrious.min.js');
     global.QRious = QRious;
     window.QRious = QRious;
 
@@ -143,10 +138,9 @@ describe('Gaze Web Receiver Test Suite', () => {
     global.btoa = (str) => Buffer.from(str, 'binary').toString('base64');
     window.atob = global.atob;
     window.btoa = global.btoa;
-    if (typeof global.MessageChannel !== 'undefined') {
-      window.MessageChannel = global.MessageChannel;
-    }
     window.showSaveFilePicker = async () => {}; // mock showSaveFilePicker
+    window.QRious = QRious;
+    global.QRious = QRious;
     if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
         fillRect: () => {}, clearRect: () => {}, getImageData: () => ({ data: [] }), putImageData: () => {},
@@ -158,7 +152,15 @@ describe('Gaze Web Receiver Test Suite', () => {
     }
     global.pako = pako;
     window.pako = pako;
+    window.crypto = webcrypto;
+    global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
+
+    global.fetch = async () => ({
+      ok: true,
+      json: async () => ({ name: 'test.txt', size: 100, mime: 'text/plain' })
+    });
+    window.fetch = global.fetch;
 
     // Load qrcode.min.js and app.js
     delete require.cache[require.resolve('./qrcode.min.js')];
@@ -752,6 +754,7 @@ describe('Gaze Web Sender Test Suite', () => {
   let dom;
   let window;
   let document;
+  let app;
   let fetchedURLs = [];
 
   beforeEach(() => {
@@ -829,7 +832,6 @@ describe('Gaze Web Sender Test Suite', () => {
     }
 
     global.fetch = async (url) => {
-      fetchedURLs.push(url.toString());
       if (url.includes('/poll')) {
           return { ok: false, status: 404 };
       }
@@ -865,18 +867,19 @@ describe('Gaze Web Sender Test Suite', () => {
   });
 
   test('startSenderSharing generates AES-GCM key and appends #k fragment with client-side QR generation', async () => {
+    app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
     window.fetch = async (url) => {
       externalRequests.push(url.toString());
-      return { ok: true, json: async () => ({}) };
+      return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
 
     await app.startSenderSharing();
 
     const urlInput = document.getElementById('send-url-input');
-    const fullUrl = urlInput.value || "http://localhost/";
-    const hash = new URL(fullUrl).hash;
+    const shareURL = urlInput.value || "http://localhost/";
+    const hash = new URL(shareURL).hash;
 
     assert.equal(hash.startsWith('#k='), true);
 
@@ -938,6 +941,27 @@ describe('Gaze Web Sender Test Suite', () => {
     // Verify QR code was rendered on send-qr-canvas
     const canvas = document.getElementById('send-qr-canvas');
     assert.notEqual(canvas, null);
+  });
+
+  test('startSenderSharing generates local QR code with full URL and #k fragment on canvas without external API calls', async () => {
+    let externalCallMade = false;
+    const origFetch = global.fetch;
+    global.fetch = async (url, opts) => {
+      if (typeof url === 'string' && (url.includes('qrserver.com') || url.includes('/api/qr'))) {
+        externalCallMade = true;
+      }
+      return origFetch(url, opts);
+    };
+
+    await app.startSenderSharing();
+
+    assert.equal(externalCallMade, false, 'No external QR API requests should be made');
+
+    const sendCanvas = document.getElementById('send-qr-canvas');
+    assert.notEqual(sendCanvas, null);
+
+    const urlInput = document.getElementById('send-url-input');
+    assert.ok(urlInput.value.includes('#k='));
   });
 
   test('completed upload displays a visible QR instead of leaving it in the hidden fallback image', () => {
@@ -1210,7 +1234,7 @@ describe('WebRTC Buffer Backpressure Suite', () => {
 
     await assert.rejects(
       async () => await waitPromise,
-      { message: 'Data channel is no longer open' }
+      { message: /closed or closing/i }
     );
 
     assert.equal(dc.getListenerCount('bufferedamountlow'), 0);
@@ -1242,6 +1266,7 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     global.URLSearchParams = window.URLSearchParams;
     global.TextDecoder = require('util').TextDecoder;
     global.FileReader = window.FileReader;
+    global.localStorage = window.localStorage;
 
     window.__BEAM_TEST_ENV__ = true;
 
@@ -1385,4 +1410,3 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     assert.equal(sent[3], 'EOF');
   });
 });
-

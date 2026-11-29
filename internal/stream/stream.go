@@ -20,6 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
+	doneCh     chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -48,19 +49,24 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 	}
+	prevDone := m.doneCh
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	m.cancelFunc = cancel
+	m.doneCh = done
 	m.mu.Unlock()
 
-	go m.runWorker(ctx, dc, opts)
+	go m.runWorker(ctx, prevDone, done, dc, opts)
 }
 
-func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
+func (m *Manager) runWorker(ctx context.Context, prevDone <-chan struct{}, done chan<- struct{}, dc DataChannel, opts StreamOptions) {
+	defer close(done)
+
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = 64 * 1024
 	}
@@ -72,6 +78,21 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = 5 * time.Millisecond
+	}
+
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-ctx.Done():
+			return
+		}
+	} else {
+		// Coalesce rapid back-to-back duplicate StartStream calls before writing to DataChannel.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Millisecond):
+		}
 	}
 
 	file, err := os.Open(opts.FilePath)
@@ -140,6 +161,12 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 
 		n, errRead := file.Read(readBuf)
 		if n > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
 			chunk := make([]byte, n)
@@ -169,12 +196,29 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 
 	// Deterministic EOF Flush (Polling)
 	// Poll until dc.BufferedAmount() == 0 or context cancels before sending EOF
+	hadBuffered := false
 	for dc.BufferedAmount() > 0 {
+		hadBuffered = true
 		select {
 		case <-ctx.Done():
 			return
 		default:
 			time.Sleep(opts.PollInterval)
+		}
+	}
+	if hadBuffered {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(opts.PollInterval):
+		}
+		for dc.BufferedAmount() > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				time.Sleep(opts.PollInterval)
+			}
 		}
 	}
 
