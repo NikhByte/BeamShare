@@ -43,6 +43,48 @@ var (
 	parsedTurnCredential string
 )
 
+type pauseController struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	paused bool
+	closed bool
+}
+
+func newPauseController() *pauseController {
+	pc := &pauseController{}
+	pc.cond = sync.NewCond(&pc.mu)
+	return pc
+}
+
+func (pc *pauseController) Pause() {
+	pc.mu.Lock()
+	pc.paused = true
+	pc.mu.Unlock()
+}
+
+func (pc *pauseController) Resume() {
+	pc.mu.Lock()
+	pc.paused = false
+	pc.cond.Broadcast()
+	pc.mu.Unlock()
+}
+
+func (pc *pauseController) Close() {
+	pc.mu.Lock()
+	pc.closed = true
+	pc.cond.Broadcast()
+	pc.mu.Unlock()
+}
+
+func (pc *pauseController) WaitIfPaused() bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	for pc.paused && !pc.closed {
+		pc.cond.Wait()
+	}
+	return !pc.closed
+}
+
 // DataChannelStreamer defines the WebRTC DataChannel operations required for P2P file streaming.
 type DataChannelStreamer interface {
 	Send(data []byte) error
@@ -62,7 +104,12 @@ func getDCStreamSem(dc DataChannelStreamer) chan struct{} {
 	return actual.(chan struct{})
 }
 
-func streamFileP2P(ctx context.Context, dc DataChannelStreamer, filePath string, fileName string, fileSize int64, offset int64) {
+func streamFileP2P(ctx context.Context, dc DataChannelStreamer, filePath string, fileName string, fileSize int64, offset int64, pausers ...pauser) {
+	var pauseCtrl pauser
+	if len(pausers) > 0 {
+		pauseCtrl = pausers[0]
+	}
+
 	if sem := getDCStreamSem(dc); sem != nil {
 		select {
 		case sem <- struct{}{}:
@@ -127,6 +174,12 @@ func streamFileP2P(ctx context.Context, dc DataChannelStreamer, filePath string,
 		default:
 		}
 
+		if pauseCtrl != nil {
+			if !pauseCtrl.WaitIfPaused() {
+				return
+			}
+		}
+
 		// Backpressure check: wait if buffered amount > 1MB
 		if dc.BufferedAmount() > 1024*1024 {
 			ticker := time.NewTicker(10 * time.Millisecond)
@@ -140,6 +193,12 @@ func streamFileP2P(ctx context.Context, dc DataChannelStreamer, filePath string,
 				}
 			}
 			ticker.Stop()
+		}
+
+		if pauseCtrl != nil {
+			if !pauseCtrl.WaitIfPaused() {
+				return
+			}
 		}
 
 		select {
@@ -404,6 +463,153 @@ func parseFlags(args []string) ([]string, []webrtc.ICEServer, time.Duration) {
 	return cleanArgs, iceServers, discoveryTimeout
 }
 
+type dataChannelWriter interface {
+	Send(data []byte) error
+	SendText(text string) error
+	BufferedAmount() uint64
+	SetBufferedAmountLowThreshold(th uint64)
+	OnBufferedAmountLow(f func())
+}
+
+type pauser interface {
+	WaitIfPaused() bool
+}
+
+func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName string, fileSize, offset int64, pausers ...pauser) error {
+	var pauseCtrl pauser
+	if len(pausers) > 0 {
+		pauseCtrl = pausers[0]
+	}
+
+	fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
+	file, err := os.Open(filePath)
+	if err != nil {
+		fmt.Printf("  Error opening file: %v\n", err)
+		return err
+	}
+	defer file.Close()
+
+	if offset > 0 {
+		_, err = file.Seek(offset, io.SeekStart)
+		if err != nil {
+			fmt.Printf("  Error seeking file: %v\n", err)
+			return err
+		}
+	}
+
+	// Send META header
+	metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
+	if errSend := dc.SendText(metaHeader); errSend != nil {
+		fmt.Printf("  Error sending meta header: %v\n", errSend)
+		return errSend
+	}
+
+	bufferedAmountLowChan := make(chan struct{}, 1)
+	dc.SetBufferedAmountLowThreshold(512 * 1024)
+	dc.OnBufferedAmountLow(func() {
+		select {
+		case bufferedAmountLowChan <- struct{}{}:
+		default:
+		}
+	})
+
+	readBuf := make([]byte, 64*1024) // 64KB chunk size
+	totalSent := offset
+	start := time.Now()
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if pauseCtrl != nil {
+			if !pauseCtrl.WaitIfPaused() {
+				return nil
+			}
+		}
+
+		// Backpressure check: pause if buffered amount > 1MB until it drains below 512KB
+		if dc.BufferedAmount() > 1024*1024 {
+			for dc.BufferedAmount() > 512*1024 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-bufferedAmountLowChan:
+				case <-time.After(25 * time.Millisecond):
+				}
+			}
+		}
+
+		if pauseCtrl != nil {
+			if !pauseCtrl.WaitIfPaused() {
+				return nil
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		n, readErr := file.Read(readBuf)
+		if n > 0 {
+			// Allocate an independent byte slice copy for async packet send
+			chunk := make([]byte, n)
+			copy(chunk, readBuf[:n])
+
+			errSend := dc.Send(chunk)
+			if errSend != nil {
+				fmt.Printf("\n  Error sending chunk: %v\n", errSend)
+				return errSend
+			}
+			totalSent += int64(n)
+			fmt.Printf("\r  📤 Sending P2P: %s (%s/%s)",
+				ui.FormatPercentage(totalSent, fileSize),
+				ui.FormatBytes(totalSent),
+				ui.FormatBytes(fileSize),
+			)
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	_ = file.Close()
+
+	// Safe EOF flush: wait for buffer to clear before sending EOF
+	dc.SetBufferedAmountLowThreshold(0)
+	if dc.BufferedAmount() > 0 {
+		flushCtx, flushCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer flushCancel()
+
+		for dc.BufferedAmount() > 0 {
+			select {
+			case <-flushCtx.Done():
+				goto SendEOF
+			case <-bufferedAmountLowChan:
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+
+SendEOF:
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if errSend := dc.SendText("EOF"); errSend != nil {
+		fmt.Printf("\n  Error sending EOF: %v\n", errSend)
+		return errSend
+	}
+
+	elapsed := time.Since(start)
+	sentInSession := totalSent - offset
+	fmt.Printf("\n  ✅ P2P Transfer Complete! Sent %s in %.1fs (avg %s)\n",
+		ui.FormatBytes(sentInSession),
+		elapsed.Seconds(),
+		ui.FormatSpeed(sentInSession, elapsed),
+	)
+	return nil
+}
+
 func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout time.Duration) {
 	var isLive bool
 	var fileName string
@@ -637,6 +843,8 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 			// Hook up data channel handler
 			session.OnOpen = func(dc *webrtc.DataChannel) {
+				pauseCtrl := newPauseController()
+
 				// Upload state variables for incoming files from receiver
 				var (
 					uploadFile *os.File
@@ -647,12 +855,13 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				)
 
 				var (
-					streamCtx    context.Context
 					streamCancel context.CancelFunc
+					streamDone   chan struct{}
 					streamMu     sync.Mutex
 				)
 
 				dc.OnClose(func() {
+					pauseCtrl.Close()
 					streamMu.Lock()
 					if streamCancel != nil {
 						streamCancel()
@@ -664,7 +873,11 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 					if msg.IsString {
 						dataStr := string(msg.Data)
-						if strings.HasPrefix(dataStr, "UPLOAD_META:") {
+						if dataStr == "PAUSE" {
+							pauseCtrl.Pause()
+						} else if dataStr == "RESUME" {
+							pauseCtrl.Resume()
+						} else if strings.HasPrefix(dataStr, "UPLOAD_META:") {
 							parts := strings.SplitN(dataStr, ":", 3)
 							if len(parts) == 3 {
 								name := parts[1]
@@ -709,15 +922,31 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 							}
 
 							streamMu.Lock()
-							if streamCancel != nil {
-								streamCancel()
-							}
-							streamCtx, streamCancel = context.WithCancel(mainCtx)
-							currentCtx := streamCtx
+							prevCancel := streamCancel
+							prevDone := streamDone
+							ctx, cancel := context.WithCancel(mainCtx)
+							done := make(chan struct{})
+							streamCancel = cancel
+							streamDone = done
 							streamMu.Unlock()
 
-							// File sender goroutine (Direct-to-Disk + Backpressure)
-							go streamFileP2P(currentCtx, dc, filePath, fileName, fileSize, offset)
+							if prevCancel != nil {
+								prevCancel()
+								pauseCtrl.Resume()
+							}
+
+							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
+							go func(ctx context.Context, reqOffset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
+								defer close(done)
+								defer cancel()
+								if waitPrev != nil {
+									<-waitPrev
+								}
+								if ctx.Err() != nil {
+									return
+								}
+								streamFileP2P(ctx, dc, filePath, fileName, fileSize, reqOffset, pauseCtrl)
+							}(ctx, offset, prevDone, done)
 						}
 					} else {
 						if uploadFile != nil {
