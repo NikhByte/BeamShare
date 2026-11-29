@@ -203,6 +203,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 		var (
 			senderCancel context.CancelFunc
+			senderDone   chan struct{}
 			senderMu     sync.Mutex
 		)
 
@@ -231,11 +232,22 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				if senderCancel != nil {
 					senderCancel()
 				}
+				oldDone := senderDone
 				var ctx context.Context
 				ctx, senderCancel = context.WithCancel(mainCtx)
+				done := make(chan struct{})
+				senderDone = done
 				senderMu.Unlock()
 
 				go func(ctx context.Context) {
+					defer close(done)
+					if oldDone != nil {
+						select {
+						case <-oldDone:
+						case <-ctx.Done():
+							return
+						}
+					}
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
