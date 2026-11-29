@@ -136,13 +136,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
 
-      // Wait for service worker activation before clicking download trigger
-      await page.evaluate(async () => {
-        if ('serviceWorker' in navigator) {
-          await navigator.serviceWorker.ready;
-        }
-      });
-      await expect(page.locator('[data-sw-ready="true"]')).toBeVisible({ timeout: 15000 }).catch(() => {});
+      await waitForServiceWorkerReady(page);
 
       await page.screenshot({ path: '/tmp/transfer-matrix-sw-ready.png' });
 
@@ -197,13 +191,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
 
-      // Wait for service worker activation before clicking download trigger
-      await page.evaluate(async () => {
-        if ('serviceWorker' in navigator) {
-          await navigator.serviceWorker.ready;
-        }
-      });
-      await expect(page.locator('[data-sw-ready="true"]')).toBeVisible({ timeout: 15000 }).catch(() => {});
+      await waitForServiceWorkerReady(page);
 
       const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
 
@@ -239,7 +227,9 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // Abort WebRTC signaling API requests to simulate WebRTC connection failure
       await page.route('**/api/signal/**', (route) => route.abort());
 
-      const fallbackURL = `${parsed.localURL}/?mode=webrtc`;
+      const fallbackUrlObj = new URL(parsed.localURL);
+      fallbackUrlObj.searchParams.set('mode', 'webrtc');
+      const fallbackURL = fallbackUrlObj.toString();
 
       await page.goto(fallbackURL);
 
@@ -247,15 +237,10 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
 
+      // Unregister route interceptor after WebRTC failure fallback completes
       await page.unroute('**/api/signal/**');
 
-      // Wait for service worker activation before clicking download trigger
-      await page.evaluate(async () => {
-        if ('serviceWorker' in navigator) {
-          await navigator.serviceWorker.ready;
-        }
-      });
-      await expect(page.locator('[data-sw-ready="true"]')).toBeVisible({ timeout: 15000 }).catch(() => {});
+      await waitForServiceWorkerReady(page);
 
       const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
 
