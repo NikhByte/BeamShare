@@ -504,8 +504,10 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				}()
 			}
 
-			// Register /api/signal/* routes on the server's mux.
-			session.RegisterHandlers(srv.Mux())
+			// Register /api/signal/* routes on the server's mux wrapped with auth middleware.
+			signalMux := http.NewServeMux()
+			session.RegisterHandlers(signalMux)
+			srv.Mux().Handle("/api/signal/", srv.AuthMiddleware(signalMux))
 
 			session.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 				if state == webrtc.ICEConnectionStateFailed {

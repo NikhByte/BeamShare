@@ -509,8 +509,14 @@ function getBackendURL() {
       backend = 'https://beamshare.onrender.com';
     }
   }
-  if (backend && backend.endsWith('/')) {
-    backend = backend.slice(0, -1);
+  if (backend) {
+    const qIdx = backend.indexOf('?');
+    if (qIdx !== -1) backend = backend.substring(0, qIdx);
+    const hIdx = backend.indexOf('#');
+    if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    if (backend.endsWith('/')) {
+      backend = backend.slice(0, -1);
+    }
   }
   return backend;
 }
@@ -535,25 +541,38 @@ function getSessionToken() {
   return cleanTokenParam(tok);
 }
 
-function apiPath(path) {
-  let backend = getBackendURL();
+function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
+  let rawBackend = customBackend || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let backend = customBackend || getBackendURL();
   let s = cleanTokenParam(params.get('s') || '');
   let token = getSessionToken();
-  let cleanBackend = backend;
-  if (backend && backend.includes('?')) {
-    const [bBase, bQuery] = backend.split('?');
-    cleanBackend = bBase;
-    const bParams = new URLSearchParams(bQuery);
-    if (!s && bParams.get('s')) {
-      s = cleanTokenParam(bParams.get('s'));
-    }
-    if (!token && (bParams.get('token') || bParams.get('t'))) {
-      token = cleanTokenParam(bParams.get('token') || bParams.get('t'));
+
+  if (rawBackend) {
+    const hIdx = rawBackend.indexOf('#');
+    if (hIdx !== -1) rawBackend = rawBackend.substring(0, hIdx);
+    if (rawBackend.includes('?')) {
+      const bQuery = rawBackend.split('?')[1];
+      const bParams = new URLSearchParams(bQuery);
+      if (bParams.get('s')) {
+        s = cleanTokenParam(bParams.get('s'));
+      }
+      if (bParams.get('token') || bParams.get('t')) {
+        token = cleanTokenParam(bParams.get('token') || bParams.get('t'));
+      }
     }
   }
-  if (cleanBackend && cleanBackend.endsWith('/')) {
-    cleanBackend = cleanBackend.slice(0, -1);
+
+  let cleanBackend = backend;
+  if (cleanBackend) {
+    const hIdx = cleanBackend.indexOf('#');
+    if (hIdx !== -1) cleanBackend = cleanBackend.substring(0, hIdx);
+    if (cleanBackend.includes('?')) {
+      cleanBackend = cleanBackend.split('?')[0];
+    }
+    if (cleanBackend.endsWith('/')) {
+      cleanBackend = cleanBackend.slice(0, -1);
+    }
   }
   let fullPath = path;
   let queryParts = [];
@@ -2621,29 +2640,7 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      const token = getSessionToken();
-      const sParam = cleanTokenParam(params.get('s') || '');
-      let metaURL;
-      if (localURL.includes('?')) {
-        const [bBase, bQuery] = localURL.split('?');
-        metaURL = `${bBase.replace(/\/$/, '')}/api/meta?${bQuery}`;
-        if (token && !bQuery.includes('token=')) {
-          metaURL += `&token=${encodeURIComponent(token)}`;
-        }
-      } else {
-        metaURL = `${localURL.replace(/\/$/, '')}/api/meta`;
-        const probeParams = [];
-        if (token) {
-          probeParams.push(`token=${encodeURIComponent(token)}`);
-        } else if (sParam) {
-          probeParams.push(`s=${encodeURIComponent(sParam)}`);
-        }
-        if (probeParams.length > 0) {
-          metaURL += `?${probeParams.join('&')}`;
-        }
-      }
-
-      const res = await fetch(metaURL, { signal: controller.signal });
+      const res = await fetch(apiPath('/api/meta', localURL), { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2836,6 +2833,12 @@ async function startHTTPDownload() {
     const reader = res.body.getReader();
     let received = initialOffset;
     let encBuffer = new Uint8Array(0);
+    let decryptionKey = null;
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (e) {
+      console.warn("Failed to import decryption key", e);
+    }
 
     while (true) {
       const { done, value } = await reader.read();
@@ -3343,7 +3346,6 @@ async function startWebRTC() {
         }
       });
 
-
       dc.onmessage = (e) => {
         try {
           if (typeof e.data === 'string') {
@@ -3385,58 +3387,6 @@ async function startWebRTC() {
           dc.close();
           reject(err);
         }
-
-        const chunk = new Uint8Array(e.data);
-        msgChain = msgChain.then(async () => {
-          if (isTerminated) return;
-
-          if (decryptionKey) {
-            let newBuffer = new Uint8Array(encBuffer.length + chunk.length);
-            newBuffer.set(encBuffer, 0);
-            newBuffer.set(chunk, encBuffer.length);
-            encBuffer = newBuffer;
-
-            while (encBuffer.length >= 4) {
-              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
-              const frameLen = dv.getUint32(0, false);
-              if (encBuffer.length >= 4 + frameLen) {
-                const frame = encBuffer.slice(4, 4 + frameLen);
-                encBuffer = encBuffer.slice(4 + frameLen);
-
-                if (frameLen < 12) {
-                  throw new Error("Invalid frame length: header smaller than nonce size");
-                }
-
-                const nonce = new Uint8Array(frame.subarray(0, 12));
-                const ciphertext = new Uint8Array(frame.subarray(12));
-
-                let decrypted;
-                try {
-                  decrypted = await crypto.subtle.decrypt(
-                    { name: "AES-GCM", iv: nonce },
-                    decryptionKey,
-                    ciphertext
-                  );
-                } catch (decryptErr) {
-                  throw new Error("Decryption failed: corrupted frame or invalid key");
-                }
-
-                const decValue = new Uint8Array(decrypted);
-                chunkQueue.enqueue(decValue);
-              } else {
-                break;
-              }
-            }
-          } else {
-            chunkQueue.enqueue(chunk);
-          }
-        }).catch((err) => {
-          if (isTerminated) return;
-          isTerminated = true;
-          showError(`Transfer failed: ${err.message}`);
-          try { dc.close(); } catch (closeErr) {}
-          reject(err);
-        });
       };
 
       dc.onerror = (e) => reject(new Error('data channel error: ' + e));
@@ -3457,11 +3407,10 @@ async function startWebRTC() {
  * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
+function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
   return new Promise((resolve, reject) => {
-    if (!dc) return resolve();
-    if (dc.readyState !== 'open') {
-      return reject(new Error("Data channel is no longer open"));
+    if (!dc || dc.readyState !== 'open') {
+      return reject(new Error("Data channel is closed or closing"));
     }
 
     try {
@@ -3499,9 +3448,9 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
     }
 
     intervalId = setInterval(() => {
-      if (dc.readyState !== 'open') {
+      if (!dc || dc.readyState !== 'open') {
         cleanup();
-        reject(new Error("Data channel is no longer open"));
+        reject(new Error("Data channel is closed or closing"));
         return;
       }
       if (dc.bufferedAmount <= targetThreshold) {
@@ -4277,8 +4226,8 @@ if (typeof window !== 'undefined') {
 }
 
 // ── Client-side QR Code Generator ─────────────────────────────────────────────
-const GF256_EXP = new Uint8Array(512);
-const GF256_LOG = new Uint8Array(256);
+var GF256_EXP = typeof GF256_EXP !== 'undefined' ? GF256_EXP : new Uint8Array(512);
+var GF256_LOG = typeof GF256_LOG !== 'undefined' ? GF256_LOG : new Uint8Array(256);
 (function initGF256() {
   let x = 1;
   for (let i = 0; i < 255; i++) {
@@ -4707,9 +4656,7 @@ if (typeof module !== 'undefined' && module.exports) {
     waitForInitialICECandidate,
     uploadFileP2P,
     sendWebRTCFile,
-    generateQRCodeSVG,
-    generateQRCodeDataURL,
-    generateClientQRCodeDataURL,
+
     SequentialChunkQueue,
     WebRTCStreamDecrypter,
     decompressOffer,
