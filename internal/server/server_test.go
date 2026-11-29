@@ -1182,7 +1182,6 @@ func TestConcurrentMetaDownloadAndUpload(t *testing.T) {
 	ts := httptest.NewServer(srv.Mux())
 	defer ts.Close()
 
-	token := srv.Token()
 	httpClient := &http.Client{
 		Timeout: 2 * time.Second,
 		Transport: &http.Transport{
@@ -1223,7 +1222,7 @@ func TestConcurrentMetaDownloadAndUpload(t *testing.T) {
 				case <-stopCh:
 					return
 				default:
-					resp, err := httpClient.Get(ts.URL + "/api/meta?s=" + token)
+					resp, err := httpClient.Get(ts.URL + "/api/meta?token=" + srv.Token())
 					if err == nil {
 						assert.Equal(t, http.StatusOK, resp.StatusCode)
 						_, _ = io.Copy(io.Discard, resp.Body)
@@ -1245,7 +1244,7 @@ func TestConcurrentMetaDownloadAndUpload(t *testing.T) {
 				case <-stopCh:
 					return
 				default:
-					resp, err := httpClient.Get(ts.URL + "/api/download?s=" + token)
+					resp, err := httpClient.Get(ts.URL + "/api/download?token=" + srv.Token())
 					if err == nil {
 						assert.Equal(t, http.StatusOK, resp.StatusCode)
 						_, _ = io.Copy(io.Discard, resp.Body)
