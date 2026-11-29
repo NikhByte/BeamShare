@@ -234,9 +234,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 			dataStr := string(msg.Data)
 			if strings.HasPrefix(dataStr, "OFFSET:") {
 				parts := strings.SplitN(dataStr, ":", 2)
-				var offset int64
+				var reqOffset int64
 				if len(parts) == 2 {
-					offset, _ = strconv.ParseInt(parts[1], 10, 64)
+					reqOffset, _ = strconv.ParseInt(parts[1], 10, 64)
 				}
 
 				senderMu.Lock()
@@ -345,7 +345,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 
 					dc.SendText("EOF")
-				}(ctx, prevDone, done, cancel, offset)
+				}(ctx, prevDone, done, cancel, reqOffset)
 			}
 		})
 	}
