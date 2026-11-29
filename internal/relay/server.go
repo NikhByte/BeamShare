@@ -1651,7 +1651,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			if sess.closed {
 				sess.mu.Unlock()
 				part.Close()
-				http.Error(w, "session closed", http.StatusGone)
+				http.Error(w, "upload failed: session expired", http.StatusInternalServerError)
 				return
 			}
 			if sess.UploadPipeR != nil || sess.UploadPipeW != nil {

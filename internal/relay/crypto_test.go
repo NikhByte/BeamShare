@@ -596,8 +596,8 @@ func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if !errors.Is(err, ErrInvalidFrameLength) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("expected ErrInvalidFrameLength or io.ErrUnexpectedEOF, got %v", err)
+	if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, ErrInvalidFrameLength) {
+		t.Fatalf("expected io.ErrUnexpectedEOF or ErrInvalidFrameLength, got %v", err)
 	}
 }
 
@@ -667,8 +667,9 @@ func TestMaxValidFramePayload(t *testing.T) {
 	}
 
 	frameLen := binary.BigEndian.Uint32(encryptedData[0:4])
-	if frameLen > MaxFramePayloadSize {
-		t.Fatalf("expected frame payload size %d to be <= %d", frameLen, MaxFramePayloadSize)
+	const expectedChunkFrameLen = 64*1024 + 28 // 64KB plaintext + 12B nonce + 16B GCM tag
+	if frameLen != expectedChunkFrameLen || frameLen > MaxFramePayloadSize {
+		t.Fatalf("expected frame payload size %d (<= %d), got %d", expectedChunkFrameLen, MaxFramePayloadSize, frameLen)
 	}
 
 	decReader, err := NewDecryptingReader(bytes.NewReader(encryptedData), key)
@@ -952,7 +953,8 @@ func BenchmarkDecryptingReaderRead(b *testing.B) {
 		}
 	}
 }
-func TestOversizedFrameHeader_MemoryFlat(t *testing.T) {
+
+func TestOversizedFrameHeader_1GB(t *testing.T) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		t.Fatalf("failed to generate key: %v", err)
