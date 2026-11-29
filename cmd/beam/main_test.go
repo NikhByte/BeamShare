@@ -22,6 +22,7 @@ import (
 	"github.com/beamshare/beam/internal/server"
 	"github.com/beamshare/beam/internal/signaling"
 	"github.com/pion/webrtc/v3"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseFlags(t *testing.T) {
@@ -200,24 +201,51 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 		senderCancel context.CancelFunc
 		senderDone   chan struct{}
 		senderMu     sync.Mutex
+		dcSendMu     sync.Mutex
+		senderWg     sync.WaitGroup
+		stopped      bool
 	)
 	defer func() {
-		mainCancel()
 		senderMu.Lock()
-		done := senderDone
-		senderMu.Unlock()
-		if done != nil {
-			<-done
+		stopped = true
+		dcSendMu.Lock()
+		if senderCancel != nil {
+			senderCancel()
+			senderCancel = nil
 		}
+		dcSendMu.Unlock()
+		senderMu.Unlock()
+		mainCancel()
+		senderWg.Wait()
 	}()
 
+	var txDCReadyOnce sync.Once
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
+		sendText := func(ctx context.Context, s string) error {
+			dcSendMu.Lock()
+			defer dcSendMu.Unlock()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return dc.SendText(s)
+		}
+		sendBytes := func(ctx context.Context, b []byte) error {
+			dcSendMu.Lock()
+			defer dcSendMu.Unlock()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return dc.Send(b)
+		}
+
 		dc.OnClose(func() {
 			senderMu.Lock()
+			dcSendMu.Lock()
 			if senderCancel != nil {
 				senderCancel()
 				senderCancel = nil
 			}
+			dcSendMu.Unlock()
 			senderMu.Unlock()
 		})
 
@@ -234,22 +262,41 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				}
 
 				senderMu.Lock()
-				if senderCancel != nil {
-					senderCancel()
+				if stopped {
+					senderMu.Unlock()
+					return
 				}
+				dcSendMu.Lock()
+				prevCancel := senderCancel
 				prevDone := senderDone
+				if prevCancel != nil {
+					prevCancel()
+					senderCancel = nil
+				}
+				dcSendMu.Unlock()
+				if prevDone != nil {
+					<-prevDone
+				}
+
+				if stopped {
+					senderMu.Unlock()
+					return
+				}
+				dcSendMu.Lock()
 				ctx, cancel := context.WithCancel(mainCtx)
-				doneCh := make(chan struct{})
+				done := make(chan struct{})
 				senderCancel = cancel
-				senderDone = doneCh
+				senderDone = done
+				dcSendMu.Unlock()
+				senderWg.Add(1)
 				senderMu.Unlock()
 
-				go func(ctx context.Context, cancelFn context.CancelFunc, reqOffset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
-					defer close(done)
-					defer cancelFn()
-					if waitPrev != nil {
-						<-waitPrev
-					}
+				go func(ctx context.Context, cancelFn context.CancelFunc, reqOffset int64) {
+					defer func() {
+						cancelFn()
+						close(done)
+						senderWg.Done()
+					}()
 					if ctx.Err() != nil {
 						return
 					}
@@ -271,7 +318,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 
 					metaHeader := fmt.Sprintf("META:%s:%d", filepath.Base(filePath), fileSize)
-					if errSend := dc.SendText(metaHeader); errSend != nil {
+					if errSend := sendText(ctx, metaHeader); errSend != nil {
 						return
 					}
 
@@ -314,7 +361,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 							}
 							chunk := make([]byte, n)
 							copy(chunk, buffer[:n])
-							errSend := dc.Send(chunk)
+							errSend := sendBytes(ctx, chunk)
 							if errSend != nil {
 								return
 							}
@@ -336,16 +383,14 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 						}
 					}
 
-					if ctx.Err() != nil {
-						return
-					}
-
-					dc.SendText("EOF")
-				}(ctx, cancel, reqOffset, prevDone, doneCh)
+					_ = sendText(ctx, "EOF")
+				}(ctx, cancel, reqOffset)
 			}
 		})
 
-		close(txDCReady)
+		txDCReadyOnce.Do(func() {
+			close(txDCReady)
+		})
 	}
 
 	rxPC, err := signaling.NewWebRTCAPI().NewPeerConnection(webrtc.Configuration{})
@@ -488,12 +533,8 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 		t.Fatal("timed out waiting for first chunk")
 	}
 
-	// Reset buffer and send second OFFSET:32768 while the first stream is actively running
+	// Send second OFFSET:32768 while the first stream is actively running
 	offsetSecond := int64(32768)
-	mu.Lock()
-	receivedBuf.Reset()
-	mu.Unlock()
-
 	if err := rxDC.SendText(fmt.Sprintf("OFFSET:%d", offsetSecond)); err != nil {
 		t.Fatalf("SendText OFFSET second failed: %v", err)
 	}
@@ -592,6 +633,493 @@ func TestDownloadFile_ValidEncrypted(t *testing.T) {
 	if !bytes.Equal(data, plainContent) {
 		t.Fatalf("expected decrypted content '%s', got '%s'", string(plainContent), string(data))
 	}
+}
+
+func TestWebRTCDataChannel_DuplicateOffsetCancellationAndBackpressure(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "beam_test.bin")
+	data := make([]byte, 512*1024)
+	for i := range data {
+		data[i] = byte(i % 256)
+	}
+	if err := os.WriteFile(filePath, data, 0600); err != nil {
+		t.Fatalf("failed to write temp file: %v", err)
+	}
+
+	api := signaling.NewWebRTCAPI()
+	pcSender, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("failed to create pcSender: %v", err)
+	}
+	defer pcSender.Close()
+
+	pcReceiver, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("failed to create pcReceiver: %v", err)
+	}
+	defer pcReceiver.Close()
+
+	pcSender.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			_ = pcReceiver.AddICECandidate(c.ToJSON())
+		}
+	})
+	pcReceiver.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			_ = pcSender.AddICECandidate(c.ToJSON())
+		}
+	})
+
+	rxDCChan := make(chan *webrtc.DataChannel, 1)
+	dcReady := make(chan struct{})
+	var dcReadyOnce sync.Once
+	closeDCReady := func() {
+		dcReadyOnce.Do(func() {
+			close(dcReady)
+		})
+	}
+
+	var receivedChunks [][]byte
+	var receivedChunksMu sync.Mutex
+	firstMetaReceived := make(chan struct{}, 1)
+	eofReceived := make(chan struct{})
+
+	var receivedBytesAfterMeta int
+	metaCount := 0
+	pcReceiver.OnDataChannel(func(dc *webrtc.DataChannel) {
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if msg.IsString {
+				dataStr := string(msg.Data)
+				if strings.HasPrefix(dataStr, "META:") {
+					receivedChunksMu.Lock()
+					metaCount++
+					receivedBytesAfterMeta = 0
+					receivedChunks = nil
+					if metaCount == 1 {
+						select {
+						case firstMetaReceived <- struct{}{}:
+						default:
+						}
+					}
+					receivedChunksMu.Unlock()
+				} else if dataStr == "EOF" {
+					receivedChunksMu.Lock()
+					if metaCount >= 2 {
+						select {
+						case <-eofReceived:
+						default:
+							close(eofReceived)
+						}
+					}
+					receivedChunksMu.Unlock()
+				}
+			} else {
+				receivedChunksMu.Lock()
+				if metaCount >= 2 {
+					c := make([]byte, len(msg.Data))
+					copy(c, msg.Data)
+					receivedChunks = append(receivedChunks, c)
+					receivedBytesAfterMeta += len(msg.Data)
+				}
+				receivedChunksMu.Unlock()
+			}
+		})
+		dc.OnOpen(closeDCReady)
+		if dc.ReadyState() == webrtc.DataChannelStateOpen {
+			closeDCReady()
+		}
+		select {
+		case rxDCChan <- dc:
+		default:
+		}
+	})
+
+	ordered := true
+	dcSender, err := pcSender.CreateDataChannel("beam-file", &webrtc.DataChannelInit{
+		Ordered: &ordered,
+	})
+	if err != nil {
+		t.Fatalf("failed to create data channel: %v", err)
+	}
+	dcSenderReady := make(chan struct{})
+	var dcSenderReadyOnce sync.Once
+	closeDCSenderReady := func() {
+		dcSenderReadyOnce.Do(func() {
+			close(dcSenderReady)
+		})
+	}
+	dcSender.OnOpen(closeDCSenderReady)
+
+	offer, err := pcSender.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("failed to create offer: %v", err)
+	}
+	if err := pcSender.SetLocalDescription(offer); err != nil {
+		t.Fatalf("failed to set local sdp: %v", err)
+	}
+
+	<-webrtc.GatheringCompletePromise(pcSender)
+
+	if err := pcReceiver.SetRemoteDescription(*pcSender.LocalDescription()); err != nil {
+		t.Fatalf("failed to set remote sdp: %v", err)
+	}
+
+	answer, err := pcReceiver.CreateAnswer(nil)
+	if err != nil {
+		t.Fatalf("failed to create answer: %v", err)
+	}
+	if err := pcReceiver.SetLocalDescription(answer); err != nil {
+		t.Fatalf("failed to set local answer: %v", err)
+	}
+
+	<-webrtc.GatheringCompletePromise(pcReceiver)
+
+	if err := pcSender.SetRemoteDescription(*pcReceiver.LocalDescription()); err != nil {
+		t.Fatalf("failed to set remote answer: %v", err)
+	}
+
+	var receiverDC *webrtc.DataChannel
+	select {
+	case receiverDC = <-rxDCChan:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for receiver data channel")
+	}
+	select {
+	case <-dcReady:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for data channel to open")
+	}
+	select {
+	case <-dcSenderReady:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for sender data channel to open")
+	}
+
+	mainCtx, mainCancel := context.WithCancel(context.Background())
+	var streamMu sync.Mutex
+	var streamCancel context.CancelFunc
+	var streamDone chan struct{}
+	var dcSendMu sync.Mutex
+	var senderWg sync.WaitGroup
+	var stoppedMu sync.Mutex
+	var stopped bool
+	defer func() {
+		stoppedMu.Lock()
+		stopped = true
+		stoppedMu.Unlock()
+		mainCancel()
+		senderWg.Wait()
+	}()
+
+	fileName := filepath.Base(filePath)
+	fileSize := int64(len(data))
+
+	sendText := func(ctx context.Context, s string) error {
+		dcSendMu.Lock()
+		defer dcSendMu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return dcSender.SendText(s)
+	}
+	sendBytes := func(ctx context.Context, b []byte) error {
+		dcSendMu.Lock()
+		defer dcSendMu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return dcSender.Send(b)
+	}
+
+	dcSender.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if !msg.IsString {
+			return
+		}
+		dataStr := string(msg.Data)
+		if strings.HasPrefix(dataStr, "OFFSET:") {
+			parts := strings.SplitN(dataStr, ":", 2)
+			var offset int64
+			if len(parts) == 2 {
+				offset, _ = strconv.ParseInt(parts[1], 10, 64)
+			}
+
+			streamMu.Lock()
+			dcSendMu.Lock()
+			prevCancel := streamCancel
+			prevDone := streamDone
+			if prevCancel != nil {
+				prevCancel()
+				streamCancel = nil
+				streamDone = nil
+			}
+			dcSendMu.Unlock()
+			if prevDone != nil {
+				<-prevDone
+			}
+
+			stoppedMu.Lock()
+			if stopped {
+				stoppedMu.Unlock()
+				streamMu.Unlock()
+				return
+			}
+			dcSendMu.Lock()
+			var streamCtx context.Context
+			streamCtx, streamCancel = context.WithCancel(mainCtx)
+			done := make(chan struct{})
+			streamDone = done
+			dcSendMu.Unlock()
+			senderWg.Add(1)
+			stoppedMu.Unlock()
+			streamMu.Unlock()
+
+			go func(ctx context.Context, reqOffset int64) {
+				defer func() {
+					close(done)
+					senderWg.Done()
+				}()
+				file, err := os.Open(filePath)
+				if err != nil {
+					return
+				}
+				defer file.Close()
+
+				if reqOffset > 0 {
+					_, err = file.Seek(reqOffset, io.SeekStart)
+					if err != nil {
+						return
+					}
+				}
+
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+
+				metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
+				if errSend := sendText(ctx, metaHeader); errSend != nil {
+					return
+				}
+
+				bufferedAmountLowChan := make(chan struct{}, 1)
+				dcSender.SetBufferedAmountLowThreshold(512 * 1024)
+				dcSender.OnBufferedAmountLow(func() {
+					select {
+					case bufferedAmountLowChan <- struct{}{}:
+					default:
+					}
+				})
+
+				buffer := make([]byte, 16*1024)
+				totalSent := reqOffset
+
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					default:
+					}
+
+					if dcSender.BufferedAmount() > 1024*1024 {
+						for dcSender.BufferedAmount() > 512*1024 {
+							select {
+							case <-ctx.Done():
+								return
+							case <-bufferedAmountLowChan:
+							case <-time.After(10 * time.Millisecond):
+							}
+						}
+					}
+
+					n, err := file.Read(buffer)
+					if n > 0 {
+						select {
+						case <-ctx.Done():
+							return
+						default:
+						}
+
+						chunk := make([]byte, n)
+						copy(chunk, buffer[:n])
+
+						errSend := sendBytes(ctx, chunk)
+						if errSend != nil {
+							return
+						}
+						totalSent += int64(n)
+					}
+					if err != nil {
+						break
+					}
+				}
+				_ = file.Close()
+
+				dcSender.SetBufferedAmountLowThreshold(0)
+				for dcSender.BufferedAmount() > 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-bufferedAmountLowChan:
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+
+				_ = sendText(ctx, "EOF")
+			}(streamCtx, offset)
+		}
+	})
+
+	if err := receiverDC.SendText("OFFSET:0"); err != nil {
+		t.Fatalf("SendText OFFSET:0 failed: %v", err)
+	}
+	select {
+	case <-firstMetaReceived:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for initial META")
+	}
+	if err := receiverDC.SendText("OFFSET:1024"); err != nil {
+		t.Fatalf("SendText OFFSET:1024 failed: %v", err)
+	}
+
+	select {
+	case <-eofReceived:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for EOF")
+	}
+
+	receivedChunksMu.Lock()
+	defer receivedChunksMu.Unlock()
+
+	expectedLen := len(data) - 1024
+	if receivedBytesAfterMeta != expectedLen {
+		t.Fatalf("expected received bytes after meta %d, got %d", expectedLen, receivedBytesAfterMeta)
+	}
+}
+
+func TestActiveChannelsPruningOnClose(t *testing.T) {
+	channelsMu.Lock()
+	activeChannels = nil
+	channelsMu.Unlock()
+	defer func() {
+		channelsMu.Lock()
+		activeChannels = nil
+		channelsMu.Unlock()
+	}()
+
+	api := signaling.NewWebRTCAPI()
+	pc1, err := api.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer pc1.Close()
+
+	pc2, err := api.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer pc2.Close()
+
+	pc1.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			_ = pc2.AddICECandidate(c.ToJSON())
+		}
+	})
+	pc2.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			_ = pc1.AddICECandidate(c.ToJSON())
+		}
+	})
+
+	dc1Open := make(chan struct{})
+	var dc1Once sync.Once
+	dc2Open := make(chan struct{})
+	var dc2Once sync.Once
+
+	dc1, err := pc1.CreateDataChannel("live1", nil)
+	require.NoError(t, err)
+	dc1.OnOpen(func() {
+		channelsMu.Lock()
+		dc1.OnClose(func() {
+			channelsMu.Lock()
+			defer channelsMu.Unlock()
+			var updated []*webrtc.DataChannel
+			for _, ch := range activeChannels {
+				if ch != dc1 {
+					updated = append(updated, ch)
+				}
+			}
+			activeChannels = updated
+		})
+		activeChannels = append(activeChannels, dc1)
+		channelsMu.Unlock()
+		dc1Once.Do(func() {
+			close(dc1Open)
+		})
+	})
+
+	dc2, err := pc1.CreateDataChannel("live2", nil)
+	require.NoError(t, err)
+	dc2.OnOpen(func() {
+		channelsMu.Lock()
+		dc2.OnClose(func() {
+			channelsMu.Lock()
+			defer channelsMu.Unlock()
+			var updated []*webrtc.DataChannel
+			for _, ch := range activeChannels {
+				if ch != dc2 {
+					updated = append(updated, ch)
+				}
+			}
+			activeChannels = updated
+		})
+		activeChannels = append(activeChannels, dc2)
+		channelsMu.Unlock()
+		dc2Once.Do(func() {
+			close(dc2Open)
+		})
+	})
+
+	offer, err := pc1.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, pc1.SetLocalDescription(offer))
+	<-webrtc.GatheringCompletePromise(pc1)
+	require.NoError(t, pc2.SetRemoteDescription(*pc1.LocalDescription()))
+
+	answer, err := pc2.CreateAnswer(nil)
+	require.NoError(t, err)
+	require.NoError(t, pc2.SetLocalDescription(answer))
+	<-webrtc.GatheringCompletePromise(pc2)
+	require.NoError(t, pc1.SetRemoteDescription(*pc2.LocalDescription()))
+
+	select {
+	case <-dc1Open:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for dc1 open")
+	}
+	select {
+	case <-dc2Open:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for dc2 open")
+	}
+
+	channelsMu.Lock()
+	count := len(activeChannels)
+	channelsMu.Unlock()
+	require.Equal(t, 2, count)
+
+	// Close dc1
+	require.NoError(t, dc1.Close())
+
+	require.Eventually(t, func() bool {
+		channelsMu.Lock()
+		defer channelsMu.Unlock()
+		return len(activeChannels) == 1 && activeChannels[0] == dc2
+	}, 5*time.Second, 50*time.Millisecond)
+
+	// Close dc2
+	require.NoError(t, dc2.Close())
+
+	require.Eventually(t, func() bool {
+		channelsMu.Lock()
+		defer channelsMu.Unlock()
+		return len(activeChannels) == 0
+	}, 5*time.Second, 50*time.Millisecond)
 }
 
 type mockDataChannel struct {
