@@ -178,7 +178,7 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("/api/signal/answer", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Beam-Token")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

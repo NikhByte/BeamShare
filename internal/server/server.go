@@ -128,7 +128,7 @@ func New(filePath string, bufferSize int) (*Server, error) {
 
 	s.srv = &http.Server{
 		Addr:         fmt.Sprintf(":%d", port),
-		Handler:      s.rootHandler(),
+		Handler:      s,
 		ReadTimeout:  0, // disable read timeout for large uploads
 		WriteTimeout: 0, // disable write timeout for large downloads
 		IdleTimeout:  120 * time.Second,
@@ -137,12 +137,18 @@ func New(filePath string, bufferSize int) (*Server, error) {
 	return s, nil
 }
 
-// Token returns the 256-bit session token generated for this server session.
-func (s *Server) Token() string { return s.SessionToken() }
+// ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
+		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
 
 // Handler returns the HTTP handler wrapped with session token authentication middleware.
 func (s *Server) Handler() http.Handler {
-	return s.rootHandler()
+	return s
 }
 
 // WriteLive broadcasts new input to all connected SSE clients.
@@ -190,6 +196,11 @@ func (s *Server) BaseURL() string {
 	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
 }
 
+// Token returns the cryptographic session token generated for this server session.
+func (s *Server) Token() string {
+	return s.SessionToken()
+}
+
 // SessionToken returns the active session token.
 func (s *Server) SessionToken() string {
 	s.mu.RLock()
@@ -204,30 +215,20 @@ func (s *Server) SetSessionToken(token string) {
 	s.sessionToken = token
 }
 
-// SetTrustedOrigins explicitly sets trusted web origins for CORS/PNA.
+// SetTrustedOrigins explicitly sets trusted web origins for CORS.
 func (s *Server) SetTrustedOrigins(origins []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.trustedOrigins = append([]string(nil), origins...)
 }
 
-func (s *Server) rootHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
-			s.AuthMiddleware(s.mux).ServeHTTP(w, r)
-			return
-		}
-		s.mux.ServeHTTP(w, r)
-	})
-}
-
 func (s *Server) validateRequestAuth(r *http.Request) bool {
 	var candidates []string
-	if qS := r.URL.Query().Get("s"); qS != "" {
-		candidates = append(candidates, qS)
-	}
 	if qTok := r.URL.Query().Get("token"); qTok != "" {
 		candidates = append(candidates, qTok)
+	}
+	if qS := r.URL.Query().Get("s"); qS != "" {
+		candidates = append(candidates, qS)
 	}
 	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
@@ -269,7 +270,7 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return s.AuthMiddleware(next).ServeHTTP
 }
 
-// AuthMiddleware wraps an http.Handler with session token authentication and token-gated CORS/PNA headers.
+// AuthMiddleware wraps an http.Handler to enforce session token validation and hardened CORS headers.
 func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Value(authCheckedKey) != nil {
@@ -286,13 +287,12 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Authenticated request: strictly reflect Origin only when present (never wildcard *)
+		// Authenticated request: reflect requesting Origin without wildcard or PNA headers
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Vary", "Origin")
 		}
-		w.Header().Set("Access-Control-Allow-Private-Network", "true")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
 
 		if r.Method == http.MethodOptions {
