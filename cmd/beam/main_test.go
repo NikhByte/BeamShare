@@ -198,13 +198,14 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	mainCtx, mainCancel := context.WithCancel(context.Background())
 	defer mainCancel()
 
+	var (
+		senderCancel context.CancelFunc
+		senderDone   chan struct{}
+		senderMu     sync.Mutex
+	)
+
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
 		close(txDCReady)
-
-		var (
-			senderCancel context.CancelFunc
-			senderMu     sync.Mutex
-		)
 
 		dc.OnClose(func() {
 			senderMu.Lock()
@@ -231,11 +232,22 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				if senderCancel != nil {
 					senderCancel()
 				}
+				prevDone := senderDone
+				done := make(chan struct{})
+				senderDone = done
 				var ctx context.Context
 				ctx, senderCancel = context.WithCancel(mainCtx)
 				senderMu.Unlock()
 
-				go func(ctx context.Context) {
+				go func(ctx context.Context, prevDone, done chan struct{}) {
+					defer close(done)
+					if prevDone != nil {
+						select {
+						case <-prevDone:
+						case <-ctx.Done():
+							return
+						}
+					}
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
@@ -312,7 +324,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 
 					dc.SendText("EOF")
-				}(ctx)
+				}(ctx, prevDone, done)
 			}
 		})
 	}
@@ -415,6 +427,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	var receivedBuf bytes.Buffer
 	eofChan := make(chan struct{})
 	firstChunkReceived := make(chan struct{}, 1)
+	metaCount := 0
 
 	rxDC.OnMessage(func(msg webrtc.DataChannelMessage) {
 		mu.Lock()
@@ -422,8 +435,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 		if msg.IsString {
 			str := string(msg.Data)
 			if strings.HasPrefix(str, "META:") {
+				metaCount++
 				receivedBuf.Reset()
-			} else if str == "EOF" {
+			} else if str == "EOF" && metaCount >= 2 {
 				select {
 				case <-eofChan:
 				default:
@@ -473,6 +487,13 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for EOF after deduplication stream")
+	}
+
+	senderMu.Lock()
+	lastDone := senderDone
+	senderMu.Unlock()
+	if lastDone != nil {
+		<-lastDone
 	}
 }
 
