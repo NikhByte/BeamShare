@@ -198,27 +198,32 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 	mainCtx, mainCancel := context.WithCancel(context.Background())
 	var (
-		senderWg  sync.WaitGroup
-		stoppedMu sync.Mutex
-		stopped   bool
+		senderCancel context.CancelFunc
+		senderDone   chan struct{}
+		senderMu     sync.Mutex
+		dcSendMu     sync.Mutex
+		senderWg     sync.WaitGroup
+		stopped      bool
 	)
 	defer func() {
-		stoppedMu.Lock()
+		senderMu.Lock()
 		stopped = true
-		stoppedMu.Unlock()
+		dcSendMu.Lock()
+		if senderCancel != nil {
+			senderCancel()
+			senderCancel = nil
+		}
+		dcSendMu.Unlock()
+		senderMu.Unlock()
 		mainCancel()
 		senderWg.Wait()
 	}()
 
+	var txDCReadyOnce sync.Once
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
-		close(txDCReady)
-
-		var (
-			senderCancel context.CancelFunc
-			senderDone   chan struct{}
-			senderMu     sync.Mutex
-			dcSendMu     sync.Mutex
-		)
+		txDCReadyOnce.Do(func() {
+			close(txDCReady)
+		})
 
 		sendText := func(ctx context.Context, s string) error {
 			dcSendMu.Lock()
@@ -243,7 +248,6 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 			if senderCancel != nil {
 				senderCancel()
 				senderCancel = nil
-				senderDone = nil
 			}
 			dcSendMu.Unlock()
 			senderMu.Unlock()
@@ -262,22 +266,23 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				}
 
 				senderMu.Lock()
+				if stopped {
+					senderMu.Unlock()
+					return
+				}
 				dcSendMu.Lock()
 				prevCancel := senderCancel
 				prevDone := senderDone
 				if prevCancel != nil {
 					prevCancel()
 					senderCancel = nil
-					senderDone = nil
 				}
 				dcSendMu.Unlock()
 				if prevDone != nil {
 					<-prevDone
 				}
 
-				stoppedMu.Lock()
 				if stopped {
-					stoppedMu.Unlock()
 					senderMu.Unlock()
 					return
 				}
@@ -288,7 +293,6 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				senderDone = done
 				dcSendMu.Unlock()
 				senderWg.Add(1)
-				stoppedMu.Unlock()
 				senderMu.Unlock()
 
 				go func(ctx context.Context, reqOffset int64) {
@@ -307,6 +311,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 						if err != nil {
 							return
 						}
+					}
+
+					if ctx.Err() != nil {
+						return
 					}
 
 					metaHeader := fmt.Sprintf("META:%s:%d", filepath.Base(filePath), fileSize)
@@ -344,12 +352,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 						n, err := file.Read(buffer)
 						if n > 0 {
-							select {
-							case <-ctx.Done():
+							if ctx.Err() != nil {
 								return
-							default:
 							}
-
 							chunk := make([]byte, n)
 							copy(chunk, buffer[:n])
 							errSend := sendBytes(ctx, chunk)
