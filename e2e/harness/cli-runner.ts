@@ -173,28 +173,32 @@ export function startBeamSender(options: {
   const checkOutput = () => {
     if (resolved || isCheckingPort) return;
 
+    // Strip ANSI escape sequences before matching URLs
     const cleanOutput = output.replace(/\x1b\[[0-9;]*m/g, '');
 
     // Check if output contains URLs
-    const numericMatch = cleanOutput.match(/(http:\/\/[^\s]+)\s+\(numeric IP\)/);
-    const fallbackDirectMatch = cleanOutput.match(/http:\/\/(127\.0\.0\.1|localhost|\d+\.\d+\.\d+\.\d+):\d+(?:\/\?[^\s]*)?/);
-    const rawDirectURL = numericMatch ? numericMatch[1] : (fallbackDirectMatch ? fallbackDirectMatch[0] : null);
+    const directLineMatch = cleanOutput.match(/(http:\/\/[^\s]+)\s+\(numeric IP\)/);
+    const directFallbackMatch = cleanOutput.match(
+      /http:\/\/(127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+):\d+[^\s]*/
+    );
+    const rawLocalURL = directLineMatch ? directLineMatch[1] : (directFallbackMatch ? directFallbackMatch[0] : undefined);
+
     const webrtcMatch = cleanOutput.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
-    const globalRelayMatch = cleanOutput.match(/(http:\/\/[^\s]+)\s+\(global relay\)/);
-    const fallbackRelayMatch = cleanOutput.match(/http:\/\/[^\s]+[\?&]local=[^\s]*/);
-    const rawRelayURL = globalRelayMatch ? globalRelayMatch[1] : (fallbackRelayMatch ? fallbackRelayMatch[0] : undefined);
+    const relayLineMatch = cleanOutput.match(/(http:\/\/[^\s]+)\s+\(global relay\)/);
+    const relayFallbackMatch = cleanOutput.match(/http:\/\/[^\s]+[\?&]s=[^&\s#]+[^\s]*#k=[^\s]+/);
+    const rawRelayURL = relayLineMatch ? relayLineMatch[1] : (relayFallbackMatch ? relayFallbackMatch[0] : undefined);
 
     const isRelayRequested = options.relayURL && options.relayURL !== 'none' && options.relayURL !== 'disabled';
     const hasCompleteOutput = isRelayRequested
       ? !!rawRelayURL
       : (cleanOutput.includes('Waiting for receiver') || cleanOutput.includes('sdp='));
 
-    if (rawDirectURL && hasCompleteOutput) {
+    if (rawLocalURL && hasCompleteOutput) {
       isCheckingPort = true;
-      const localUrlObj = new URL(rawDirectURL);
-      localUrlObj.hostname = '127.0.0.1';
-      const localURL = localUrlObj.toString();
-      const port = parseInt(localUrlObj.port, 10);
+      const parsedLocal = new URL(rawLocalURL);
+      parsedLocal.hostname = '127.0.0.1';
+      const localURL = parsedLocal.toString();
+      const port = parseInt(parsedLocal.port, 10);
 
       // Verify server TCP port is open and listening before returning
       const checkPort = async () => {
@@ -216,19 +220,19 @@ export function startBeamSender(options: {
         }
 
         if (open && !resolved) {
-          const webrtcUrlObj = new URL(localURL);
-          webrtcUrlObj.searchParams.set('mode', 'webrtc');
-          let webrtcURL = webrtcUrlObj.toString();
+          let webrtcURL: string;
           if (webrtcMatch) {
-            const matchedWebrtcUrlObj = new URL(webrtcMatch[0]);
-            matchedWebrtcUrlObj.hostname = '127.0.0.1';
-            webrtcURL = matchedWebrtcUrlObj.toString();
+            const parsedWebrtc = new URL(webrtcMatch[0]);
+            parsedWebrtc.hostname = '127.0.0.1';
+            webrtcURL = parsedWebrtc.toString();
           } else {
+            const parsedWebrtc = new URL(localURL);
+            parsedWebrtc.searchParams.set('mode', 'webrtc');
             const sdpMatch = cleanOutput.match(/sdp=([^&\s#]+)/);
             if (sdpMatch) {
-              webrtcUrlObj.searchParams.set('sdp', sdpMatch[1]);
-              webrtcURL = webrtcUrlObj.toString();
+              parsedWebrtc.searchParams.set('sdp', sdpMatch[1]);
             }
+            webrtcURL = parsedWebrtc.toString();
           }
 
           resolved = true;
