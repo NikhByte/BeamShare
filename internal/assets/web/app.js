@@ -3,13 +3,14 @@ function getToken() {
   const rawBackend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
   if (rawBackend && rawBackend.includes('?')) {
     try {
-      const bQuery = rawBackend.split('?')[1];
+      const cleanRaw = rawBackend.split('#')[0];
+      const bQuery = cleanRaw.split('?')[1];
       const bParams = new URLSearchParams(bQuery);
-      const bTok = bParams.get('token') || bParams.get('t');
+      const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
       if (bTok) return bTok;
     } catch (e) {}
   }
-  return params.get('token') || params.get('t') || '';
+  return params.get('token') || params.get('t') || params.get('s') || '';
 }
 
 // ── Client-side QR Code Generator Engine (Zero Network Dependencies) ──────
@@ -523,39 +524,75 @@ function getBackendURL() {
       backend = 'https://beamshare.onrender.com';
     }
   }
-  if (backend && backend.includes('?')) {
-    backend = backend.split('?')[0];
-  }
-  if (backend && backend.endsWith('/')) {
-    backend = backend.slice(0, -1);
+  if (backend) {
+    const qIdx = backend.indexOf('?');
+    if (qIdx !== -1) backend = backend.substring(0, qIdx);
+    const hIdx = backend.indexOf('#');
+    if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    if (backend.endsWith('/')) {
+      backend = backend.slice(0, -1);
+    }
   }
   return backend;
 }
 
-function apiPath(path) {
-  let backend = getBackendURL();
+function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
-  const rawBackend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-  let bParams = null;
-  if (rawBackend && rawBackend.includes('?')) {
-    bParams = new URLSearchParams(rawBackend.split('?')[1]);
+  let rawBackend = customBackend || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let backend = customBackend || getBackendURL();
+  let token = null;
+  let paramName = 'token';
+
+  if (rawBackend) {
+    const hIdx = rawBackend.indexOf('#');
+    if (hIdx !== -1) rawBackend = rawBackend.substring(0, hIdx);
+    if (rawBackend.includes('?')) {
+      const bQuery = rawBackend.split('?')[1];
+      const bParams = new URLSearchParams(bQuery);
+      if (bParams.get('s')) {
+        token = bParams.get('s');
+        paramName = 's';
+      } else if (bParams.get('token')) {
+        token = bParams.get('token');
+        paramName = 'token';
+      } else if (bParams.get('t')) {
+        token = bParams.get('t');
+        paramName = 'token';
+      }
+    }
   }
 
-  const s = (bParams && bParams.get('s')) || params.get('s');
-  const token = getToken();
+  if (!token) {
+    if (params.get('s')) {
+      token = params.get('s');
+      paramName = 's';
+    } else if (params.get('token')) {
+      token = params.get('token');
+      paramName = 'token';
+    } else if (params.get('t')) {
+      token = params.get('t');
+      paramName = 'token';
+    }
+  }
 
-  const urlParts = path.split('?');
-  const basePath = urlParts[0];
-  const queryParams = new URLSearchParams(urlParts[1] || '');
+  let cleanBackend = backend;
+  if (cleanBackend) {
+    const hIdx = cleanBackend.indexOf('#');
+    if (hIdx !== -1) cleanBackend = cleanBackend.substring(0, hIdx);
+    if (cleanBackend.includes('?')) {
+      cleanBackend = cleanBackend.split('?')[0];
+    }
+    if (cleanBackend.endsWith('/')) {
+      cleanBackend = cleanBackend.slice(0, -1);
+    }
+  }
 
-  if (s && !queryParams.has('s')) queryParams.set('s', s);
-  if (token && !queryParams.has('token')) queryParams.set('token', token);
-
-  const queryString = queryParams.toString();
-  const fullPath = queryString ? `${basePath}?${queryString}` : basePath;
-
-  if (backend) {
-    return backend + fullPath;
+  let fullPath = path;
+  if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
+    fullPath = path.includes('?') ? path + '&' + paramName + '=' + encodeURIComponent(token) : path + '?' + paramName + '=' + encodeURIComponent(token);
+  }
+  if (cleanBackend) {
+    return cleanBackend + fullPath;
   }
   return fullPath;
 }
@@ -2606,17 +2643,7 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      let metaURL;
-      if (localURL.includes('?')) {
-        const [bBase, bQuery] = localURL.split('?');
-        metaURL = `${bBase.replace(/\/$/, '')}/api/meta?${bQuery}`;
-      } else {
-        metaURL = `${localURL.replace(/\/$/, '')}/api/meta`;
-        const s = params.get('s') || params.get('token');
-        if (s) metaURL += `?s=${encodeURIComponent(s)}`;
-      }
-
-      const res = await fetch(metaURL, { signal: controller.signal });
+      const res = await fetch(apiPath('/api/meta', localURL), { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -3324,7 +3351,7 @@ async function startWebRTC() {
         }
       });
 
-      encBuffer = new Uint8Array(0);
+      let msgEncBuffer = new Uint8Array(0);
       let decryptChain = Promise.resolve();
 
       dc.onmessage = (e) => {
@@ -3363,17 +3390,17 @@ async function startWebRTC() {
             }
 
             const value = new Uint8Array(e.data);
-            let newBuffer = new Uint8Array(encBuffer.length + value.length);
-            newBuffer.set(encBuffer, 0);
-            newBuffer.set(value, encBuffer.length);
-            encBuffer = newBuffer;
+            let newBuffer = new Uint8Array(msgEncBuffer.length + value.length);
+            newBuffer.set(msgEncBuffer, 0);
+            newBuffer.set(value, msgEncBuffer.length);
+            msgEncBuffer = newBuffer;
 
-            while (encBuffer.length >= 4) {
-              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
+            while (msgEncBuffer.length >= 4) {
+              const dv = new DataView(msgEncBuffer.buffer, msgEncBuffer.byteOffset, msgEncBuffer.byteLength);
               const frameLen = dv.getUint32(0, false);
-              if (encBuffer.length >= 4 + frameLen) {
-                const frame = encBuffer.slice(4, 4 + frameLen);
-                encBuffer = encBuffer.slice(4 + frameLen);
+              if (msgEncBuffer.length >= 4 + frameLen) {
+                const frame = msgEncBuffer.slice(4, 4 + frameLen);
+                msgEncBuffer = msgEncBuffer.slice(4 + frameLen);
 
                 const nonce = new Uint8Array(frame.subarray(0, 12));
                 const ciphertext = new Uint8Array(frame.subarray(12));
@@ -3505,7 +3532,7 @@ async function startWebRTC() {
  * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
+function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
   return new Promise((resolve, reject) => {
     if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
       return reject(new Error("Data channel is closed or closing"));
@@ -3562,7 +3589,7 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
     }
 
     intervalId = setInterval(() => {
-      if (dc.readyState === 'closed' || dc.readyState === 'closing') {
+      if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
         cleanup();
         reject(new Error("Data channel is closed or closing"));
         return;
@@ -4351,8 +4378,8 @@ if (typeof window !== 'undefined') {
 }
 
 // ── Client-side QR Code Generator ─────────────────────────────────────────────
-const GF256_EXP = new Uint8Array(512);
-const GF256_LOG = new Uint8Array(256);
+var GF256_EXP = typeof GF256_EXP !== 'undefined' ? GF256_EXP : new Uint8Array(512);
+var GF256_LOG = typeof GF256_LOG !== 'undefined' ? GF256_LOG : new Uint8Array(256);
 (function initGF256() {
   let x = 1;
   for (let i = 0; i < 255; i++) {
@@ -4781,9 +4808,7 @@ if (typeof module !== 'undefined' && module.exports) {
     waitForInitialICECandidate,
     uploadFileP2P,
     sendWebRTCFile,
-    generateQRCodeSVG,
-    generateQRCodeDataURL,
-    generateClientQRCodeDataURL,
+
     SequentialChunkQueue,
     WebRTCStreamDecrypter,
     decompressOffer,
