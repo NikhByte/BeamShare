@@ -98,7 +98,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 	var activeCancel context.CancelFunc
 	var activeDone chan struct{}
 
-	stopActive := func() {
+	stopSender := func() {
 		senderMu.Lock()
 		if activeCancel != nil {
 			activeCancel()
@@ -174,6 +174,12 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 					}
 				}
 
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+
 				metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
 				if errSend := dc.SendText(metaHeader); errSend != nil {
 					return
@@ -217,6 +223,11 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 
 					n, errRead := file.Read(buffer)
 					if n > 0 {
+						select {
+						case <-ctx.Done():
+							return
+						default:
+						}
 						chunkCopy := make([]byte, n)
 						copy(chunkCopy, buffer[:n])
 						errSend := dc.Send(chunkCopy)
@@ -229,6 +240,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 						break
 					}
 				}
+
+				_ = file.Close()
 
 				dc.SetBufferedAmountLowThreshold(0)
 				for dc.BufferedAmount() > 0 {
@@ -251,7 +264,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 		}
 	})
 
-	return stopActive
+	return stopSender
 }
 
 func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
@@ -310,11 +323,11 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	// Send initial OFFSET:0
 	require.NoError(t, receiverDC.SendText("OFFSET:0"))
 
-	// Wait until the initial transfer begins (first META received) before overriding
+	// Wait until initial transfer emits its META header before overriding offset
 	select {
 	case <-firstMetaCh:
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for initial META")
+		t.Fatal("timed out waiting for initial META header")
 	}
 
 	const offset int64 = 102400

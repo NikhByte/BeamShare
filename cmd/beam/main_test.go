@@ -256,10 +256,8 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					if prevDone != nil {
 						<-prevDone
 					}
-					select {
-					case <-ctx.Done():
+					if ctx.Err() != nil {
 						return
-					default:
 					}
 
 					file, err := os.Open(filePath)
@@ -273,6 +271,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 						if err != nil {
 							return
 						}
+					}
+
+					if ctx.Err() != nil {
+						return
 					}
 
 					metaHeader := fmt.Sprintf("META:%s:%d", filepath.Base(filePath), fileSize)
@@ -310,6 +312,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 						n, err := file.Read(buffer)
 						if n > 0 {
+							if ctx.Err() != nil {
+								return
+							}
 							chunk := make([]byte, n)
 							copy(chunk, buffer[:n])
 							errSend := dc.Send(chunk)
@@ -322,6 +327,8 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 							break
 						}
 					}
+
+					_ = file.Close()
 
 					dc.SetBufferedAmountLowThreshold(0)
 					for dc.BufferedAmount() > 0 {
@@ -461,7 +468,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				}
 			}
 		} else {
-			receivedBuf.Write(msg.Data)
+			if metaCount >= 2 {
+				receivedBuf.Write(msg.Data)
+			}
 			select {
 			case firstChunkReceived <- struct{}{}:
 			default:
