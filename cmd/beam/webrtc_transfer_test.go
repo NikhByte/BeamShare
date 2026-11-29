@@ -128,43 +128,37 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				offset, _ = strconv.ParseInt(parts[1], 10, 64)
 			}
 
+			file, err := os.Open(filePath)
+			if err != nil {
+				return
+			}
+			if offset > 0 {
+				_, err = file.Seek(offset, io.SeekStart)
+				if err != nil {
+					file.Close()
+					return
+				}
+			}
+
+			metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
 			senderMu.Lock()
 			if activeCancel != nil {
 				activeCancel()
 			}
 			transferCtx, cancel := context.WithCancel(context.Background())
 			activeCancel = cancel
+			errSendMeta := dc.SendText(metaHeader)
 			senderMu.Unlock()
+			if errSendMeta != nil {
+				file.Close()
+				return
+			}
 
-			go func(ctx context.Context) {
+			go func(ctx context.Context, file *os.File, offset int64) {
+				defer file.Close()
 				if activeSendersCount != nil {
 					atomic.AddInt32(activeSendersCount, 1)
 					defer atomic.AddInt32(activeSendersCount, -1)
-				}
-
-				file, err := os.Open(filePath)
-				if err != nil {
-					return
-				}
-				defer file.Close()
-
-				if offset > 0 {
-					_, err = file.Seek(offset, io.SeekStart)
-					if err != nil {
-						return
-					}
-				}
-
-				metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
-				senderMu.Lock()
-				if ctx.Err() != nil {
-					senderMu.Unlock()
-					return
-				}
-				errSend := dc.SendText(metaHeader)
-				senderMu.Unlock()
-				if errSend != nil {
-					return
 				}
 
 				bufferedAmountLowChan := make(chan struct{}, 1)
@@ -234,14 +228,14 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 					}
 				}
 
-				select {
-				case <-ctx.Done():
+				senderMu.Lock()
+				if ctx.Err() != nil {
+					senderMu.Unlock()
 					return
-				default:
 				}
-
-				dc.SendText("EOF")
-			}(transferCtx)
+				_ = dc.SendText("EOF")
+				senderMu.Unlock()
+			}(transferCtx, file, offset)
 		}
 	})
 }

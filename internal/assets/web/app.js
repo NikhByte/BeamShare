@@ -2151,7 +2151,7 @@ async function getSWPipe(fileMeta) {
       });
     }
 
-    const sw = navigator.serviceWorker.controller || reg.active;
+    const sw = navigator.serviceWorker.controller;
     if (!sw) {
       console.warn("Page is not controlled by a Service Worker, falling back to storage/RAM");
       return null;
