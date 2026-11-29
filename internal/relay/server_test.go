@@ -468,14 +468,18 @@ func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
 	require.NoError(t, err)
 	writer.Close()
 
-	// Receiver goroutine to pull the new file
+	// Receiver goroutine to pull the new file once handleUpload replaces prOld
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		sess.mu.Lock()
-		prNew := sess.UploadPipeR
-		sess.mu.Unlock()
-		if prNew != nil {
-			io.ReadAll(prNew)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sess.mu.Lock()
+			prNew := sess.UploadPipeR
+			sess.mu.Unlock()
+			if prNew != nil && prNew != prOld {
+				io.ReadAll(prNew)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 

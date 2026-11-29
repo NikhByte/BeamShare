@@ -106,6 +106,7 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, fileName string, fileSize int64, activeSendersCount *int32) {
 	var senderMu sync.Mutex
 	var activeCancel context.CancelFunc
+	var activeDone chan struct{}
 
 	dc.OnClose(func() {
 		senderMu.Lock()
@@ -132,11 +133,22 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 			if activeCancel != nil {
 				activeCancel()
 			}
+			prevDone := activeDone
 			transferCtx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
 			activeCancel = cancel
+			activeDone = done
 			senderMu.Unlock()
 
-			go func(ctx context.Context) {
+			go func(ctx context.Context, waitDone <-chan struct{}, curDone chan struct{}) {
+				defer close(curDone)
+				if waitDone != nil {
+					<-waitDone
+				}
+				if ctx.Err() != nil {
+					return
+				}
+
 				if activeSendersCount != nil {
 					atomic.AddInt32(activeSendersCount, 1)
 					defer atomic.AddInt32(activeSendersCount, -1)
@@ -153,6 +165,10 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 					if err != nil {
 						return
 					}
+				}
+
+				if ctx.Err() != nil {
+					return
 				}
 
 				metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
@@ -198,6 +214,9 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 
 					n, errRead := file.Read(buffer)
 					if n > 0 {
+						if ctx.Err() != nil {
+							return
+						}
 						chunkCopy := make([]byte, n)
 						copy(chunkCopy, buffer[:n])
 						errSend := dc.Send(chunkCopy)
@@ -228,7 +247,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 
 				dc.SendText("EOF")
-			}(transferCtx)
+			}(transferCtx, prevDone, done)
 		}
 	})
 }
@@ -251,6 +270,7 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 
 	var rxMu sync.Mutex
 	var receivedBytes bytes.Buffer
+	firstMetaCh := make(chan struct{}, 1)
 	eofCh := make(chan struct{}, 1)
 	metaCount := 0
 
@@ -261,10 +281,15 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 			dataStr := string(msg.Data)
 			if strings.HasPrefix(dataStr, "META:") {
 				metaCount++
-				if metaCount == 2 {
+				if metaCount == 1 {
+					select {
+					case firstMetaCh <- struct{}{}:
+					default:
+					}
+				} else if metaCount == 2 {
 					receivedBytes.Reset()
 				}
-			} else if dataStr == "EOF" {
+			} else if dataStr == "EOF" && metaCount >= 2 {
 				select {
 				case eofCh <- struct{}{}:
 				default:
@@ -280,8 +305,12 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	// Send initial OFFSET:0
 	require.NoError(t, receiverDC.SendText("OFFSET:0"))
 
-	// Wait briefly so transfer begins
-	time.Sleep(5 * time.Millisecond)
+	// Wait until first transfer starts before sending replacement OFFSET
+	select {
+	case <-firstMetaCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial META header")
+	}
 
 	const offset int64 = 102400
 	require.NoError(t, receiverDC.SendText(fmt.Sprintf("OFFSET:%d", offset)))
