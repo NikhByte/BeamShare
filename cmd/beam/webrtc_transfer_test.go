@@ -175,7 +175,6 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				if prevDone != nil {
 					<-prevDone
 				}
-
 				if activeSendersCount != nil {
 					atomic.AddInt32(activeSendersCount, 1)
 					defer atomic.AddInt32(activeSendersCount, -1)

@@ -247,7 +247,6 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					if ctx.Err() != nil {
 						return
 					}
-
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
