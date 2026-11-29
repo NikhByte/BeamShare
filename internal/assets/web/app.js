@@ -615,6 +615,11 @@ function apiPath(path, customBackend) {
     const sep = fullPath.includes('?') ? '&' : '?';
     fullPath = fullPath + sep + 'token=' + encodeURIComponent(extraToken);
   }
+  const extraS = params.get('s') || '';
+  if (paramName === 'token' && extraS && extraS !== token && !fullPath.includes('s=')) {
+    const sep = fullPath.includes('?') ? '&' : '?';
+    fullPath = fullPath + sep + 's=' + encodeURIComponent(extraS);
+  }
 
   if (cleanBackend) {
     return cleanBackend + fullPath;
