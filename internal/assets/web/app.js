@@ -423,15 +423,29 @@ function renderQRCode(arg1, arg2, options = {}) {
     text = arg2;
   }
 
-  if (!text || !targetElement) return;
+  if (!text || !targetElement) return false;
 
-  const rawSvg = generateQRCodeSVG(text);
-  const svgStr = rawSvg.replace('<path fill="#000000" d=', '<path d=');
   const tag = targetElement.tagName ? targetElement.tagName.toLowerCase() : '';
 
-  if (tag === 'img') {
-    targetElement.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgStr);
-  } else if (tag === 'svg') {
+  try {
+    if (tag === 'canvas' && typeof window !== 'undefined' && typeof window.QRious === 'function') {
+      new window.QRious({
+        element: targetElement,
+        value: text,
+        size: Math.min(targetElement.width || 256, targetElement.height || 256),
+        level: 'M',
+        padding: 8
+      });
+      return true;
+    }
+
+    const rawSvg = generateQRCodeSVG(text);
+    const svgStr = rawSvg.replace('<path fill="#000000" d=', '<path d=');
+
+    if (tag === 'img') {
+      targetElement.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgStr);
+      return true;
+    } else if (tag === 'svg') {
     const vbMatch = svgStr.match(/viewBox="([^"]+)"/);
     if (vbMatch) {
       targetElement.setAttribute('viewBox', vbMatch[1]);
@@ -440,6 +454,7 @@ function renderQRCode(arg1, arg2, options = {}) {
     if (innerMatch) {
       targetElement.innerHTML = innerMatch[1];
     }
+      return true;
   } else if (tag === 'canvas') {
     targetElement.width = targetElement.width || 256;
     targetElement.height = targetElement.height || 256;
@@ -448,34 +463,41 @@ function renderQRCode(arg1, arg2, options = {}) {
       try {
         const qr = qrc.QrCode.encodeText(text, qrc.QrCode.Ecc.MEDIUM);
         renderQRToCanvas(qr, targetElement, 4);
+        return true;
       } catch (e) {
-        const ctx = targetElement.getContext ? targetElement.getContext('2d') : null;
-        if (ctx) {
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, targetElement.width, targetElement.height);
-        }
-      }
-    } else {
-      const ctx = targetElement.getContext ? targetElement.getContext('2d') : null;
-      if (ctx) {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, targetElement.width, targetElement.height);
+        console.warn('Canvas QR rendering failed; using image fallback.', e);
       }
     }
   } else {
     targetElement.innerHTML = svgStr;
+    return true;
   }
+  } catch (error) {
+    console.error('QR rendering failed:', error);
+  }
+  return false;
 }
 
 function renderQRElements(url, canvasId, imgId) {
   const canvasEl = document.getElementById(canvasId);
-  if (canvasEl) {
-    renderQRCode(url, canvasEl);
-  }
   const imgEl = document.getElementById(imgId);
-  if (imgEl) {
-    renderQRCode(url, imgEl);
+  let canvasRendered = false;
+  if (canvasEl) {
+    canvasRendered = renderQRCode(url, canvasEl);
   }
+  const imageRendered = imgEl ? renderQRCode(url, imgEl) : false;
+
+  if (canvasEl) {
+    canvasEl.classList.toggle('hidden', !canvasRendered);
+    canvasEl.style.display = canvasRendered ? 'block' : 'none';
+  }
+  if (imgEl) {
+    const useImageFallback = !canvasRendered && imageRendered;
+    imgEl.classList.toggle('hidden', !useImageFallback);
+    imgEl.style.display = useImageFallback ? 'block' : 'none';
+  }
+
+  return canvasRendered || imageRendered;
 }
 
 function getBackendURL() {
@@ -494,15 +516,27 @@ function getBackendURL() {
 }
 
 function apiPath(path) {
-  const backend = getBackendURL();
+  let backend = getBackendURL();
   const params = new URLSearchParams(window.location.search);
-  const s = params.get('s');
-  let fullPath = path;
-  if (s) {
-    fullPath = path.includes('?') ? path + '&s=' + s : path + '?s=' + s;
+  let token = params.get('s') || params.get('token');
+  let cleanBackend = backend;
+  if (backend && backend.includes('?')) {
+    const [bBase, bQuery] = backend.split('?');
+    cleanBackend = bBase;
+    const bParams = new URLSearchParams(bQuery);
+    if (!token) {
+      token = bParams.get('s') || bParams.get('token');
+    }
   }
-  if (backend) {
-    return backend + fullPath;
+  if (cleanBackend && cleanBackend.endsWith('/')) {
+    cleanBackend = cleanBackend.slice(0, -1);
+  }
+  let fullPath = path;
+  if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
+    fullPath = path.includes('?') ? path + '&s=' + encodeURIComponent(token) : path + '?s=' + encodeURIComponent(token);
+  }
+  if (cleanBackend) {
+    return cleanBackend + fullPath;
   }
   return fullPath;
 }
@@ -528,7 +562,6 @@ function apiPath(path) {
 
 // ── Local QR Code Generator & Renderer ─────────────────────────────────────
 "use strict";
-// var qrcodegen;
 (function (qrcodegen) {
  class QrCode {
  constructor(
@@ -1233,65 +1266,6 @@ const CIRCUMFERENCE   = 2 * Math.PI * 42; // SVG progress ring
 
 // ── State ──────────────────────────────────────────────────────────────────────
 let currentFile      = null;
-
-/**
- * Waits for a WebRTC DataChannel's bufferedAmount to drop to or below targetThreshold.
- * Combines bufferedamountlow listener, post-registration level check, and 250ms timeout fallback.
- *
- * @param {RTCDataChannel} dc
- * @param {number} targetThreshold - Target bufferedAmount in bytes
- * @param {number} timeoutMs - Timeout fallback in milliseconds (default: 250)
- * @returns {Promise<void>}
- */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, timeoutMs = 250) {
-  if (!dc) return Promise.resolve();
-  try {
-    dc.bufferedAmountLowThreshold = targetThreshold;
-  } catch (e) {}
-
-  if (dc.bufferedAmount <= targetThreshold) {
-    return Promise.resolve();
-  }
-
-  return new Promise((resolve) => {
-    let timer = null;
-    let resolved = false;
-
-    const cleanupAndResolve = () => {
-      if (resolved) return;
-      resolved = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      try {
-        dc.removeEventListener('bufferedamountlow', listener);
-      } catch (e) {}
-      resolve();
-    };
-
-    const listener = () => {
-      cleanupAndResolve();
-    };
-
-    try {
-      dc.addEventListener('bufferedamountlow', listener);
-    } catch (e) {
-      cleanupAndResolve();
-      return;
-    }
-
-    // Immediate post-registration check in case threshold was crossed during callback setup
-    if (dc.bufferedAmount <= targetThreshold) {
-      cleanupAndResolve();
-      return;
-    }
-
-    timer = setTimeout(() => {
-      cleanupAndResolve();
-    }, timeoutMs);
-  });
-}
 let transferMode     = 'http';   // 'webrtc' | 'http'
 let startTime        = 0;
 let receivedBytes    = 0;
@@ -2436,7 +2410,9 @@ function init() {
   document.getElementById('file-upload-input')?.addEventListener('change', handleUploadFile);
   document.getElementById('btn-retry')?.addEventListener('click', () => {
     resetState();
-    setTimeout(bootstrap, 400);
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      setTimeout(bootstrap, 400);
+    }
   });
   document.getElementById('btn-again')?.addEventListener('click', () => {
     window.location.href = window.location.pathname; // strip query params to go to receive-home
@@ -2540,7 +2516,9 @@ function init() {
   });
 
   initSpotlight();
-  bootstrap();
+  if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+    bootstrap();
+  }
 }
 
 function resetState() {
@@ -2569,6 +2547,9 @@ function resetState() {
 }
 
 async function bootstrap() {
+  if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) {
+    return;
+  }
   const params = new URLSearchParams(window.location.search);
   const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer');
   let localURL = params.get('local');
@@ -2605,7 +2586,17 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      const res = await fetch(`${localURL}/api/meta`, { signal: controller.signal });
+      let metaURL;
+      if (localURL.includes('?')) {
+        const [bBase, bQuery] = localURL.split('?');
+        metaURL = `${bBase.replace(/\/$/, '')}/api/meta?${bQuery}`;
+      } else {
+        metaURL = `${localURL.replace(/\/$/, '')}/api/meta`;
+        const s = params.get('s') || params.get('token');
+        if (s) metaURL += `?s=${encodeURIComponent(s)}`;
+      }
+
+      const res = await fetch(metaURL, { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2788,7 +2779,15 @@ async function startHTTPDownload() {
 
     const reader = res.body.getReader();
     let received = initialOffset;
+    let decryptionKey = null;
     let encBuffer = new Uint8Array(0);
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (e) {
+      console.error("Failed to import decryption key", e);
+      showError("Decryption key error: " + e.message);
+      return;
+    }
 
     while (true) {
       const { done, value } = await reader.read();
@@ -3479,11 +3478,14 @@ async function startWebRTC() {
  */
 function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
   return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState !== 'open') {
+    if (!dc) return resolve();
+    if (dc.readyState !== 'open') {
       return reject(new Error("Data channel is no longer open"));
     }
 
-    dc.bufferedAmountLowThreshold = targetThreshold;
+    try {
+      dc.bufferedAmountLowThreshold = targetThreshold;
+    } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
       return resolve();
@@ -3493,7 +3495,7 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
 
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
-        dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+        try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3506,16 +3508,15 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
       resolve();
     };
 
-    // Attach bufferedamountlow listener
-    dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    try {
+      dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    } catch (e) {}
 
-    // Immediately re-evaluate bufferedAmount after attaching listener
     if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
       return resolve();
     }
 
-    // Polling fallback to check for buffer drain or closed channel
     intervalId = setInterval(() => {
       if (dc.readyState !== 'open') {
         cleanup();
@@ -3528,6 +3529,11 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
       }
     }, pollMs);
   });
+}
+
+function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 250) {
+  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
+  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
 }
 
 // ── Phone-to-Laptop Upload Handler ───────────────────────────────────────────
@@ -3697,11 +3703,8 @@ function showDone(name, size, mode) {
     }
     currentShareURL = shareLink;
 
-    // Load QR SVG data URL locally without external network requests
-    const qrImg = document.getElementById('done-qr-img');
-    if (qrImg) {
-      qrImg.src = generateQRCodeDataURL(shareLink);
-    }
+    // Render into the visible canvas, with the image as an automatic fallback.
+    renderQRElements(shareLink, 'done-qr-canvas', 'done-qr-img');
     
     if (doneShare) doneShare.classList.remove('hidden');
   } else {
@@ -3717,7 +3720,8 @@ function showError(msg) {
   if (useOPFS) {
     navigator.storage?.getDirectory().then(root => root.removeEntry('beam_temp').catch(()=>{})).catch(()=>{});
   }
-  document.getElementById('error-msg').textContent = msg;
+  const el = document.getElementById('error-msg');
+  if (el) el.textContent = msg;
   setState('error');
 }
 
@@ -3829,10 +3833,29 @@ async function startSenderSharing() {
     senderPeerConnection = new RTCPeerConnection({ iceServers: getIceServers({}) });
     
     const localCandidates = [];
+    let senderStatePublished = false;
+    let candidatePublishTimer = null;
+    const publishCandidateUpdate = () => {
+      if (!senderStatePublished || candidatePublishTimer !== null) return;
+      candidatePublishTimer = setTimeout(async () => {
+        candidatePublishTimer = null;
+        try {
+          await fetch(`${backend}/relay/state?session=${senderSessionID}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ candidates: localCandidates })
+          });
+        } catch (error) {
+          console.warn('Unable to publish updated ICE candidates:', error);
+        }
+      }, 50);
+    };
+
     senderPeerConnection.onicecandidate = (e) => {
       if (e.candidate) {
         localCandidates.push(e.candidate.toJSON());
       }
+      publishCandidateUpdate();
     };
 
     senderDataChannel = senderPeerConnection.createDataChannel("beamshare", { ordered: true });
@@ -3841,7 +3864,9 @@ async function startSenderSharing() {
     const offer = await senderPeerConnection.createOffer();
     await senderPeerConnection.setLocalDescription(offer);
 
-    await new Promise(resolve => setTimeout(resolve, 2000));
+    // Publish as soon as the first usable route is available. Later candidates
+    // are pushed to the relay instead of blocking QR display.
+    await waitForInitialICECandidate(senderPeerConnection, localCandidates);
 
     setLoadingSub('Publishing SDP offer to relay…');
     const stateRes = await fetch(`${backend}/relay/state?session=${senderSessionID}`, {
@@ -3858,6 +3883,8 @@ async function startSenderSharing() {
       })
     });
     if (!stateRes.ok) throw new Error(`Publish state failed: HTTP ${stateRes.status}`);
+    senderStatePublished = true;
+    publishCandidateUpdate();
 
     const shareURL = new URL(window.location.origin);
     shareURL.searchParams.set('s', senderSessionID);
@@ -3878,13 +3905,8 @@ async function startSenderSharing() {
     shareURL.hash = `k=${keyB64}`;
 
     document.getElementById('send-url-input').value = shareURL.href;
-    const sendQrImg = document.getElementById('send-qr-img');
-    if (sendQrImg) {
-      renderQRCode(shareURL.href, sendQrImg);
-    }
-    const sendQrCanvas = document.getElementById('send-qr-canvas');
-    if (sendQrCanvas) {
-      renderQRCode(shareURL.href, sendQrCanvas);
+    if (!renderQRElements(shareURL.href, 'send-qr-canvas', 'send-qr-img')) {
+      throw new Error('Could not generate the sharing QR code');
     }
     
     document.getElementById('send-link-section').classList.remove('hidden');
@@ -3897,6 +3919,7 @@ async function startSenderSharing() {
     startSenderPolling(backend);
 
   } catch (err) {
+    console.error("startSenderSharing error:", err);
     showError(`Sender setup failed: ${err.message}`);
   }
 }
@@ -4013,8 +4036,8 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
       reader.readAsArrayBuffer(chunkBlob);
     });
 
-    while (dc.bufferedAmount > 1024 * 1024 || senderPaused) {
-      if (dc.readyState !== 'open') throw new Error("Data channel is no longer open");
+    while ((dc && dc.bufferedAmount > 1024 * 1024) || senderPaused) {
+      if (!dc || dc.readyState !== 'open') throw new Error("Data channel is no longer open");
       if (dc.bufferedAmount > 1024 * 1024) {
         await waitForBufferedAmountLow(dc, 512 * 1024);
       } else if (senderPaused) {
@@ -4056,10 +4079,10 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
 
   if (senderAborted) return;
 
-  if (dc.bufferedAmount > 0) {
+  if (dc && dc.bufferedAmount > 0) {
     await waitForBufferedAmountLow(dc, 0);
   }
-  dc.send("EOF");
+  if (dc) dc.send("EOF");
   document.getElementById('send-status-label').textContent = "Transfer Complete!";
 }
 
@@ -4235,7 +4258,9 @@ function switchTab(tab) {
   if (tab === 'receive') {
     receiveBtn?.classList.add('active');
     sendBtn?.classList.remove('active');
-    bootstrap();
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      bootstrap();
+    }
   } else {
     sendBtn?.classList.add('active');
     receiveBtn?.classList.remove('active');
@@ -4659,16 +4684,45 @@ function generateQRCodeDataURL(text) {
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
 }
 
-function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 25) {
-  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
-  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
+function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750) {
+  if (!peerConnection || peerConnection.iceGatheringState === undefined ||
+      peerConnection.iceGatheringState === 'complete' || candidates.length > 0) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      peerConnection.removeEventListener('icecandidate', onCandidate);
+      peerConnection.removeEventListener('icegatheringstatechange', onStateChange);
+      resolve();
+    };
+    const onCandidate = (event) => {
+      if (event.candidate || peerConnection.iceGatheringState === 'complete') finish();
+    };
+    const onStateChange = () => {
+      if (peerConnection.iceGatheringState === 'complete') finish();
+    };
+
+    if (typeof peerConnection.addEventListener !== 'function') {
+      finish();
+      return;
+    }
+    peerConnection.addEventListener('icecandidate', onCandidate);
+    peerConnection.addEventListener('icegatheringstatechange', onStateChange);
+    timer = setTimeout(finish, timeoutMs);
+  });
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    init,
     waitForBufferedAmountLow,
     waitForDataChannelBuffer,
+    waitForInitialICECandidate,
     uploadFileP2P,
     sendWebRTCFile,
     generateQRCodeSVG,
@@ -4690,6 +4744,8 @@ if (typeof module !== 'undefined' && module.exports) {
     stripAnsi,
     parseAnsiToHtml,
     renderQRCode,
+    renderQRElements,
+    showDone,
     handleSenderFileSelect,
     startSenderSharing,
     get_senderEncryptionKey: () => senderEncryptionKey,
@@ -4699,6 +4755,7 @@ if (typeof module !== 'undefined' && module.exports) {
     extractKeyFragment,
     parseDecryptionKeyFromHash,
     parseSessionInput,
-    getIceServers
+    getIceServers,
+    init
   };
 }
