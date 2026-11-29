@@ -1000,6 +1000,11 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 	ts := httptest.NewServer(srv.Mux())
 	defer ts.Close()
 
+	if tr, ok := ts.Client().Transport.(*http.Transport); ok {
+		tr.MaxIdleConns = 64
+		tr.MaxIdleConnsPerHost = 64
+	}
+
 	stopCh := make(chan struct{})
 	var wg sync.WaitGroup
 
@@ -1023,7 +1028,7 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 						_, _ = io.Copy(io.Discard, resp.Body)
 						resp.Body.Close()
 					}
-					time.Sleep(1 * time.Millisecond)
+					time.Sleep(time.Millisecond)
 				}
 			}
 		}()
@@ -1048,7 +1053,7 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 						assert.NoError(t, err)
 						assert.NotEmpty(t, body)
 					}
-					time.Sleep(1 * time.Millisecond)
+					time.Sleep(time.Millisecond)
 				}
 			}
 		}()
