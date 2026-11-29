@@ -333,9 +333,15 @@ describe('Gaze Web Receiver Test Suite', () => {
     // Start SSE streaming
     const ssePromise = app.startHTTPSSE();
 
-    // Allow microtasks/clearIDB to run so onmessage is assigned
-    for (let i = 0; i < 50; i++) {
-      if (mockSourceInstance && typeof mockSourceInstance.onmessage === 'function') break;
+    // Allow microtasks/clearIDB to run so livepipe state is active and onmessage is assigned
+    for (
+      let i = 0;
+      i < 50 &&
+      (!mockSourceInstance ||
+        typeof mockSourceInstance.onmessage !== 'function' ||
+        document.getElementById('state-livepipe').classList.contains('hidden'));
+      i++
+    ) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
 
