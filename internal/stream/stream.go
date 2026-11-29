@@ -49,16 +49,16 @@ type StreamOptions struct {
 
 // StartStream cancels any active worker goroutine and starts a new worker streaming from the requested offset.
 func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts StreamOptions) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
 	m.mu.Lock()
 	if m.cond == nil {
 		m.cond = sync.NewCond(&m.mu)
 	}
 	if m.cancelFunc != nil {
 		m.cancelFunc()
-	}
-
-	if parentCtx == nil {
-		parentCtx = context.Background()
 	}
 
 	prevDone := m.activeDone

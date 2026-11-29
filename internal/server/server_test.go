@@ -1610,3 +1610,93 @@ func TestAuthMiddleware(t *testing.T) {
 		assert.Equal(t, http.StatusOK, respSW.StatusCode)
 	})
 }
+
+func TestConcurrentMetaDownloadAndUpload(t *testing.T) {
+	tmpDir := t.TempDir()
+	filePath := filepath.Join(tmpDir, "testfile.txt")
+	require.NoError(t, os.WriteFile(filePath, []byte("hello world"), 0644))
+
+	srv, err := New(filePath, 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Mux())
+	defer ts.Close()
+
+	httpClient := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 32,
+		},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+
+	// Routine 1: call UpdateSharedFile repeatedly
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		i := 0
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				i++
+				newName := fmt.Sprintf("file_%d.txt", i)
+				srv.UpdateSharedFile(filePath, newName, int64(100+i))
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
+	// Routine 2: query /api/meta concurrently
+	for k := 0; k < 5; k++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					resp, err := httpClient.Get(ts.URL + "/api/meta?token=" + srv.Token())
+					if err == nil {
+						assert.Equal(t, http.StatusOK, resp.StatusCode)
+						_, _ = io.Copy(io.Discard, resp.Body)
+						resp.Body.Close()
+					}
+					time.Sleep(500 * time.Microsecond)
+				}
+			}
+		}()
+	}
+
+	// Routine 3: query /api/download concurrently
+	for k := 0; k < 5; k++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					resp, err := httpClient.Get(ts.URL + "/api/download?token=" + srv.Token())
+					if err == nil {
+						assert.Equal(t, http.StatusOK, resp.StatusCode)
+						_, _ = io.Copy(io.Discard, resp.Body)
+						resp.Body.Close()
+					}
+					time.Sleep(500 * time.Microsecond)
+				}
+			}
+		}()
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	close(stopCh)
+	wg.Wait()
+}
