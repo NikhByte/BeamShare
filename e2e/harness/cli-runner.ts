@@ -174,8 +174,8 @@ export function startBeamSender(options: {
     if (resolved || isCheckingPort) return;
 
     // Check if output contains URLs (including session token query string if present)
-    const numericIPMatch = output.match(/(http:\/\/(?:127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+):\d+(?:\/\?s=[^&\s#]+)?)\s+\(numeric IP\)/);
-    const directMatch = numericIPMatch || output.match(/http:\/\/(?:127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+):\d+(?:\/\?s=[^&\s#]+)?(?![^\s]*&local=)/);
+    const numericIPMatch = output.match(/(http:\/\/(?:127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+):\d+(?:\/\?(?:s|token)=[^&\s#]+)?)\s+\(numeric IP\)/);
+    const directMatch = numericIPMatch || output.match(/http:\/\/(?:127\.0\.0\.1|localhost|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+):\d+(?:\/\?(?:s|token)=[^&\s#]+)?(?![^\s]*&local=)/);
     const webrtcMatch = output.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
     const relayMatch = output.match(/http:\/\/[^\s]+[\?&]s=[^&\s#]+&local=[^\s]*/);
 
