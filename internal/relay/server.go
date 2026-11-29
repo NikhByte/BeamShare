@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/beamshare/beam/internal/assets"
@@ -50,6 +51,11 @@ type Session struct {
 
 	pendingDownload *DownloadRequest
 	downloadNotify  chan struct{}
+	activePollers   atomic.Int32
+}
+
+func (s *Session) ActivePollers() int {
+	return int(s.activePollers.Load())
 }
 
 func (s *Session) Close(err error) {
@@ -69,14 +75,58 @@ func (s *Session) Close(err error) {
 		close(s.UploadReq)
 	}
 	s.closePipesIfMatchLocked(nil, nil, err)
+	s.pendingDownload = nil
+	if s.downloadNotify != nil {
+		select {
+		case <-s.downloadNotify:
+		default:
+		}
+	}
 	s.mu.Unlock()
+}
 
-	s.ClearDownloadQueue()
+func (s *Session) ensureContextDone() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		if s.closed {
+			cancel(fmt.Errorf("session closed"))
+		}
+		s.ctx = ctx
+		s.cancel = cancel
+	}
+	return s.ctx.Done()
+}
+
+func (s *Session) contextDone() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return nil
+	}
+	return s.ctx.Done()
+}
+
+func (s *Session) contextErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return nil
+	}
+	return s.ctx.Err()
 }
 
 func (s *Session) EnqueueDownload(req DownloadRequest) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.enqueueDownloadLocked(req)
+}
+
+func (s *Session) enqueueDownloadLocked(req DownloadRequest) bool {
+	if s.closed {
+		return false
+	}
 	reqCopy := req
 	s.pendingDownload = &reqCopy
 	select {
@@ -141,37 +191,64 @@ func (s *Session) CloseUploadPipesIfMatch(pr *io.PipeReader, pw *io.PipeWriter, 
 }
 
 func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
-	if pr == nil || s.UploadPipeR == pr {
-		if s.UploadPipeW != nil {
+	closePipeWriter := func(w **io.PipeWriter) {
+		if *w != nil {
 			if err != nil {
-				s.UploadPipeW.CloseWithError(err)
+				(*w).CloseWithError(err)
 			} else {
-				s.UploadPipeW.Close()
+				(*w).Close()
 			}
-			s.UploadPipeW = nil
+			*w = nil
 		}
-		if s.UploadPipeR != nil {
+	}
+	closePipeReader := func(r **io.PipeReader) {
+		if *r != nil {
 			if err != nil {
-				s.UploadPipeR.CloseWithError(err)
+				(*r).CloseWithError(err)
 			} else {
-				s.UploadPipeR.Close()
+				(*r).Close()
 			}
-			s.UploadPipeR = nil
+			*r = nil
 		}
-	} else {
-		if pw != nil {
-			if err != nil {
-				pw.CloseWithError(err)
-			} else {
-				pw.Close()
+	}
+
+	if pr == nil && pw == nil {
+		closePipeWriter(&s.UploadPipeW)
+		closePipeReader(&s.UploadPipeR)
+		return
+	}
+
+	uploadR := s.UploadPipeR
+	uploadW := s.UploadPipeW
+	matched := (pr != nil && s.UploadPipeR == pr) || (pw != nil && s.UploadPipeW == pw)
+
+	if matched {
+		if err != nil {
+			closePipeWriter(&s.UploadPipeW)
+			closePipeReader(&s.UploadPipeR)
+		} else {
+			if pw != nil && s.UploadPipeW == pw {
+				closePipeWriter(&s.UploadPipeW)
+			}
+			if pr != nil && s.UploadPipeR == pr {
+				closePipeReader(&s.UploadPipeR)
+				closePipeWriter(&s.UploadPipeW)
 			}
 		}
-		if pr != nil {
-			if err != nil {
-				pr.CloseWithError(err)
-			} else {
-				pr.Close()
-			}
+	}
+
+	if pw != nil && pw != uploadW {
+		if err != nil {
+			pw.CloseWithError(err)
+		} else {
+			pw.Close()
+		}
+	}
+	if pr != nil && pr != uploadR {
+		if err != nil {
+			pr.CloseWithError(err)
+		} else {
+			pr.Close()
 		}
 	}
 }
@@ -225,21 +302,35 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 		return
 	}
 
-	matched := false
+	dataR := s.DataPipeR
+	dataW := s.DataPipeW
+	uploadR := s.UploadPipeR
+	uploadW := s.UploadPipeW
 
-	if (pr != nil && s.DataPipeR == pr) || (pw != nil && s.DataPipeW == pw) {
+	matchData := (pr != nil && s.DataPipeR == pr) || (pw != nil && s.DataPipeW == pw)
+	matchUpload := (pr != nil && s.UploadPipeR == pr) || (pw != nil && s.UploadPipeW == pw)
+
+	if matchData {
 		closePipeWriter(&s.DataPipeW)
 		closePipeReader(&s.DataPipeR)
-		matched = true
 	}
 
-	if (pr != nil && s.UploadPipeR == pr) || (pw != nil && s.UploadPipeW == pw) {
-		closePipeWriter(&s.UploadPipeW)
-		closePipeReader(&s.UploadPipeR)
-		matched = true
+	if matchUpload {
+		if err != nil {
+			closePipeWriter(&s.UploadPipeW)
+			closePipeReader(&s.UploadPipeR)
+		} else {
+			if pw != nil && s.UploadPipeW == pw {
+				closePipeWriter(&s.UploadPipeW)
+			}
+			if pr != nil && s.UploadPipeR == pr {
+				closePipeReader(&s.UploadPipeR)
+				closePipeWriter(&s.UploadPipeW)
+			}
+		}
 	}
 
-	if !matched {
+	if !matchData && !matchUpload {
 		if pw != nil {
 			if err != nil {
 				pw.CloseWithError(err)
@@ -252,6 +343,21 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 				pr.CloseWithError(err)
 			} else {
 				pr.Close()
+			}
+		}
+	} else {
+		if pr != nil && pr != dataR && pr != uploadR {
+			if err != nil {
+				pr.CloseWithError(err)
+			} else {
+				pr.Close()
+			}
+		}
+		if pw != nil && pw != dataW && pw != uploadW {
+			if err != nil {
+				pw.CloseWithError(err)
+			} else {
+				pw.Close()
 			}
 		}
 	}
@@ -275,10 +381,15 @@ type failedAttempt struct {
 	firstSeen time.Time
 }
 
+const maxFailedAttemptsEntries = 10000
+
 type Server struct {
 	sessions                 map[string]*Session
+	expiredSessions          map[string]time.Time
 	sessionTTL               time.Duration
 	cleanupInterval          time.Duration
+	UploadTimeout            time.Duration
+	uploadTimeout            time.Duration
 	rateLimitWindow          time.Duration
 	rateLimitCleanupInterval time.Duration
 	stopChan                 chan struct{}
@@ -289,7 +400,6 @@ type Server struct {
 	mu                       sync.Mutex
 	failedAttemptsMu         sync.Mutex
 	failedAttempts           map[string]*failedAttempt
-	uploadTimeout            time.Duration
 }
 
 func NewServer() *Server {
@@ -306,7 +416,7 @@ func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
 		failedAttempts:           make(map[string]*failedAttempt),
 		sessionTTL:               ttl,
 		cleanupInterval:          cleanupInterval,
-		uploadTimeout:            30 * time.Second,
+		UploadTimeout:            30 * time.Second,
 		rateLimitWindow:          1 * time.Minute,
 		rateLimitCleanupInterval: rlInterval,
 		stopChan:                 make(chan struct{}),
@@ -393,45 +503,59 @@ func (s *Server) Stop() {
 	s.wg.Wait()
 }
 
-const maxFailedAttemptsEntries = 10000
-
 func (s *Server) purgeFailedAttempts() {
-	s.failedAttemptsMu.Lock()
-	defer s.failedAttemptsMu.Unlock()
-	now := time.Now()
-	for ip, fa := range s.failedAttempts {
-		if now.Sub(fa.firstSeen) > time.Minute {
-			delete(s.failedAttempts, ip)
-		}
-	}
+	s.SweepExpiredFailedAttempts()
 }
 
 func (s *Server) SweepExpiredSessions() {
+	type expiredEntry struct {
+		id   string
+		sess *Session
+	}
+
 	s.mu.Lock()
 	now := time.Now()
-	var expired []*Session
+	for id, expTime := range s.expiredSessions {
+		if now.Sub(expTime) > time.Minute {
+			delete(s.expiredSessions, id)
+		}
+	}
+	var expired []expiredEntry
 	for id, sess := range s.sessions {
 		sess.mu.Lock()
 		exp := sess.expiresAt
 		sess.mu.Unlock()
 		if !exp.IsZero() && now.After(exp) {
-			expired = append(expired, sess)
-			delete(s.sessions, id)
+			expired = append(expired, expiredEntry{id: id, sess: sess})
 		}
 	}
 	s.mu.Unlock()
 
-	for _, sess := range expired {
-		sess.Close(fmt.Errorf("session expired"))
+	for _, entry := range expired {
+		entry.sess.Close(fmt.Errorf("session expired"))
 	}
 
-	s.failedAttemptsMu.Lock()
-	for ip, fa := range s.failedAttempts {
-		if now.Sub(fa.firstSeen) > time.Minute {
-			delete(s.failedAttempts, ip)
+	if len(expired) > 0 {
+		s.mu.Lock()
+		for _, entry := range expired {
+			if s.sessions[entry.id] == entry.sess {
+				delete(s.sessions, entry.id)
+				if s.expiredSessions == nil {
+					s.expiredSessions = make(map[string]time.Time)
+				}
+				if len(s.expiredSessions) < maxFailedAttemptsEntries {
+					s.expiredSessions[entry.id] = now
+				}
+			}
 		}
+		s.mu.Unlock()
 	}
-	s.failedAttemptsMu.Unlock()
+
+	s.SweepExpiredIPs()
+}
+
+func (s *Server) SweepExpiredIPs() {
+	s.SweepExpiredFailedAttempts()
 }
 
 func (s *Server) GetSession(id string) *Session {
@@ -450,10 +574,13 @@ func (s *Server) getSession(id string) *Session {
 func (s *Server) getUploadTimeout() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.uploadTimeout <= 0 {
-		return 30 * time.Second
+	if s.uploadTimeout > 0 {
+		return s.uploadTimeout
 	}
-	return s.uploadTimeout
+	if s.UploadTimeout > 0 {
+		return s.UploadTimeout
+	}
+	return 30 * time.Second
 }
 
 func (s *Server) getRateLimitWindow() time.Duration {
@@ -480,7 +607,7 @@ func (s *Server) SweepExpiredFailedAttempts() {
 	}
 	now := time.Now()
 	for ip, fa := range s.failedAttempts {
-		if fa != nil && now.Sub(fa.firstSeen) > window {
+		if fa == nil || now.Sub(fa.firstSeen) > window {
 			delete(s.failedAttempts, ip)
 		}
 	}
@@ -511,6 +638,14 @@ func (s *Server) recordFailedAttempt(ip string) {
 	defer s.failedAttemptsMu.Unlock()
 	if s.failedAttempts == nil {
 		s.failedAttempts = make(map[string]*failedAttempt)
+	}
+	if len(s.failedAttempts) >= maxFailedAttemptsEntries {
+		now := time.Now()
+		for k, fa := range s.failedAttempts {
+			if fa == nil || now.Sub(fa.firstSeen) > window {
+				delete(s.failedAttempts, k)
+			}
+		}
 	}
 	fa, ok := s.failedAttempts[ip]
 	if !ok || time.Since(fa.firstSeen) > window {
@@ -588,6 +723,7 @@ func (s *Server) createSession() *Session {
 		ctx:            ctx,
 		cancel:         cancel,
 	}
+	delete(s.expiredSessions, id)
 	s.sessions[id] = sess
 
 	return sess
@@ -719,9 +855,47 @@ func respondWithDownload(w http.ResponseWriter, dlReq DownloadRequest) {
 	json.NewEncoder(w).Encode(resp)
 }
 
+func (s *Server) lookupPollSession(id string) (*Session, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions != nil {
+		if sess, ok := s.sessions[id]; ok {
+			return sess, false
+		}
+	}
+	if id != "" && s.expiredSessions != nil {
+		if expTime, ok := s.expiredSessions[id]; ok {
+			if time.Since(expTime) <= time.Minute {
+				return nil, true
+			}
+			delete(s.expiredSessions, id)
+		}
+	}
+	return nil, false
+}
+
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
-	sess := s.getSessionFromQuery(w, r, "session")
+	ip := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
+	}
+	if !s.checkFailedAttempts(ip) {
+		http.Error(w, "rate limit exceeded: too many failed session lookups", http.StatusTooManyRequests)
+		return
+	}
+	id := r.URL.Query().Get("session")
+	if id == "" {
+		id = r.URL.Query().Get("s")
+	}
+	sess, expired := s.lookupPollSession(id)
+	if expired {
+		log.Printf("relay: session %s expired during poll", id)
+		http.Error(w, "session expired", http.StatusGone)
+		return
+	}
 	if sess == nil {
+		s.recordFailedAttempt(ip)
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 
@@ -730,18 +904,12 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if sess.ctx == nil {
-		ctx, cancel := context.WithCancelCause(context.Background())
-		sess.ctx = ctx
-		sess.cancel = cancel
-	}
+	ctxDone := sess.ensureContextDone()
+
+	sess.activePollers.Add(1)
+	defer sess.activePollers.Add(-1)
 
 	for {
-		var ctxDone <-chan struct{}
-		if sess.ctx != nil {
-			ctxDone = sess.ctx.Done()
-		}
-
 		select {
 		case answer, ok := <-sess.AnswerReady:
 			if !ok {
@@ -820,10 +988,7 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 
 	go func() {
-		var sessDone <-chan struct{}
-		if sess.ctx != nil {
-			sessDone = sess.ctx.Done()
-		}
+		sessDone := sess.contextDone()
 		select {
 		case <-done:
 			return
@@ -1132,7 +1297,29 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !sess.EnqueueDownload(DownloadRequest{Offset: offset, Range: rangeHdr}) {
+	pr, pw := io.Pipe()
+
+	sess.mu.Lock()
+	var enqueued bool
+	if !sess.closed {
+		if sess.DataPipeR != nil || sess.DataPipeW != nil {
+			sess.closePipesIfMatchLocked(sess.DataPipeR, sess.DataPipeW, fmt.Errorf("replaced by new download request"))
+		}
+		sess.DataPipeR = pr
+		sess.DataPipeW = pw
+		sess.RequestedOffset = offset
+		sess.SenderOffset = 0
+		enqueued = sess.enqueueDownloadLocked(DownloadRequest{Offset: offset, Range: rangeHdr})
+	}
+	sess.mu.Unlock()
+
+	var downloadErr error
+	defer func() {
+		sess.ClosePipesIfMatch(pr, pw, downloadErr)
+	}()
+
+	if !enqueued {
+		downloadErr = fmt.Errorf("download queue full")
 		http.Error(w, "Download queue full", http.StatusServiceUnavailable)
 		return
 	}
@@ -1143,31 +1330,11 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}
 
-	pr, pw := io.Pipe()
-
-	sess.mu.Lock()
-	if sess.DataPipeR != nil || sess.DataPipeW != nil {
-		sess.closePipesIfMatchLocked(sess.DataPipeR, sess.DataPipeW, fmt.Errorf("replaced by new download request"))
-	}
-	sess.DataPipeR = pr
-	sess.DataPipeW = pw
-	sess.RequestedOffset = offset
-	sess.SenderOffset = 0
-	sess.mu.Unlock()
-
-	var downloadErr error
-	defer func() {
-		sess.ClosePipesIfMatch(pr, pw, downloadErr)
-	}()
-
 	done := make(chan struct{})
 	defer close(done)
 
 	go func() {
-		var sessDone <-chan struct{}
-		if sess.ctx != nil {
-			sessDone = sess.ctx.Done()
-		}
+		sessDone := sess.contextDone()
 		select {
 		case <-done:
 			return
@@ -1240,16 +1407,20 @@ func (sr *seekingReader) Read(p []byte) (int, error) {
 	if sr.ctx != nil && sr.ctx.Err() != nil {
 		return 0, sr.ctx.Err()
 	}
-	if sr.sess != nil && sr.sess.ctx != nil && sr.sess.ctx.Err() != nil {
-		return 0, sr.sess.ctx.Err()
+	if sr.sess != nil {
+		if err := sr.sess.contextErr(); err != nil {
+			return 0, err
+		}
 	}
 
 	for {
 		if sr.ctx != nil && sr.ctx.Err() != nil {
 			return 0, sr.ctx.Err()
 		}
-		if sr.sess != nil && sr.sess.ctx != nil && sr.sess.ctx.Err() != nil {
-			return 0, sr.sess.ctx.Err()
+		if sr.sess != nil {
+			if err := sr.sess.contextErr(); err != nil {
+				return 0, err
+			}
 		}
 
 		if !sr.initDone {
@@ -1351,30 +1522,19 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 	w.Write(pngBytes)
 }
 
-type timeoutWriter struct {
-	pw       *io.PipeWriter
-	timeout  time.Duration
-	mu       sync.Mutex
-	timedOut bool
+type activityWriter struct {
+	w        io.Writer
+	activity chan struct{}
 }
 
-func (tw *timeoutWriter) Write(p []byte) (int, error) {
-	if tw.timeout <= 0 {
-		return tw.pw.Write(p)
+func (aw *activityWriter) Write(p []byte) (int, error) {
+	n, err := aw.w.Write(p)
+	if n > 0 {
+		select {
+		case aw.activity <- struct{}{}:
+		default:
+		}
 	}
-	timer := time.AfterFunc(tw.timeout, func() {
-		tw.mu.Lock()
-		tw.timedOut = true
-		tw.mu.Unlock()
-		tw.pw.CloseWithError(fmt.Errorf("upload write timeout: idle for %v", tw.timeout))
-	})
-	n, err := tw.pw.Write(p)
-	timer.Stop()
-	tw.mu.Lock()
-	if tw.timedOut {
-		err = fmt.Errorf("upload write timeout: idle for %v", tw.timeout)
-	}
-	tw.mu.Unlock()
 	return n, err
 }
 
@@ -1445,40 +1605,88 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			sess.mu.Unlock()
 
 			var uploadErr error
+			uploadCompleted := false
 			defer func() {
-				if uploadErr != nil || r.Context().Err() != nil {
-					err := uploadErr
-					if err == nil {
-						err = r.Context().Err()
+				if !uploadCompleted {
+					errToClose := uploadErr
+					if errToClose == nil {
+						errToClose = r.Context().Err()
 					}
-					sess.CloseUploadPipesIfMatch(pr, pw, err)
+					if errToClose == nil {
+						errToClose = io.ErrUnexpectedEOF
+					}
+					sess.CloseUploadPipesIfMatch(pr, pw, errToClose)
 				}
 			}()
 
 			done := make(chan struct{})
 			defer close(done)
 
+			activity := make(chan struct{}, 1)
+			aw := &activityWriter{w: pw, activity: activity}
+
+			var timedOut atomic.Bool
+			errTimeout := fmt.Errorf("upload write timeout: inactive for %v", uploadTimeout)
+			rc := http.NewResponseController(w)
+
+			timer := time.NewTimer(uploadTimeout)
+			defer timer.Stop()
+
 			go func() {
-				select {
-				case <-done:
-					return
-				case <-r.Context().Done():
+				var sessDone <-chan struct{}
+				if sess.ctx != nil {
+					sessDone = sess.ctx.Done()
+				}
+				for {
 					select {
 					case <-done:
 						return
-					default:
-						sess.CloseUploadPipesIfMatch(pr, pw, fmt.Errorf("upload context cancelled: %w", r.Context().Err()))
+					case <-activity:
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timer.Reset(uploadTimeout)
+					case <-timer.C:
+						timedOut.Store(true)
+						_ = rc.SetReadDeadline(time.Now())
+						sess.CloseUploadPipesIfMatch(pr, pw, errTimeout)
+						pw.CloseWithError(errTimeout)
+						pr.CloseWithError(errTimeout)
+						return
+					case <-r.Context().Done():
+						select {
+						case <-done:
+							return
+						default:
+							errCtx := fmt.Errorf("upload client context cancelled: %w", r.Context().Err())
+							sess.CloseUploadPipesIfMatch(pr, pw, errCtx)
+							pw.CloseWithError(errCtx)
+							pr.CloseWithError(errCtx)
+							return
+						}
+					case <-sessDone:
+						select {
+						case <-done:
+							return
+						default:
+							errSess := fmt.Errorf("session context cancelled")
+							sess.CloseUploadPipesIfMatch(pr, pw, errSess)
+							pw.CloseWithError(errSess)
+							pr.CloseWithError(errSess)
+							return
+						}
 					}
 				}
 			}()
 
-			tw := &timeoutWriter{
-				pw:      pw,
-				timeout: uploadTimeout,
-			}
-
 			// Stream data to pipe
-			_, uploadErr = io.Copy(tw, part)
+			_, uploadErr = io.Copy(aw, part)
+			if timedOut.Load() {
+				uploadErr = errTimeout
+			}
 			select {
 			case <-r.Context().Done():
 				if uploadErr == nil {
@@ -1488,23 +1696,31 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if uploadErr != nil {
-				pw.CloseWithError(uploadErr)
 				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
+				pw.CloseWithError(uploadErr)
+				pr.CloseWithError(uploadErr)
+				uploadCompleted = true
 				part.Close()
-				if strings.Contains(uploadErr.Error(), "upload write timeout") {
+				if timedOut.Load() || strings.Contains(uploadErr.Error(), "upload write timeout") {
 					http.Error(w, fmt.Sprintf("upload transfer failed: %v", uploadErr), http.StatusGatewayTimeout)
 				} else {
 					http.Error(w, fmt.Sprintf("upload failed: %v", uploadErr), http.StatusInternalServerError)
 				}
 				return
 			}
-			pw.Close()
-			part.Close()
 
 			if r.Context().Err() != nil {
+				uploadErr = fmt.Errorf("upload context cancelled: %w", r.Context().Err())
+				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
+				uploadCompleted = true
+				part.Close()
 				http.Error(w, r.Context().Err().Error(), http.StatusInternalServerError)
 				return
 			}
+
+			sess.CloseUploadPipesIfMatch(nil, pw, nil)
+			uploadCompleted = true
+			part.Close()
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": part.FileName()})
 			return
@@ -1543,6 +1759,10 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 
 	go func() {
+		var sessDone <-chan struct{}
+		if sess.ctx != nil {
+			sessDone = sess.ctx.Done()
+		}
 		select {
 		case <-done:
 			return
@@ -1552,6 +1772,13 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 				return
 			default:
 				sess.CloseUploadPipesIfMatch(pr, pw, fmt.Errorf("pull context cancelled: %w", r.Context().Err()))
+			}
+		case <-sessDone:
+			select {
+			case <-done:
+				return
+			default:
+				sess.CloseUploadPipesIfMatch(pr, pw, fmt.Errorf("session context cancelled"))
 			}
 		}
 	}()
