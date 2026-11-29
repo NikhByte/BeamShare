@@ -201,6 +201,7 @@ describe('Gaze Web Receiver Test Suite', () => {
 
   test('Service Worker Registration & data-sw-ready attribute', async () => {
     const origFetch = global.fetch;
+    const origWindowFetch = window.fetch;
     global.fetch = window.fetch = () => new Promise(() => {});
 
     let readyResolver;
@@ -249,7 +250,8 @@ describe('Gaze Web Receiver Test Suite', () => {
         delete global.navigator.serviceWorker;
       }
     }
-    global.fetch = window.fetch = origFetch;
+    global.fetch = origFetch;
+    window.fetch = origWindowFetch;
   });
 
   test('Render File Metadata Card', () => {
@@ -883,6 +885,7 @@ describe('Gaze Web Sender Test Suite', () => {
     let externalRequests = [];
     global.fetch = window.fetch = async (url) => {
       externalRequests.push(url.toString());
+      if (url.includes('/poll')) return { ok: false, status: 404 };
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
     global.fetch = window.fetch;
