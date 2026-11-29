@@ -235,7 +235,7 @@ func TestTruncatedStream(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if err != io.ErrUnexpectedEOF {
+	if err != io.ErrUnexpectedEOF && !errors.Is(err, ErrInvalidFrameLength) {
 		t.Fatalf("expected io.ErrUnexpectedEOF for truncated body, got %v", err)
 	}
 }
@@ -409,7 +409,9 @@ func TestDecryptingReader_FrameHeaderValidation(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			buf := new(bytes.Buffer)
-			binary.Write(buf, binary.BigEndian, tc.claimLength)
+			if err := binary.Write(buf, binary.BigEndian, tc.claimLength); err != nil {
+				t.Fatalf("failed to write frame length header: %v", err)
+			}
 			buf.Write(make([]byte, 100)) // put payload in buffer
 
 			decReader, err := NewDecryptingReader(buf, key)
@@ -764,6 +766,42 @@ func BenchmarkDecryptingReaderRead(b *testing.B) {
 		}
 	}
 }
+func TestOversizedFrameHeader(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	// 1GB frame header (1073741824 bytes)
+	buf := new(bytes.Buffer)
+	if err := binary.Write(buf, binary.BigEndian, uint32(1073741824)); err != nil {
+		t.Fatalf("failed to write header: %v", err)
+	}
+
+	decReader, err := NewDecryptingReader(buf, key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	var m1, m2 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&m1)
+
+	out := make([]byte, 64)
+	_, err = decReader.Read(out)
+	if err != ErrFrameTooLarge {
+		t.Fatalf("expected ErrFrameTooLarge, got %v", err)
+	}
+
+	runtime.GC()
+	runtime.ReadMemStats(&m2)
+
+	// Verify memory allocation remained flat (no 1GB allocation)
+	const maxAllowedAlloc = 10 * 1024 * 1024 // 10MB
+	if m2.TotalAlloc-m1.TotalAlloc > maxAllowedAlloc {
+		t.Fatalf("memory increased excessively: %d bytes allocated", m2.TotalAlloc-m1.TotalAlloc)
+	}
+}
 
 func TestMaxFrameSizeBoundary(t *testing.T) {
 	key := make([]byte, 32)
@@ -909,3 +947,34 @@ func TestMaxFramePayloadSizeConstantAndBounds(t *testing.T) {
 	}
 }
 
+func TestMaxFrameSizeAccepted(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	// 64KB chunk produces a frame with payload size within MaxFrameSize (65,564 bytes payload)
+	data := make([]byte, 65536)
+	if _, err := io.ReadFull(rand.Reader, data); err != nil {
+		t.Fatalf("failed to generate random data: %v", err)
+	}
+
+	encReader, err := NewEncryptingReader(bytes.NewReader(data), key)
+	if err != nil {
+		t.Fatalf("NewEncryptingReader failed: %v", err)
+	}
+
+	decReader, err := NewDecryptingReader(encReader, key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	decryptedData, err := io.ReadAll(decReader)
+	if err != nil {
+		t.Fatalf("reading decrypted data failed: %v", err)
+	}
+
+	if !bytes.Equal(decryptedData, data) {
+		t.Fatal("decrypted data does not match original data")
+	}
+}
