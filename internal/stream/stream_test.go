@@ -66,6 +66,12 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
+	var hookOnce sync.Once
+	dc.sendHook = func(data []byte) {
+		hookOnce.Do(func() {
+			time.Sleep(10 * time.Millisecond)
+		})
+	}
 	mgr := NewManager()
 	defer mgr.Stop()
 
