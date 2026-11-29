@@ -128,13 +128,22 @@ func New(filePath string, bufferSize int) (*Server, error) {
 
 	s.srv = &http.Server{
 		Addr:         fmt.Sprintf(":%d", port),
-		Handler:      s.rootHandler(),
+		Handler:      s,
 		ReadTimeout:  0, // disable read timeout for large uploads
 		WriteTimeout: 0, // disable write timeout for large downloads
 		IdleTimeout:  120 * time.Second,
 	}
 
 	return s, nil
+}
+
+// ServeHTTP wraps the ServeMux with session token authentication on API endpoints.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
+		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
+		return
+	}
+	s.mux.ServeHTTP(w, r)
 }
 
 // WriteLive broadcasts new input to all connected SSE clients.
@@ -177,13 +186,15 @@ func (s *Server) GetLiveBacklog() []byte {
 	return nil
 }
 
-// Token returns the session token generated for this server session.
+// Token returns the cryptographic session token generated for this server session.
 func (s *Server) Token() string {
 	return s.SessionToken()
 }
 
-// Handler returns the HTTP server's root handler wrapped with authentication and CORS middleware.
-func (s *Server) Handler() http.Handler { return s.srv.Handler }
+// Handler returns the HTTP handler wrapped with authentication and CORS middleware.
+func (s *Server) Handler() http.Handler {
+	return s
+}
 
 // SessionToken returns the active session token.
 func (s *Server) SessionToken() string {
@@ -204,27 +215,20 @@ func (s *Server) SetSessionToken(token string) {
 	s.sessionToken = token
 }
 
-// SetTrustedOrigins explicitly sets trusted web origins for CORS/PNA.
+// SetTrustedOrigins explicitly sets trusted web origins for CORS.
 func (s *Server) SetTrustedOrigins(origins []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.trustedOrigins = append([]string(nil), origins...)
 }
 
-func (s *Server) rootHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
-			s.AuthMiddleware(s.mux).ServeHTTP(w, r)
-			return
-		}
-		s.mux.ServeHTTP(w, r)
-	})
-}
-
 func (s *Server) validateRequestAuth(r *http.Request) bool {
-	var candidates []string
-	if tok := r.Header.Get("X-Beam-Token"); tok != "" {
-		candidates = append(candidates, tok)
+	q := r.URL.Query()
+	candidates := []string{
+		r.Header.Get("X-Beam-Token"),
+		q.Get("token"),
+		q.Get("s"),
+		q.Get("t"),
 	}
 	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
@@ -232,12 +236,6 @@ func (s *Server) validateRequestAuth(r *http.Request) bool {
 		} else {
 			candidates = append(candidates, strings.TrimSpace(authHeader))
 		}
-	}
-	if tok := r.URL.Query().Get("token"); tok != "" {
-		candidates = append(candidates, tok)
-	}
-	if tok := r.URL.Query().Get("s"); tok != "" {
-		candidates = append(candidates, tok)
 	}
 
 	s.mu.RLock()
@@ -269,7 +267,7 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return s.AuthMiddleware(next).ServeHTTP
 }
 
-// AuthMiddleware wraps an http.Handler with session token authentication and token-gated CORS/PNA headers.
+// AuthMiddleware wraps an http.Handler to enforce session token validation and hardened CORS headers.
 func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Value(authCheckedKey) != nil {
@@ -286,14 +284,12 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Authenticated request: reflect exact Origin (never wildcard *)
+		// Authenticated request: reflect exact requesting Origin without wildcard or PNA headers
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 		}
-		w.Header().Set("Access-Control-Allow-Private-Network", "true")
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
 
 		if r.Method == http.MethodOptions {

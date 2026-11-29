@@ -174,8 +174,14 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 
 	// Offer endpoint — receiver fetches this after scanning the QR.
 	mux.HandleFunc("/api/signal/offer", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		setStrictCORS(w, r)
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"sdp":        s.rawOffer,
 			"type":       "offer",
@@ -221,8 +227,14 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 
 	// ICE candidates endpoint — receiver polls this to add remote candidates.
 	mux.HandleFunc("/api/signal/candidates", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		setStrictCORS(w, r)
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
 		cands := s.GetCandidates()
 		json.NewEncoder(w).Encode(cands)
 	})
