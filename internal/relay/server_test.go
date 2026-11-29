@@ -1170,7 +1170,7 @@ func TestServer_SessionExpirationUnblocksBlockedUpload(t *testing.T) {
 	}
 }
 
-func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
+func TestServer_UploadPipeCleanupOnTTLExpiration(t *testing.T) {
 	// Relay server with short TTL (50ms) and fast cleanup interval (10ms)
 	srv := NewServerWithConfig(50*time.Millisecond, 10*time.Millisecond)
 	defer srv.Stop()
