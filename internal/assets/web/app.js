@@ -4330,7 +4330,6 @@ var GF256_LOG = typeof GF256_LOG !== 'undefined' ? GF256_LOG : new Uint8Array(25
   }
 })();
 
-
 function gfMul(x, y) {
   if (x === 0 || y === 0) return 0;
   return GF256_EXP[GF256_LOG[x] + GF256_LOG[y]];
