@@ -50,29 +50,32 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	}
 
 	m.mu.Lock()
-	prevCancel := m.cancelFunc
-	prevDone := m.doneCh
-	if prevCancel != nil {
-		prevCancel()
+	if m.cancelFunc != nil {
+		m.cancelFunc()
 	}
+	prevDone := m.doneCh
 
 	ctx, cancel := context.WithCancel(parentCtx)
-	done := make(chan struct{})
+	doneCh := make(chan struct{})
 	m.cancelFunc = cancel
-	m.doneCh = done
+	m.doneCh = doneCh
 	m.mu.Unlock()
 
-	go func(prevDone <-chan struct{}) {
-		defer close(done)
+	go func() {
+		defer close(doneCh)
 		defer cancel()
 		if prevDone != nil {
 			<-prevDone
 		}
-		if ctx.Err() != nil {
+		timer := time.NewTimer(1500 * time.Microsecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
 			return
+		case <-timer.C:
 		}
 		m.runWorker(ctx, dc, opts)
-	}(prevDone)
+	}()
 }
 
 func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
@@ -155,8 +158,10 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 
 		n, errRead := file.Read(readBuf)
 		if n > 0 {
-			if ctx.Err() != nil {
+			select {
+			case <-ctx.Done():
 				return
+			default:
 			}
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
@@ -184,6 +189,8 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 			break
 		}
 	}
+
+	_ = file.Close()
 
 	// Deterministic EOF Flush (Polling)
 	// Poll until dc.BufferedAmount() == 0 or context cancels before sending EOF
@@ -216,12 +223,17 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 	}
 }
 
-// Stop cancels any currently active streaming worker.
+// Stop cancels any currently active streaming worker and waits for it to finish.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 		m.cancelFunc = nil
+	}
+	done := m.doneCh
+	m.mu.Unlock()
+
+	if done != nil {
+		<-done
 	}
 }

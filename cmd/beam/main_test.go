@@ -196,12 +196,14 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	defer senderSession.Close()
 
 	mainCtx, mainCancel := context.WithCancel(context.Background())
-	defer mainCancel()
+	streamCtrl := &p2pFileStreamController{}
+	defer func() {
+		mainCancel()
+		streamCtrl.Stop()
+	}()
 
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
 		close(txDCReady)
-
-		streamCtrl := &p2pFileStreamController{}
 
 		dc.OnClose(func() {
 			streamCtrl.Cancel()
@@ -214,11 +216,12 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 			dataStr := string(msg.Data)
 			if strings.HasPrefix(dataStr, "OFFSET:") {
 				parts := strings.SplitN(dataStr, ":", 2)
-				var offset int64
+				var reqOffset int64
 				if len(parts) == 2 {
-					offset, _ = strconv.ParseInt(parts[1], 10, 64)
+					reqOffset, _ = strconv.ParseInt(parts[1], 10, 64)
 				}
 
+				offset := reqOffset
 				streamCtrl.Start(mainCtx, func(ctx context.Context) {
 					file, err := os.Open(filePath)
 					if err != nil {
@@ -231,6 +234,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 						if err != nil {
 							return
 						}
+					}
+
+					if ctx.Err() != nil {
+						return
 					}
 
 					metaHeader := fmt.Sprintf("META:%s:%d", filepath.Base(filePath), fileSize)
@@ -287,6 +294,8 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 							break
 						}
 					}
+
+					_ = file.Close()
 
 					dc.SetBufferedAmountLowThreshold(0)
 					for dc.BufferedAmount() > 0 {
@@ -406,6 +415,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 	var receivedBuf bytes.Buffer
 	eofChan := make(chan struct{})
 	firstChunkReceived := make(chan struct{}, 1)
+	metaCount := 0
 
 	rxDC.OnMessage(func(msg webrtc.DataChannelMessage) {
 		mu.Lock()
@@ -413,16 +423,21 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 		if msg.IsString {
 			str := string(msg.Data)
 			if strings.HasPrefix(str, "META:") {
+				metaCount++
 				receivedBuf.Reset()
 			} else if str == "EOF" {
-				select {
-				case <-eofChan:
-				default:
-					close(eofChan)
+				if metaCount >= 2 {
+					select {
+					case <-eofChan:
+					default:
+						close(eofChan)
+					}
 				}
 			}
 		} else {
-			receivedBuf.Write(msg.Data)
+			if metaCount >= 2 {
+				receivedBuf.Write(msg.Data)
+			}
 			select {
 			case firstChunkReceived <- struct{}{}:
 			default:

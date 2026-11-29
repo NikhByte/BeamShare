@@ -277,6 +277,7 @@ type failedAttempt struct {
 
 type Server struct {
 	sessions           map[string]*Session
+	expiredSessions    map[string]time.Time
 	sessionTTL         time.Duration
 	cleanupInterval    time.Duration
 	stopChan           chan struct{}
@@ -361,6 +362,11 @@ func (s *Server) purgeFailedAttempts() {
 func (s *Server) SweepExpiredSessions() {
 	s.mu.Lock()
 	now := time.Now()
+	for id, expTime := range s.expiredSessions {
+		if now.Sub(expTime) > time.Minute {
+			delete(s.expiredSessions, id)
+		}
+	}
 	var expired []*Session
 	for id, sess := range s.sessions {
 		sess.mu.Lock()
@@ -369,6 +375,12 @@ func (s *Server) SweepExpiredSessions() {
 		if !exp.IsZero() && now.After(exp) {
 			expired = append(expired, sess)
 			delete(s.sessions, id)
+			if s.expiredSessions == nil {
+				s.expiredSessions = make(map[string]time.Time)
+			}
+			if len(s.expiredSessions) < maxFailedAttemptsEntries {
+				s.expiredSessions[id] = now
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -499,6 +511,7 @@ func (s *Server) createSession() *Session {
 		ctx:            ctx,
 		cancel:         cancel,
 	}
+	delete(s.expiredSessions, id)
 	s.sessions[id] = sess
 
 	return sess
@@ -630,9 +643,47 @@ func respondWithDownload(w http.ResponseWriter, dlReq DownloadRequest) {
 	json.NewEncoder(w).Encode(resp)
 }
 
+func (s *Server) lookupPollSession(id string) (*Session, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions != nil {
+		if sess, ok := s.sessions[id]; ok {
+			return sess, false
+		}
+	}
+	if id != "" && s.expiredSessions != nil {
+		if expTime, ok := s.expiredSessions[id]; ok {
+			if time.Since(expTime) <= time.Minute {
+				return nil, true
+			}
+			delete(s.expiredSessions, id)
+		}
+	}
+	return nil, false
+}
+
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
-	sess := s.getSessionFromQuery(w, r, "session")
+	ip := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
+	}
+	if !s.checkFailedAttempts(ip) {
+		http.Error(w, "rate limit exceeded: too many failed session lookups", http.StatusTooManyRequests)
+		return
+	}
+	id := r.URL.Query().Get("session")
+	if id == "" {
+		id = r.URL.Query().Get("s")
+	}
+	sess, expired := s.lookupPollSession(id)
+	if expired {
+		log.Printf("relay: session %s expired during poll", id)
+		http.Error(w, "session expired", http.StatusGone)
+		return
+	}
 	if sess == nil {
+		s.recordFailedAttempt(ip)
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 
