@@ -582,7 +582,7 @@ function getBackendURL() {
   return backend;
 }
 
-function getSessionToken(customBackend) {
+function extractExplicitToken(customBackend) {
   const params = new URLSearchParams(window.location.search);
   if (customBackend && customBackend.includes('?')) {
     let raw = customBackend;
@@ -593,20 +593,46 @@ function getSessionToken(customBackend) {
     if (bTok) return bTok;
   }
 
-  let token = params.get('token') || params.get('t');
+  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
   if (token) return token;
 
-  let backend = customBackend || params.get('backend') || params.get('b') || params.get('local') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let backend = customBackend || window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || params.get('local') || '';
   if (backend) {
     const hIdx = backend.indexOf('#');
     if (hIdx !== -1) backend = backend.substring(0, hIdx);
     if (backend.includes('?')) {
-      const q = backend.split('?')[1];
-      const bParams = new URLSearchParams(q);
-      token = bParams.get('token') || bParams.get('t');
+      const bParams = new URLSearchParams(backend.split('?')[1]);
+      token = bParams.get('token') || bParams.get('t') || '';
     }
   }
   return token || '';
+}
+
+function getSessionToken(customBackend) {
+  const explicit = extractExplicitToken(customBackend);
+  if (explicit) return explicit;
+
+  const params = new URLSearchParams(window.location.search);
+  const sources = [
+    customBackend,
+    window.GAZE_BACKEND_URL,
+    window.BACKEND_URL,
+    params.get('backend'),
+    params.get('b'),
+    params.get('local')
+  ];
+  for (const src of sources) {
+    if (src && src.includes('?')) {
+      let raw = src;
+      const hIdx = raw.indexOf('#');
+      if (hIdx !== -1) raw = raw.substring(0, hIdx);
+      try {
+        const sVal = new URLSearchParams(raw.split('?')[1]).get('s');
+        if (sVal) return sVal;
+      } catch (e) {}
+    }
+  }
+  return params.get('s') || '';
 }
 
 function apiPath(path, customBackend) {
@@ -614,7 +640,7 @@ function apiPath(path, customBackend) {
   let rawBackend = customBackend || window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   let backend = customBackend || getBackendURL();
   let s = customBackend ? '' : (params.get('s') || '');
-  let token = getSessionToken(customBackend);
+  let token = extractExplicitToken(customBackend);
 
   if (rawBackend) {
     const hIdx = rawBackend.indexOf('#');
@@ -627,7 +653,7 @@ function apiPath(path, customBackend) {
     }
   }
 
-  if (!s) {
+  if (!s && !customBackend) {
     s = params.get('s') || '';
   }
 
@@ -650,6 +676,7 @@ function apiPath(path, customBackend) {
   if (token && !fullPath.includes('token=')) {
     fullPath = fullPath.includes('?') ? fullPath + '&token=' + encodeURIComponent(token) : fullPath + '?token=' + encodeURIComponent(token);
   }
+
   if (cleanBackend) {
     return cleanBackend + fullPath;
   }
@@ -2669,9 +2696,10 @@ async function bootstrap() {
   const params = new URLSearchParams(window.location.search);
   const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer');
   let localURL = params.get('local');
-  const sessionID = params.get('s');
+  const backendParam = params.get('backend') || params.get('b');
+  const sessionID = params.get('s') || getSessionToken();
 
-  if (!localURL && !sessionID) {
+  if (!localURL && !sessionID && !backendParam) {
     if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || /^(\d{1,3}\.){3}\d{1,3}$/.test(window.location.hostname)) {
       localURL = window.location.origin;
     }
@@ -2684,13 +2712,13 @@ async function bootstrap() {
   if (retryBtn) retryBtn.classList.remove('hidden');
 
   const tabHeader = document.getElementById('tab-header');
-  if (localURL || sessionID) {
+  if (localURL || sessionID || backendParam) {
     if (tabHeader) tabHeader.classList.add('hidden');
   } else {
     if (tabHeader) tabHeader.classList.remove('hidden');
   }
 
-  if (!localURL && !sessionID) {
+  if (!localURL && !sessionID && !backendParam) {
     setState('receive-home');
     setMode('ready', 'Gaze is ready');
     return;
@@ -2808,7 +2836,8 @@ async function startHTTPDownload() {
 
   let decryptionKey = null;
   try {
-    decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    const hash = (typeof window !== 'undefined' && window.location) ? window.location.hash : '';
+    decryptionKey = await parseDecryptionKeyFromHash(hash);
   } catch (err) {
     console.error("Failed to import decryption key", err);
     showError("Decryption key error: " + err.message);
@@ -2895,15 +2924,6 @@ async function startHTTPDownload() {
     }
     const res = await fetch(apiPath('/api/download'), { headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-    let decryptionKey = null;
-    try {
-      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-    } catch(e) {
-      console.error("Failed to import decryption key", e);
-      showError("Decryption key error: " + e.message);
-      return;
-    }
 
     const reader = res.body.getReader();
     let received = initialOffset;
@@ -3300,17 +3320,6 @@ async function startWebRTC() {
       receivedChunks = [];
     }
 
-    let decryptionKey = null;
-    try {
-      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-    } catch(e) {
-      console.error("Failed to import decryption key", e);
-      showError("Decryption key error: " + e.message);
-      if (webrtcDataChannel) webrtcDataChannel.close();
-      pc.close();
-      return;
-    }
-
     setState('downloading');
     startTime     = Date.now();
     updateProgress(initialOffset / totalBytes || 0);
@@ -3322,8 +3331,6 @@ async function startWebRTC() {
       } else {
         dc.onopen = () => dc.send(`OFFSET:${initialOffset}`);
       }
-
-      let encBuffer = new Uint8Array(0);
 
       const chunkQueue = new SequentialChunkQueue({
         highWatermark: 16 * 1024 * 1024,
@@ -3339,78 +3346,22 @@ async function startWebRTC() {
           reject(err);
         },
         writeHandler: async (chunk) => {
-          if (decryptionKey) {
-            let newBuffer = new Uint8Array(encBuffer.length + chunk.length);
-            newBuffer.set(encBuffer, 0);
-            newBuffer.set(chunk, encBuffer.length);
-            encBuffer = newBuffer;
-
-            while (encBuffer.length >= 4) {
-              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
-              const frameLen = dv.getUint32(0, false);
-              if (encBuffer.length >= 4 + frameLen) {
-                const frame = encBuffer.slice(4, 4 + frameLen);
-                encBuffer = encBuffer.slice(4 + frameLen);
-
-                if (frame.length < 12) {
-                  throw new Error("Invalid frame length: shorter than 12-byte nonce size");
-                }
-
-                const nonce = new Uint8Array(frame.subarray(0, 12));
-                const ciphertext = new Uint8Array(frame.subarray(12));
-
-                let decrypted;
-                try {
-                  decrypted = await crypto.subtle.decrypt(
-                    { name: "AES-GCM", iv: nonce },
-                    decryptionKey,
-                    ciphertext
-                  );
-                } catch (decryptErr) {
-                  throw new Error("Decryption failed: " + (decryptErr.message || String(decryptErr)));
-                }
-
-                const decValue = new Uint8Array(decrypted);
-
-                if (diskWritableStream) {
-                  await diskWritableStream.write(decValue);
-                } else if (swPipePort) {
-                  swPipePort.postMessage(decValue);
-                } else if (useIndexedDB) {
-                  await storeChunkIDB(decValue);
-                } else {
-                  receivedChunks.push(decValue);
-                }
-
-                receivedBytes += decValue.length;
-                maybeSaveProgress();
-                if (totalBytes > 0) {
-                  updateProgress(receivedBytes / totalBytes);
-                  updateDLStats(receivedBytes, totalBytes);
-                  updateSpeed(receivedBytes);
-                }
-              } else {
-                break;
-              }
-            }
+          if (diskWritableStream) {
+            await diskWritableStream.write(chunk);
+          } else if (swPipePort) {
+            swPipePort.postMessage(chunk);
+          } else if (useIndexedDB) {
+            await storeChunkIDB(chunk);
           } else {
-            if (diskWritableStream) {
-              await diskWritableStream.write(chunk);
-            } else if (swPipePort) {
-              swPipePort.postMessage(chunk);
-            } else if (useIndexedDB) {
-              await storeChunkIDB(chunk);
-            } else {
-              receivedChunks.push(chunk);
-            }
+            receivedChunks.push(chunk);
+          }
 
-            receivedBytes += chunk.byteLength;
-            maybeSaveProgress();
-            if (totalBytes > 0) {
-              updateProgress(receivedBytes / totalBytes);
-              updateDLStats(receivedBytes, totalBytes);
-              updateSpeed(receivedBytes);
-            }
+          receivedBytes += chunk.byteLength;
+          maybeSaveProgress();
+          if (totalBytes > 0) {
+            updateProgress(receivedBytes / totalBytes);
+            updateDLStats(receivedBytes, totalBytes);
+            updateSpeed(receivedBytes);
           }
         }
       });
@@ -3445,7 +3396,6 @@ async function startWebRTC() {
                     resolve();
                   }
                 } catch (err) {
-                  hasError = true;
                   // Handled in chunkQueue onError callback
                 }
               }
@@ -3465,6 +3415,10 @@ async function startWebRTC() {
                 const frame = msgEncBuffer.slice(4, 4 + frameLen);
                 msgEncBuffer = msgEncBuffer.slice(4 + frameLen);
 
+                if (frameLen < 12) {
+                  throw new Error("Invalid frame length: header smaller than nonce size");
+                }
+
                 const nonce = new Uint8Array(frame.subarray(0, 12));
                 const ciphertext = new Uint8Array(frame.subarray(12));
                 const decrypted = await crypto.subtle.decrypt(
@@ -3480,7 +3434,7 @@ async function startWebRTC() {
             }
           }).catch((err) => {
             showError(`Transfer failed: ${err.message}`);
-            dc.close();
+            try { dc.close(); } catch (closeErr) {}
             reject(err);
           });
         } else {
@@ -3519,62 +3473,10 @@ async function startWebRTC() {
             chunkQueue.enqueue(chunk);
           } catch (err) {
             showError(`Transfer failed: ${err.message}`);
-            dc.close();
+            try { dc.close(); } catch (closeErr) {}
             reject(err);
           }
         }
-
-        const chunk = new Uint8Array(e.data);
-        msgChain = msgChain.then(async () => {
-          if (isTerminated) return;
-
-          if (decryptionKey) {
-            let newBuffer = new Uint8Array(encBuffer.length + chunk.length);
-            newBuffer.set(encBuffer, 0);
-            newBuffer.set(chunk, encBuffer.length);
-            encBuffer = newBuffer;
-
-            while (encBuffer.length >= 4) {
-              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
-              const frameLen = dv.getUint32(0, false);
-              if (encBuffer.length >= 4 + frameLen) {
-                const frame = encBuffer.slice(4, 4 + frameLen);
-                encBuffer = encBuffer.slice(4 + frameLen);
-
-                if (frameLen < 12) {
-                  throw new Error("Invalid frame length: header smaller than nonce size");
-                }
-
-                const nonce = new Uint8Array(frame.subarray(0, 12));
-                const ciphertext = new Uint8Array(frame.subarray(12));
-
-                let decrypted;
-                try {
-                  decrypted = await crypto.subtle.decrypt(
-                    { name: "AES-GCM", iv: nonce },
-                    decryptionKey,
-                    ciphertext
-                  );
-                } catch (decryptErr) {
-                  throw new Error("Decryption failed: corrupted frame or invalid key");
-                }
-
-                const decValue = new Uint8Array(decrypted);
-                chunkQueue.enqueue(decValue);
-              } else {
-                break;
-              }
-            }
-          } else {
-            chunkQueue.enqueue(chunk);
-          }
-        }).catch((err) => {
-          if (isTerminated) return;
-          isTerminated = true;
-          showError(`Transfer failed: ${err.message}`);
-          try { dc.close(); } catch (closeErr) {}
-          reject(err);
-        });
       };
 
       dc.onerror = (e) => reject(new Error('data channel error: ' + e));
@@ -3614,6 +3516,8 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
         try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
+        try { dc.removeEventListener('close', onCloseOrError); } catch (e) {}
+        try { dc.removeEventListener('error', onCloseOrError); } catch (e) {}
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3626,8 +3530,15 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
       resolve();
     };
 
+    const onCloseOrError = () => {
+      cleanup();
+      reject(new Error("Data channel is no longer open"));
+    };
+
     try {
       dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+      dc.addEventListener('close', onCloseOrError);
+      dc.addEventListener('error', onCloseOrError);
     } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
@@ -4858,6 +4769,7 @@ if (typeof module !== 'undefined' && module.exports) {
     VirtualLogViewer,
     startHTTPSSE,
     getBackendURL,
+    getSessionToken,
     apiPath,
     formatBytes,
     mimeLabel,

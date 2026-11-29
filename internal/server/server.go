@@ -190,8 +190,10 @@ func (s *Server) GetLiveBacklog() []byte {
 // Mux returns the underlying ServeMux.
 func (s *Server) Mux() *http.ServeMux { return s.mux }
 
-// Handler returns the http.Handler (including middleware) for the server.
-func (s *Server) Handler() http.Handler { return s.srv.Handler }
+// Handler returns the HTTP handler wrapped with authentication and CORS middleware.
+func (s *Server) Handler() http.Handler {
+	return s
+}
 
 // SessionToken returns the active session token.
 func (s *Server) SessionToken() string {
