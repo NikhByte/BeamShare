@@ -387,6 +387,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			session.Close()
 			session = nil
 		} else {
+			signalMux := http.NewServeMux()
+			session.RegisterHandlers(signalMux)
+			srv.Mux().Handle("/api/signal/", srv.AuthMiddleware(signalMux))
 			if relClient != nil {
 				// We need to convert candidates to map[string]interface{}
 				var mCands []map[string]interface{}
@@ -503,11 +506,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 					}
 				}()
 			}
-
-			// Register /api/signal/* routes on the server's mux wrapped with auth middleware.
-			signalMux := http.NewServeMux()
-			session.RegisterHandlers(signalMux)
-			srv.Mux().Handle("/api/signal/", srv.AuthMiddleware(signalMux))
 
 			session.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 				if state == webrtc.ICEConnectionStateFailed {
@@ -1132,12 +1130,33 @@ func downloadFile(code string, keyOverride ...string) error {
 	if backend == "" {
 		backend = u.Scheme + "://" + u.Host
 	}
+	var backendToken, backendS string
+	if idx := strings.Index(backend, "?"); idx != -1 {
+		if bVals, err := url.ParseQuery(backend[idx+1:]); err == nil {
+			backendToken = bVals.Get("token")
+			if backendToken == "" {
+				backendToken = bVals.Get("t")
+			}
+			backendS = bVals.Get("s")
+		}
+		backend = backend[:idx]
+	}
 	backend = strings.TrimRight(backend, "/")
 
 	s := u.Query().Get("s")
-	token := u.Query().Get("token")
-	if token == "" {
-		token = u.Query().Get("t")
+	if s == "" && backendS != "" {
+		s = backendS
+	}
+	tok := u.Query().Get("token")
+	if tok == "" {
+		tok = u.Query().Get("t")
+	}
+	if tok == "" && backendToken != "" {
+		tok = backendToken
+	}
+	bearerToken := tok
+	if bearerToken == "" {
+		bearerToken = s
 	}
 	k := extractKeyFromURL(u)
 	if k == "" {
@@ -1161,20 +1180,33 @@ func downloadFile(code string, keyOverride ...string) error {
 			return fmt.Errorf("invalid encryption key length: expected 32 bytes, got %d", len(keyBytes))
 		}
 	}
-	metaURL := backend + "/api/meta"
-	var metaQueryParams []string
-	if s != "" {
-		metaQueryParams = append(metaQueryParams, "s="+url.QueryEscape(s))
+	buildAuthQuery := func() string {
+		q := url.Values{}
+		if s != "" {
+			q.Set("s", s)
+		}
+		if tok != "" {
+			q.Set("token", tok)
+		}
+		enc := q.Encode()
+		if enc != "" {
+			return "?" + enc
+		}
+		return ""
 	}
-	if token != "" {
-		metaQueryParams = append(metaQueryParams, "token="+url.QueryEscape(token))
+	authQuery := buildAuthQuery()
+
+	metaURL := backend + "/api/meta" + authQuery
+	reqMeta, err := http.NewRequest(http.MethodGet, metaURL, nil)
+	if err != nil {
+		return fmt.Errorf("create meta request: %w", err)
 	}
-	if len(metaQueryParams) > 0 {
-		metaURL += "?" + strings.Join(metaQueryParams, "&")
+	if bearerToken != "" {
+		reqMeta.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 
 	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
-	respMeta, err := http.Get(metaURL)
+	respMeta, err := http.DefaultClient.Do(reqMeta)
 	if err != nil {
 		return fmt.Errorf("failed to fetch metadata: %w", err)
 	}
@@ -1190,20 +1222,17 @@ func downloadFile(code string, keyOverride ...string) error {
 
 	ui.PrintFileMeta(meta.Name, meta.Size)
 
-	downloadURL := backend + "/api/download"
-	var dlQueryParams []string
-	if s != "" {
-		dlQueryParams = append(dlQueryParams, "s="+url.QueryEscape(s))
+	downloadURL := backend + "/api/download" + authQuery
+	reqDL, err := http.NewRequest(http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return fmt.Errorf("create download request: %w", err)
 	}
-	if token != "" {
-		dlQueryParams = append(dlQueryParams, "token="+url.QueryEscape(token))
-	}
-	if len(dlQueryParams) > 0 {
-		downloadURL += "?" + strings.Join(dlQueryParams, "&")
+	if bearerToken != "" {
+		reqDL.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 
 	fmt.Printf("  %s\n", dimStr("Starting download..."))
-	respDL, err := http.Get(downloadURL)
+	respDL, err := http.DefaultClient.Do(reqDL)
 	if err != nil {
 		return fmt.Errorf("failed to start download: %w", err)
 	}
