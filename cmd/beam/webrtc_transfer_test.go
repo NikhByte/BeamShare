@@ -136,6 +136,7 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, fileName string, fileSize int64, activeSendersCount *int32) {
 	var senderMu sync.Mutex
 	var activeCancel context.CancelFunc
+	var activeDone chan struct{}
 
 	dc.OnClose(func() {
 		senderMu.Lock()
@@ -171,20 +172,42 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 			}
 
 			metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
-			senderMu.Lock()
-			if activeCancel != nil {
-				activeCancel()
+			for {
+				senderMu.Lock()
+				if activeCancel == nil && activeDone == nil {
+					break
+				}
+				prevCancel := activeCancel
+				prevDone := activeDone
+				activeCancel = nil
+				activeDone = nil
+				senderMu.Unlock()
+
+				if prevCancel != nil {
+					prevCancel()
+				}
+				if prevDone != nil {
+					<-prevDone
+				}
 			}
 			transferCtx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
 			activeCancel = cancel
+			activeDone = done
 			errSendMeta := dc.SendText(metaHeader)
-			senderMu.Unlock()
 			if errSendMeta != nil {
+				cancel()
+				close(done)
+				activeCancel = nil
+				activeDone = nil
+				senderMu.Unlock()
 				file.Close()
 				return
 			}
+			senderMu.Unlock()
 
 			go func(ctx context.Context, file *os.File, offset int64) {
+				defer close(done)
 				defer file.Close()
 				if activeSendersCount != nil {
 					atomic.AddInt32(activeSendersCount, 1)

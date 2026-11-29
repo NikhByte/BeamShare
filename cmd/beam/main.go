@@ -384,6 +384,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			session.Close()
 			session = nil
 		} else {
+			signalMux := http.NewServeMux()
+			session.RegisterHandlers(signalMux)
+			srv.Mux().Handle("/api/signal/", srv.AuthMiddleware(signalMux))
 			if relClient != nil {
 				// We need to convert candidates to map[string]interface{}
 				var mCands []map[string]interface{}
@@ -500,11 +503,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 					}
 				}()
 			}
-
-			// Register /api/signal/* routes on the server's mux wrapped with auth middleware.
-			signalMux := http.NewServeMux()
-			session.RegisterHandlers(signalMux)
-			srv.Mux().Handle("/api/signal/", srv.AuthMiddleware(signalMux))
 
 			session.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 				if state == webrtc.ICEConnectionStateFailed {
@@ -1128,9 +1126,26 @@ func downloadFile(code string, keyOverride ...string) error {
 	if backend == "" {
 		backend = u.Scheme + "://" + u.Host
 	}
+	var backendToken string
+	if idx := strings.Index(backend, "?"); idx != -1 {
+		if bVals, err := url.ParseQuery(backend[idx+1:]); err == nil {
+			backendToken = bVals.Get("token")
+			if backendToken == "" {
+				backendToken = bVals.Get("s")
+			}
+		}
+		backend = backend[:idx]
+	}
 	backend = strings.TrimRight(backend, "/")
 
 	s := u.Query().Get("s")
+	tok := u.Query().Get("token")
+	if tok == "" {
+		tok = u.Query().Get("t")
+	}
+	if s == "" && backendToken != "" {
+		s = backendToken
+	}
 	k := extractKeyFromURL(u)
 	if k == "" {
 		k = u.Query().Get("k")
@@ -1154,10 +1169,23 @@ func downloadFile(code string, keyOverride ...string) error {
 		}
 	}
 
-	metaURL := backend + "/api/meta"
-	if s != "" {
-		metaURL += "?s=" + s
+	buildAuthQuery := func() string {
+		q := url.Values{}
+		if s != "" {
+			q.Set("s", s)
+		}
+		if tok != "" {
+			q.Set("token", tok)
+		}
+		enc := q.Encode()
+		if enc != "" {
+			return "?" + enc
+		}
+		return ""
 	}
+	authQuery := buildAuthQuery()
+
+	metaURL := backend + "/api/meta" + authQuery
 
 	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
 	respMeta, err := http.Get(metaURL)
@@ -1176,10 +1204,7 @@ func downloadFile(code string, keyOverride ...string) error {
 
 	ui.PrintFileMeta(meta.Name, meta.Size)
 
-	downloadURL := backend + "/api/download"
-	if s != "" {
-		downloadURL += "?s=" + s
-	}
+	downloadURL := backend + "/api/download" + authQuery
 
 	fmt.Printf("  %s\n", dimStr("Starting download..."))
 	respDL, err := http.Get(downloadURL)
