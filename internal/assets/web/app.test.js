@@ -160,9 +160,11 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.pako = pako;
     window.__BEAM_TEST_ENV__ = true;
 
-    window.fetch = global.fetch = async (url) => {
-      return { ok: true, json: async () => ({}) };
-    };
+    global.fetch = async () => ({
+      ok: true,
+      json: async () => ({ name: 'test.txt', size: 100, mime: 'text/plain' })
+    });
+    window.fetch = global.fetch;
 
     // Load qrcode.min.js and app.js
     const qrcodeLib1 = require('./qrcode.min.js');
