@@ -141,6 +141,12 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.showSaveFilePicker = async () => {}; // mock showSaveFilePicker
     window.QRious = QRious;
     global.QRious = QRious;
+    window.fetch = global.fetch = async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ filename: 'test.dat', size: 1024, mime: 'application/octet-stream' }),
+      text: async () => ''
+    });
     if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
         fillRect: () => {}, clearRect: () => {}, getImageData: () => ({ data: [] }), putImageData: () => {},
@@ -327,9 +333,15 @@ describe('Gaze Web Receiver Test Suite', () => {
     // Start SSE streaming
     const ssePromise = app.startHTTPSSE();
 
-    // Allow microtasks/clearIDB to run so onmessage is assigned
+    // Allow microtasks/clearIDB to run so state-livepipe is shown and onmessage is assigned
     for (let i = 0; i < 50; i++) {
-      if (mockSourceInstance && typeof mockSourceInstance.onmessage === 'function') break;
+      if (
+        mockSourceInstance &&
+        typeof mockSourceInstance.onmessage === 'function' &&
+        !document.getElementById('state-livepipe').classList.contains('hidden')
+      ) {
+        break;
+      }
       await new Promise(resolve => setTimeout(resolve, 10));
     }
 
@@ -881,7 +893,7 @@ describe('Gaze Web Sender Test Suite', () => {
     app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
-    window.fetch = async (url) => {
+    window.fetch = global.fetch = async (url) => {
       externalRequests.push(url.toString());
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
