@@ -3510,7 +3510,7 @@ async function startWebRTC() {
  * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
+function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
   return new Promise((resolve, reject) => {
     if (!dc || (dc.readyState && dc.readyState !== 'open')) {
       return reject(new Error("Data channel is closed or closing"));
@@ -3523,10 +3523,13 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
     }
 
     let intervalId = null;
+    let settled = false;
 
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
         dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+        dc.removeEventListener('close', onCloseOrError);
+        dc.removeEventListener('error', onCloseOrError);
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3535,27 +3538,44 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
     };
 
     const onBufferedAmountLow = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       resolve();
     };
 
-    // Attach bufferedamountlow listener
+    const onCloseOrError = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Data channel is closed or closing"));
+    };
+
+    // Attach bufferedamountlow and lifecycle listeners
     dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    dc.addEventListener('close', onCloseOrError);
+    dc.addEventListener('error', onCloseOrError);
 
     // Immediately re-evaluate bufferedAmount after attaching listener
     if (dc.bufferedAmount <= targetThreshold) {
-      cleanup();
-      return resolve();
+      if (!settled) {
+        settled = true;
+        cleanup();
+        return resolve();
+      }
     }
 
     // Polling fallback to check for buffer drain or closed channel
     intervalId = setInterval(() => {
+      if (settled) return;
       if (dc.readyState && dc.readyState !== 'open') {
+        settled = true;
         cleanup();
         reject(new Error("Data channel is closed or closing"));
         return;
       }
       if (dc.bufferedAmount <= targetThreshold) {
+        settled = true;
         cleanup();
         resolve();
       }
@@ -3563,7 +3583,8 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
   });
 }
 
-function waitForDataChannelBuffer(dc, maxBuffer = 1024 * 1024, targetThreshold = 512 * 1024, pollMs = 250) {
+function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 250) {
+  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
   return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
 }
 
@@ -4063,8 +4084,8 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
       reader.readAsArrayBuffer(chunkBlob);
     });
 
-    while (dc.bufferedAmount > 1024 * 1024 || senderPaused) {
-      if (dc.readyState !== 'open') throw new Error("Data channel is no longer open");
+    while ((dc && dc.bufferedAmount > 1024 * 1024) || senderPaused) {
+      if (!dc || dc.readyState !== 'open') throw new Error("Data channel is no longer open");
       if (dc.bufferedAmount > 1024 * 1024) {
         await waitForBufferedAmountLow(dc, 512 * 1024);
       } else if (senderPaused) {
@@ -4106,8 +4127,10 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
 
   if (senderAborted) return;
 
-  await waitForBufferedAmountLow(dc, 0);
-  dc.send("EOF");
+  if (dc) {
+    await waitForBufferedAmountLow(dc, 0);
+    dc.send("EOF");
+  }
   document.getElementById('send-status-label').textContent = "Transfer Complete!";
 }
 
@@ -4739,11 +4762,6 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
     peerConnection.addEventListener('icegatheringstatechange', onStateChange);
     timer = setTimeout(finish, timeoutMs);
   });
-}
-
-function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 25) {
-  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
-  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
 }
 
 if (typeof module !== 'undefined' && module.exports) {
