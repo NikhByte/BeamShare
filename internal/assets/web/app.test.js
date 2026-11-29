@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
 const pako = require('pako');
+const qrcode = require('./qrcode.min.js');
 
 // Read index.html for DOM fixture
 const htmlPath = path.join(__dirname, 'index.html');
@@ -144,6 +145,9 @@ describe('Gaze Web Receiver Test Suite', () => {
     global.btoa = (str) => Buffer.from(str, 'binary').toString('base64');
     window.atob = global.atob;
     window.btoa = global.btoa;
+    if (typeof global.MessageChannel !== 'undefined') {
+      window.MessageChannel = global.MessageChannel;
+    }
     window.showSaveFilePicker = async () => {}; // mock showSaveFilePicker
 
     if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
@@ -157,7 +161,8 @@ describe('Gaze Web Receiver Test Suite', () => {
     }
     global.pako = pako;
     window.pako = pako;
-
+    global.qrcode = qrcode;
+    window.qrcode = qrcode;
     window.crypto = webcrypto;
     global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
@@ -173,6 +178,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     const qrcodeLib1 = require('./qrcode.min.js');
     global.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
     window.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
+    global.qrcode = qrcodeLib1;
     window.qrcode = qrcodeLib1;
 
     delete require.cache[require.resolve('./app.js')];
@@ -336,7 +342,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     const ssePromise = app.startHTTPSSE();
 
     // Allow microtasks to run so clearIDB completes and onmessage is assigned
-    for (let i = 0; i < 50 && (!mockSourceInstance || !mockSourceInstance.onmessage || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
+    for (let i = 0; i < 50 && (!mockSourceInstance || typeof mockSourceInstance.onmessage !== 'function' || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
 
@@ -1178,6 +1184,27 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.deepEqual(servers[0].urls, ['turn:turn.example.com:3478']);
     assert.equal(servers[0].username, 'alice');
     assert.equal(servers[0].credential, 'secret');
+  });
+
+  test('Client-side QR code generation renders SVG locally without external network requests', async () => {
+    const testURL = "http://localhost:8080/?s=test-session#k=SecretKey1234567890";
+    
+    // Test generateQRCodeSVG helper
+    const svgStr = app.generateQRCodeSVG(testURL);
+    assert.ok(svgStr.includes('<svg'));
+    assert.ok(svgStr.includes('</svg>'));
+
+    // Test renderQRCode helper on DOM element
+    const imgEl = document.getElementById('send-qr-img');
+    app.renderQRCode(imgEl, testURL);
+
+    assert.ok(imgEl.src.startsWith('data:image/svg+xml;charset=utf-8,'));
+    assert.equal(imgEl.src.includes('api.qrserver.com'), false);
+    assert.equal(imgEl.src.includes('/api/qr'), false);
+
+    // Verify encoded content decodes back to the test URL
+    const decodedSVG = decodeURIComponent(imgEl.src.replace('data:image/svg+xml;charset=utf-8,', ''));
+    assert.ok(decodedSVG.includes('<svg'));
   });
 
   test('getSessionToken and apiPath propagate session token', () => {

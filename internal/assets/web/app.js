@@ -3020,6 +3020,7 @@ async function startHTTPSSE() {
   useIndexedDB = !useDiskStream;
   if (useIndexedDB) {
     await clearIDB();
+    setState('livepipe');
   }
 
   source.onmessage = (event) => {
@@ -3873,6 +3874,7 @@ function initSpotlight() {
   });
 }
 
+
 // ── Format helpers ────────────────────────────────────────────────────────────
 function formatBytes(bytes) {
   if (!bytes || bytes === 0) return '0 B';
@@ -4223,6 +4225,7 @@ function QR8BitByte(data) {
 }
 
 function generateClientQRCodeDataURL(text) {
+  if (!text) return '';
   var qr;
   try {
     qr = QRCodeGenerator(0, 'M');
@@ -4251,7 +4254,10 @@ function generateClientQRCodeDataURL(text) {
             if (qr.isDark(r, c)) ctx.fillRect(c * cellSize + margin, r * cellSize + margin, cellSize, cellSize);
           }
         }
-        return canvas.toDataURL('image/png');
+        var pngUrl = canvas.toDataURL('image/png');
+        if (typeof pngUrl === 'string' && pngUrl.startsWith('data:image/')) {
+          return pngUrl;
+        }
       }
     } catch (e) {}
   }
@@ -5209,7 +5215,9 @@ if (typeof module !== 'undefined' && module.exports) {
     waitForInitialICECandidate,
     uploadFileP2P,
     sendWebRTCFile,
-
+    generateQRCodeSVG,
+    generateQRCodeDataURL,
+    generateClientQRCodeDataURL,
     SequentialChunkQueue,
     WebRTCStreamDecrypter,
     decompressOffer,
@@ -5240,8 +5248,6 @@ if (typeof module !== 'undefined' && module.exports) {
     parseDecryptionKeyFromHash,
     parseSessionInput,
     getIceServers,
-    generateClientQRCodeDataURL,
-    generateQRCodeDataURL,
     renderClientQRCode
   };
 }
