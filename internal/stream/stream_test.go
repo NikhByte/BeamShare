@@ -74,12 +74,6 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
-	var hookOnce sync.Once
-	dc.sendHook = func(data []byte) {
-		hookOnce.Do(func() {
-			time.Sleep(10 * time.Millisecond)
-		})
-	}
 	mgr := NewManager()
 	defer mgr.Stop()
 
@@ -108,7 +102,7 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 
 	// Hold initial stream in backpressure after META so cancellation deterministically
 	// interrupts an active in-flight worker before it emits chunks
-	dc.SetBufferedAmount(1500 * 1024)
+	dc.SetBufferedAmount(2 * 1024 * 1024)
 	mgr.StartStream(context.Background(), dc, opts1)
 	require.Eventually(t, func() bool {
 		dc.mu.Lock()
@@ -286,7 +280,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	done := make(chan struct{})
 
-	// Hook into Send and SendText to deterministically verify EOF is sent only after BufferedAmount == 0
+	// Hook into Send and SendText to track when buffer clears and EOF is sent
 	dc.sendHook = func(data []byte) {
 		// Simulation: when chunks are sent, simulate buffered data in DataChannel
 		dc.bufferedAmount = 500 * 1024
@@ -313,7 +307,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	mgr.StartStream(context.Background(), dc, opts)
 
-	// Wait until the chunk has been sent and bufferedAmount is 500KB
+	// Wait until the chunk has been sent and bufferedAmount is simulated at 500KB
 	require.Eventually(t, func() bool {
 		dc.mu.Lock()
 		defer dc.mu.Unlock()
