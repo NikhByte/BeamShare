@@ -149,7 +149,6 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 		if waitPrev != nil {
 			<-waitPrev
 		}
-
 		if ctx.Err() != nil {
 			return
 		}

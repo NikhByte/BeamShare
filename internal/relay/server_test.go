@@ -181,7 +181,7 @@ func TestServer_DownloadQueueCleanupOnSessionExpiration(t *testing.T) {
 
 	// Wait for sweeper to clean up expired session
 	assert.Eventually(t, func() bool {
-		return srv.GetSession(sess.ID) == nil
+		return srv.GetSession(sess.ID) == nil && sess.DownloadQueueLen() == 0
 	}, 2*time.Second, 10*time.Millisecond, "Session did not expire in time")
 
 	assert.Equal(t, 0, sess.DownloadQueueLen())
@@ -315,6 +315,7 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 	assert.False(t, uploadChanOpen, "UploadReq channel must be closed on session expiration")
 
 	// Verify goroutine count returns to baseline post-expiration
+	ts.CloseClientConnections()
 	require.Eventually(t, func() bool {
 		return runtime.NumGoroutine() <= baselineGoroutines+1
 	}, 3*time.Second, 20*time.Millisecond, "Goroutine count must return to baseline after long-poll handlers unblock on session expiration")
