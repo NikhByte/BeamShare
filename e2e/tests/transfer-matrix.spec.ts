@@ -139,16 +139,20 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
 
       await waitForServiceWorkerReady(page);
 
-      // Click Download File button with concurrent download event listener
-      const [download] = await Promise.all([
-        page.waitForEvent('download', { timeout: 30000 }),
-        page.click('#btn-download'),
-      ]);
+      await page.screenshot({ path: '/tmp/transfer-matrix-sw-ready.png' });
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
+
+      // Click Download File button
+      await page.click('#btn-download');
 
       // State transition: downloading -> done
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
       await expect(page.locator('#done-title')).toHaveText(/Transfer complete|File Shared/i);
 
+      await page.screenshot({ path: '/tmp/transfer-matrix-done.png' });
+
+      const download = await downloadPromise;
       const downloadPath = await download.path();
       expect(downloadPath).toBeTruthy();
 
@@ -180,7 +184,22 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
 
       // Modify local parameter to point to an unreachable port (simulate restricted firewalled LAN)
       const relayURL = new URL(parsed.relayDisplayURL!);
-      relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+      const localVal = relayURL.searchParams.get('local');
+      if (localVal) {
+        try {
+          const localObj = new URL(localVal);
+          const token = localObj.searchParams.get('token');
+          if (token) {
+            relayURL.searchParams.set('local', `http://127.0.0.1:0/?token=${token}`);
+          } else {
+            relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+          }
+        } catch (e) {
+          relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+        }
+      } else {
+        relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+      }
 
       await page.goto(relayURL.toString());
       await waitForServiceWorkerReady(page);
@@ -189,15 +208,18 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
 
-      // Click Download button with concurrent download event listener
-      const [download] = await Promise.all([
-        page.waitForEvent('download', { timeout: 30000 }),
-        page.click('#btn-download'),
-      ]);
+      await waitForServiceWorkerReady(page);
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
+
+      // Click Download button
+      await page.click('#btn-download');
 
       // State transition to downloading -> done via relay stream
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
       await expect(page.locator('#done-title')).toHaveText(/Transfer complete|File Shared/i);
+
+      const download = await downloadPromise;
 
       const downloadPath = await download.path();
       expect(downloadPath).toBeTruthy();
@@ -236,12 +258,15 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // Unregister route interceptor after WebRTC failure fallback completes
       await page.unroute('**/api/signal/**');
 
-      const [download] = await Promise.all([
-        page.waitForEvent('download', { timeout: 30000 }),
-        page.click('#btn-download'),
-      ]);
+      await waitForServiceWorkerReady(page);
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
+
+      await page.click('#btn-download');
 
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+
+      const download = await downloadPromise;
 
       const downloadPath = await download.path();
       expect(downloadPath).toBeTruthy();
