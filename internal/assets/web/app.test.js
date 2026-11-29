@@ -239,11 +239,6 @@ describe('Gaze Web Receiver Test Suite', () => {
       } catch (e) {}
     }
 
-    const originalFetch = global.fetch;
-    const mockFetch = async () => new Promise(() => {});
-    global.fetch = mockFetch;
-    window.fetch = mockFetch;
-
     try {
       app.init();
 
@@ -255,15 +250,13 @@ describe('Gaze Web Receiver Test Suite', () => {
 
       assert.equal(document.documentElement.getAttribute('data-sw-ready'), 'true');
     } finally {
-      global.fetch = originalFetch;
-      window.fetch = originalFetch;
+      global.fetch = origFetch;
+      window.fetch = origWindowFetch;
       delete window.navigator.serviceWorker;
       if (typeof global.navigator !== 'undefined') {
         delete global.navigator.serviceWorker;
       }
     }
-    global.fetch = origFetch;
-    window.fetch = origWindowFetch;
   });
 
   test('Render File Metadata Card', () => {
