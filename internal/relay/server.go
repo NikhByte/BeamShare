@@ -120,6 +120,10 @@ func (s *Session) contextErr() error {
 func (s *Session) EnqueueDownload(req DownloadRequest) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.enqueueDownloadLocked(req)
+}
+
+func (s *Session) enqueueDownloadLocked(req DownloadRequest) bool {
 	if s.closed {
 		return false
 	}
@@ -1237,7 +1241,29 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !sess.EnqueueDownload(DownloadRequest{Offset: offset, Range: rangeHdr}) {
+	pr, pw := io.Pipe()
+
+	sess.mu.Lock()
+	var enqueued bool
+	if !sess.closed {
+		if sess.DataPipeR != nil || sess.DataPipeW != nil {
+			sess.closePipesIfMatchLocked(sess.DataPipeR, sess.DataPipeW, fmt.Errorf("replaced by new download request"))
+		}
+		sess.DataPipeR = pr
+		sess.DataPipeW = pw
+		sess.RequestedOffset = offset
+		sess.SenderOffset = 0
+		enqueued = sess.enqueueDownloadLocked(DownloadRequest{Offset: offset, Range: rangeHdr})
+	}
+	sess.mu.Unlock()
+
+	var downloadErr error
+	defer func() {
+		sess.ClosePipesIfMatch(pr, pw, downloadErr)
+	}()
+
+	if !enqueued {
+		downloadErr = fmt.Errorf("download queue full")
 		http.Error(w, "Download queue full", http.StatusServiceUnavailable)
 		return
 	}
@@ -1247,23 +1273,6 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.WriteHeader(http.StatusOK)
 	}
-
-	pr, pw := io.Pipe()
-
-	sess.mu.Lock()
-	if sess.DataPipeR != nil || sess.DataPipeW != nil {
-		sess.closePipesIfMatchLocked(sess.DataPipeR, sess.DataPipeW, fmt.Errorf("replaced by new download request"))
-	}
-	sess.DataPipeR = pr
-	sess.DataPipeW = pw
-	sess.RequestedOffset = offset
-	sess.SenderOffset = 0
-	sess.mu.Unlock()
-
-	var downloadErr error
-	defer func() {
-		sess.ClosePipesIfMatch(pr, pw, downloadErr)
-	}()
 
 	done := make(chan struct{})
 	defer close(done)

@@ -287,8 +287,8 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					return
 				}
 				dcSendMu.Lock()
-				var ctx context.Context
-				ctx, senderCancel = context.WithCancel(mainCtx)
+				ctx, cancel := context.WithCancel(mainCtx)
+				senderCancel = cancel
 				done := make(chan struct{})
 				senderDone = done
 				dcSendMu.Unlock()
@@ -297,6 +297,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 				go func(ctx context.Context, reqOffset int64) {
 					defer func() {
+						cancel()
 						close(done)
 						senderWg.Done()
 					}()
