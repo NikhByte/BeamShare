@@ -133,10 +133,23 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 }
 
 // setupSenderDataChannelHandler simulates the session.OnOpen logic from main.go
-func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, fileName string, fileSize int64, activeSendersCount *int32) {
+func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, fileName string, fileSize int64, activeSendersCount *int32) func() {
 	var senderMu sync.Mutex
 	var activeCancel context.CancelFunc
 	var activeDone chan struct{}
+
+	stopSender := func() {
+		senderMu.Lock()
+		if activeCancel != nil {
+			activeCancel()
+			activeCancel = nil
+		}
+		done := activeDone
+		senderMu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}
 
 	dc.OnClose(func() {
 		senderMu.Lock()
@@ -165,25 +178,25 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 			}
 			prevDone := activeDone
 			transferCtx, cancel := context.WithCancel(context.Background())
-			done := make(chan struct{})
+			doneCh := make(chan struct{})
 			activeCancel = cancel
-			activeDone = done
+			activeDone = doneCh
 			senderMu.Unlock()
 
-			go func(ctx context.Context, reqOffset int64) {
+			go func(ctx context.Context, waitPrev <-chan struct{}, done chan<- struct{}) {
 				defer close(done)
-				if prevDone != nil {
-					<-prevDone
+				if activeSendersCount != nil {
+					atomic.AddInt32(activeSendersCount, 1)
+					defer atomic.AddInt32(activeSendersCount, -1)
 				}
+				if waitPrev != nil {
+					<-waitPrev
+				}
+
 				select {
 				case <-ctx.Done():
 					return
 				default:
-				}
-
-				if activeSendersCount != nil {
-					atomic.AddInt32(activeSendersCount, 1)
-					defer atomic.AddInt32(activeSendersCount, -1)
 				}
 
 				file, err := os.Open(filePath)
@@ -192,8 +205,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 				defer file.Close()
 
-				if reqOffset > 0 {
-					_, err = file.Seek(reqOffset, io.SeekStart)
+				if offset > 0 {
+					_, err = file.Seek(offset, io.SeekStart)
 					if err != nil {
 						return
 					}
@@ -220,7 +233,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				})
 
 				buffer := make([]byte, 64*1000) // 64KB chunk size
-				totalSent := reqOffset
+				totalSent := offset
 
 				for {
 					select {
@@ -266,6 +279,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 					}
 				}
 
+				_ = file.Close()
+
 				dc.SetBufferedAmountLowThreshold(0)
 				for dc.BufferedAmount() > 0 {
 					select {
@@ -283,9 +298,11 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 
 				dc.SendText("EOF")
-			}(transferCtx, offset)
+			}(transferCtx, prevDone, doneCh)
 		}
 	})
+
+	return stopSender
 }
 
 func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
@@ -302,7 +319,8 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	defer receiverPC.Close()
 
 	var activeSenders int32
-	setupSenderDataChannelHandler(senderDC, testFile, "large_test.bin", int64(len(fileData)), &activeSenders)
+	stopSender := setupSenderDataChannelHandler(senderDC, testFile, "large_test.bin", int64(len(fileData)), &activeSenders)
+	defer stopSender()
 
 	var rxMu sync.Mutex
 	var receivedBytes bytes.Buffer
@@ -343,10 +361,10 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	// Send initial OFFSET:0
 	require.NoError(t, receiverDC.SendText("OFFSET:0"))
 
-	// Wait deterministically until initial stream begins
+	// Wait until initial transfer emits its META header before overriding offset
 	select {
 	case <-firstMetaCh:
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for initial META header")
 	}
 
@@ -389,7 +407,8 @@ func TestWebRTCTransfer_BufferCloningAndIntegrity(t *testing.T) {
 	defer senderPC.Close()
 	defer receiverPC.Close()
 
-	setupSenderDataChannelHandler(senderDC, testFile, "integrity_test.bin", int64(fileSize), nil)
+	stopSender := setupSenderDataChannelHandler(senderDC, testFile, "integrity_test.bin", int64(fileSize), nil)
+	defer stopSender()
 
 	var rxMu sync.Mutex
 	var receivedBytes bytes.Buffer
@@ -436,7 +455,8 @@ func TestWebRTCTransfer_BackpressureAndEOFDrain(t *testing.T) {
 	defer senderPC.Close()
 	defer receiverPC.Close()
 
-	setupSenderDataChannelHandler(senderDC, testFile, "backpressure_test.bin", int64(len(fileData)), nil)
+	stopSender := setupSenderDataChannelHandler(senderDC, testFile, "backpressure_test.bin", int64(len(fileData)), nil)
+	defer stopSender()
 
 	eofCh := make(chan struct{})
 	var rxBytes int64
