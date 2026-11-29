@@ -1147,6 +1147,10 @@ func downloadFile(code string, keyOverride ...string) error {
 	if token == "" && backendToken != "" {
 		token = backendToken
 	}
+	bearerToken := token
+	if bearerToken == "" {
+		bearerToken = s
+	}
 	k := extractKeyFromURL(u)
 	if k == "" {
 		k = u.Query().Get("k")
@@ -1189,10 +1193,13 @@ func downloadFile(code string, keyOverride ...string) error {
 	metaURL := backend + "/api/meta" + authQuery
 	reqMeta, err := http.NewRequest(http.MethodGet, metaURL, nil)
 	if err != nil {
-		return fmt.Errorf("invalid meta request: %w", err)
+		return fmt.Errorf("create meta request: %w", err)
 	}
 	if token != "" {
 		reqMeta.Header.Set("X-Beam-Token", token)
+	}
+	if bearerToken != "" {
+		reqMeta.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 
 	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
@@ -1215,10 +1222,13 @@ func downloadFile(code string, keyOverride ...string) error {
 	downloadURL := backend + "/api/download" + authQuery
 	reqDL, err := http.NewRequest(http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return fmt.Errorf("invalid download request: %w", err)
+		return fmt.Errorf("create download request: %w", err)
 	}
 	if token != "" {
 		reqDL.Header.Set("X-Beam-Token", token)
+	}
+	if bearerToken != "" {
+		reqDL.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 
 	fmt.Printf("  %s\n", dimStr("Starting download..."))

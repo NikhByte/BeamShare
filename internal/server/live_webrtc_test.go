@@ -26,7 +26,7 @@ func TestLiveStreamPipeSSE(t *testing.T) {
 	srv, err := New("", 10*1024*1024) // Live Pipe mode
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Mux())
+	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
 	// Write initial backlog
