@@ -85,6 +85,38 @@ func (s *Session) Close(err error) {
 	s.mu.Unlock()
 }
 
+func (s *Session) ensureContextDone() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		if s.closed {
+			cancel(fmt.Errorf("session closed"))
+		}
+		s.ctx = ctx
+		s.cancel = cancel
+	}
+	return s.ctx.Done()
+}
+
+func (s *Session) contextDone() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return nil
+	}
+	return s.ctx.Done()
+}
+
+func (s *Session) contextErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return nil
+	}
+	return s.ctx.Err()
+}
+
 func (s *Session) EnqueueDownload(req DownloadRequest) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -812,14 +844,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess.mu.Lock()
-	if sess.ctx == nil {
-		ctx, cancel := context.WithCancelCause(context.Background())
-		sess.ctx = ctx
-		sess.cancel = cancel
-	}
-	ctxDone := sess.ctx.Done()
-	sess.mu.Unlock()
+	ctxDone := sess.ensureContextDone()
 
 	sess.activePollers.Add(1)
 	defer sess.activePollers.Add(-1)
@@ -903,10 +928,7 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 
 	go func() {
-		var sessDone <-chan struct{}
-		if sess.ctx != nil {
-			sessDone = sess.ctx.Done()
-		}
+		sessDone := sess.contextDone()
 		select {
 		case <-done:
 			return
@@ -1247,10 +1269,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 
 	go func() {
-		var sessDone <-chan struct{}
-		if sess.ctx != nil {
-			sessDone = sess.ctx.Done()
-		}
+		sessDone := sess.contextDone()
 		select {
 		case <-done:
 			return
@@ -1323,16 +1342,20 @@ func (sr *seekingReader) Read(p []byte) (int, error) {
 	if sr.ctx != nil && sr.ctx.Err() != nil {
 		return 0, sr.ctx.Err()
 	}
-	if sr.sess != nil && sr.sess.ctx != nil && sr.sess.ctx.Err() != nil {
-		return 0, sr.sess.ctx.Err()
+	if sr.sess != nil {
+		if err := sr.sess.contextErr(); err != nil {
+			return 0, err
+		}
 	}
 
 	for {
 		if sr.ctx != nil && sr.ctx.Err() != nil {
 			return 0, sr.ctx.Err()
 		}
-		if sr.sess != nil && sr.sess.ctx != nil && sr.sess.ctx.Err() != nil {
-			return 0, sr.sess.ctx.Err()
+		if sr.sess != nil {
+			if err := sr.sess.contextErr(); err != nil {
+				return 0, err
+			}
 		}
 
 		if !sr.initDone {
