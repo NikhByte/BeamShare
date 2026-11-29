@@ -33,7 +33,7 @@ func TestLiveStreamPipeSSE(t *testing.T) {
 	srv.WriteLive([]byte("log line 1\nlog line 2\n"))
 
 	// Connect Client 1 SSE
-	req1, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream", nil)
+	req1, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?s="+srv.SessionToken(), nil)
 	require.NoError(t, err)
 
 	resp1, err := http.DefaultClient.Do(req1)
@@ -67,7 +67,7 @@ func TestLiveStreamPipeSSE(t *testing.T) {
 	assert.Equal(t, "log line 3\n", dataEv["payload"])
 
 	// Connect Client 2 SSE and verify it receives complete accumulated backlog
-	req2, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream", nil)
+	req2, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?s="+srv.SessionToken(), nil)
 	require.NoError(t, err)
 	resp2, err := http.DefaultClient.Do(req2)
 	require.NoError(t, err)
@@ -246,9 +246,9 @@ func TestWebRTCDataChannelChunkingAndBackpressure(t *testing.T) {
 	err = os.WriteFile(filePath, testPayload, 0644)
 	require.NoError(t, err)
 
-	// Perform sender chunked transfer with backpressure check
 	var senderWg sync.WaitGroup
 	senderWg.Add(1)
+	// Perform sender chunked transfer with backpressure check
 	go func() {
 		defer senderWg.Done()
 		file, err := os.Open(filePath)
@@ -303,6 +303,8 @@ func TestWebRTCDataChannelChunkingAndBackpressure(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for P2P chunked transfer completion")
 	}
+
+	senderWg.Wait()
 }
 
 func TestWebRTCDataChannelPauseResumeSignaling(t *testing.T) {
