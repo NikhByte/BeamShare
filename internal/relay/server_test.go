@@ -292,11 +292,19 @@ func TestServer_UploadHandlerContextCancellation(t *testing.T) {
 	boundary := "---------------------------123456789"
 	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
 
+	writerDone := make(chan struct{})
 	go func() {
+		defer close(writerDone)
 		header := fmt.Sprintf("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.txt\"\r\nContent-Type: text/plain\r\n\r\n", boundary)
-		bodyW.Write([]byte(header))
+		if _, err := bodyW.Write([]byte(header)); err != nil {
+			return
+		}
 		for i := 0; i < 100; i++ {
-			time.Sleep(10 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
 			_, err := bodyW.Write([]byte("data chunk\n"))
 			if err != nil {
 				return
@@ -329,6 +337,7 @@ func TestServer_UploadHandlerContextCancellation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Upload handler did not terminate on context cancellation")
 	}
+	<-writerDone
 
 	require.Eventually(t, func() bool {
 		sess.mu.Lock()
@@ -366,13 +375,27 @@ func TestServer_PullHandlerContextCancellation(t *testing.T) {
 	pullErrCh := make(chan error, 1)
 	go func() {
 		resp, err := httpClient.Do(req)
-		if err == nil {
-			resp.Body.Close()
+		if err != nil {
+			pullErrCh <- err
+			return
 		}
-		pullErrCh <- err
+		defer resp.Body.Close()
+		_, errRead := io.ReadAll(resp.Body)
+		pullErrCh <- errRead
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	writeReady := make(chan error, 1)
+	go func() {
+		_, wErr := pw.Write([]byte("chunk"))
+		writeReady <- wErr
+	}()
+
+	select {
+	case wErr := <-writeReady:
+		require.NoError(t, wErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Timed out waiting for pull handler to read from upload pipe")
+	}
 
 	pullCancel()
 
@@ -478,7 +501,7 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 
 	// Verify goroutine count increased while polls are active
 	require.Eventually(t, func() bool {
-		return runtime.NumGoroutine() >= baselineGoroutines+numPollers
+		return sess.ActivePolls() == numPollers && runtime.NumGoroutine() >= baselineGoroutines+numPollers
 	}, 2*time.Second, 10*time.Millisecond, "Goroutine count should increase when long-polling HTTP handlers are blocked")
 
 	sess.mu.Lock()
@@ -676,14 +699,17 @@ func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
 	require.NoError(t, err)
 	writer.Close()
 
-	// Receiver goroutine to pull the new file
+	// Receiver goroutine to pull the new file once UploadPipeR is replaced
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		sess.mu.Lock()
-		prNew := sess.UploadPipeR
-		sess.mu.Unlock()
-		if prNew != nil {
-			io.ReadAll(prNew)
+		for i := 0; i < 200; i++ {
+			sess.mu.Lock()
+			prNew := sess.UploadPipeR
+			sess.mu.Unlock()
+			if prNew != nil && prNew != prOld {
+				io.ReadAll(prNew)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	}()
 
@@ -846,6 +872,7 @@ func TestServer_HandlePull_ClientDisconnectContextCleanup(t *testing.T) {
 	sess := srv.createSession()
 
 	pr, pw := io.Pipe()
+	defer pw.Close()
 	sess.mu.Lock()
 	sess.UploadPipeR = pr
 	sess.UploadPipeW = pw
@@ -868,7 +895,18 @@ func TestServer_HandlePull_ClientDisconnectContextCleanup(t *testing.T) {
 		pullErrCh <- errRead
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	writeReady := make(chan error, 1)
+	go func() {
+		_, wErr := pw.Write([]byte("chunk"))
+		writeReady <- wErr
+	}()
+
+	select {
+	case wErr := <-writeReady:
+		require.NoError(t, wErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Timed out waiting for pull handler to read from upload pipe")
+	}
 
 	// Cancel pull request context
 	cancel()
@@ -941,6 +979,7 @@ func TestServer_SessionExpirationUnblocksBlockedUpload(t *testing.T) {
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 
 	client := newTestHTTPClient()
+	defer client.CloseIdleConnections()
 	respChan := make(chan *http.Response, 1)
 	errChan := make(chan error, 1)
 
@@ -992,6 +1031,7 @@ func TestServer_SessionSweeperUnblocksUploads(t *testing.T) {
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
+	defer http.DefaultClient.CloseIdleConnections()
 
 	sess := srv.createSession()
 
@@ -1046,6 +1086,7 @@ func TestServer_ReallocatingUploadPipesClosesPreviousPipes(t *testing.T) {
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
+	defer http.DefaultClient.CloseIdleConnections()
 
 	sess := srv.createSession()
 
@@ -1184,6 +1225,8 @@ func TestServer_ReassignUploadPipesClosesPreviousPipes(t *testing.T) {
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 
 	client := newTestHTTPClient()
+	defer client.CloseIdleConnections()
+	defer http.DefaultClient.CloseIdleConnections()
 	resp, err := client.Do(req)
 	require.NoError(t, err)
 	resp.Body.Close()

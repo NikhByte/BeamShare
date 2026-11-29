@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/beamshare/beam/internal/assets"
@@ -50,6 +51,11 @@ type Session struct {
 
 	pendingDownload *DownloadRequest
 	downloadNotify  chan struct{}
+	activePolls     atomic.Int32
+}
+
+func (s *Session) ActivePolls() int {
+	return int(s.activePolls.Load())
 }
 
 func (s *Session) Close(err error) {
@@ -631,18 +637,19 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sess.mu.Lock()
 	if sess.ctx == nil {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		sess.ctx = ctx
 		sess.cancel = cancel
 	}
+	ctxDone := sess.ctx.Done()
+	sess.mu.Unlock()
+
+	sess.activePolls.Add(1)
+	defer sess.activePolls.Add(-1)
 
 	for {
-		var ctxDone <-chan struct{}
-		if sess.ctx != nil {
-			ctxDone = sess.ctx.Done()
-		}
-
 		select {
 		case answer, ok := <-sess.AnswerReady:
 			if !ok {
