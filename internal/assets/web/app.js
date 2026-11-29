@@ -2459,7 +2459,9 @@ function init() {
   document.getElementById('file-upload-input')?.addEventListener('change', handleUploadFile);
   document.getElementById('btn-retry')?.addEventListener('click', () => {
     resetState();
-    setTimeout(bootstrap, 400);
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      setTimeout(bootstrap, 400);
+    }
   });
   document.getElementById('btn-again')?.addEventListener('click', () => {
     window.location.href = window.location.pathname; // strip query params to go to receive-home
@@ -2563,7 +2565,9 @@ function init() {
   });
 
   initSpotlight();
-  bootstrap();
+  if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+    bootstrap();
+  }
 }
 
 function resetState() {
@@ -2592,6 +2596,9 @@ function resetState() {
 }
 
 async function bootstrap() {
+  if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) {
+    return;
+  }
   const params = new URLSearchParams(window.location.search);
   const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer');
   let localURL = params.get('local');
@@ -3558,6 +3565,11 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
   });
 }
 
+function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 250) {
+  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
+  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
+}
+
 // ── Phone-to-Laptop Upload Handler ───────────────────────────────────────────
 async function uploadFileP2P(file, dc = webrtcDataChannel) {
   if (!dc || dc.readyState !== 'open') {
@@ -3742,8 +3754,8 @@ function showError(msg) {
   if (useOPFS) {
     navigator.storage?.getDirectory().then(root => root.removeEntry('beam_temp').catch(()=>{})).catch(()=>{});
   }
-  const errEl = document.getElementById('error-msg');
-  if (errEl) errEl.textContent = msg;
+  const el = document.getElementById('error-msg');
+  if (el) el.textContent = msg;
   setState('error');
 }
 
@@ -3941,6 +3953,7 @@ async function startSenderSharing() {
     startSenderPolling(backend);
 
   } catch (err) {
+    console.error("startSenderSharing error:", err);
     showError(`Sender setup failed: ${err.message}`);
   }
 }
@@ -4057,8 +4070,8 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
       reader.readAsArrayBuffer(chunkBlob);
     });
 
-    while (dc.bufferedAmount > 1024 * 1024 || senderPaused) {
-      if (dc.readyState !== 'open') throw new Error("Data channel is no longer open");
+    while ((dc && dc.bufferedAmount > 1024 * 1024) || senderPaused) {
+      if (!dc || dc.readyState !== 'open') throw new Error("Data channel is no longer open");
       if (dc.bufferedAmount > 1024 * 1024) {
         await waitForBufferedAmountLow(dc, 512 * 1024);
       } else if (senderPaused) {
@@ -4100,10 +4113,10 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
 
   if (senderAborted) return;
 
-  if (dc.bufferedAmount > 0) {
+  if (dc && dc.bufferedAmount > 0) {
     await waitForBufferedAmountLow(dc, 0);
   }
-  dc.send("EOF");
+  if (dc) dc.send("EOF");
   document.getElementById('send-status-label').textContent = "Transfer Complete!";
 }
 
@@ -4279,7 +4292,9 @@ function switchTab(tab) {
   if (tab === 'receive') {
     receiveBtn?.classList.add('active');
     sendBtn?.classList.remove('active');
-    bootstrap();
+    if (typeof window === 'undefined' || !window.__BEAM_TEST_ENV__) {
+      bootstrap();
+    }
   } else {
     sendBtn?.classList.add('active');
     receiveBtn?.classList.remove('active');
@@ -4735,11 +4750,6 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
     peerConnection.addEventListener('icegatheringstatechange', onStateChange);
     timer = setTimeout(finish, timeoutMs);
   });
-}
-
-function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 25) {
-  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
-  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
 }
 
 if (typeof module !== 'undefined' && module.exports) {
