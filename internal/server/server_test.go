@@ -49,7 +49,7 @@ func TestUploadDownloadLargeFile(t *testing.T) {
 	srv, err := New("", 10*1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	token := srv.Token()
@@ -111,7 +111,7 @@ func TestUploadInterruptedFile(t *testing.T) {
 	srv, err := New("", 10*1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	bodyReader, bodyWriter := io.Pipe()
@@ -168,7 +168,7 @@ func TestUploadPathTraversalAndPermissions(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	traversalFilenames := []struct {
@@ -225,7 +225,7 @@ func TestLiveStream_ClientCleanupOnUpdateSharedFile(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -276,7 +276,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 	srv, err := New(filePath, 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	token := srv.SessionToken()
@@ -369,7 +369,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 	})
 
 	t.Run("CORS Preflight", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/download?s="+token, nil)
+		req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/download?token="+srv.Token(), nil)
 		require.NoError(t, err)
 
 		resp, err := http.DefaultClient.Do(req)
@@ -385,7 +385,7 @@ func TestServer_CacheControlHeaders(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	respIndex, err := http.Get(ts.URL + "/")
@@ -402,11 +402,11 @@ func TestServer_CacheControlHeaders(t *testing.T) {
 	assert.Equal(t, "/", respSW.Header.Get("Service-Worker-Allowed"))
 }
 
-func TestPNAHeaders(t *testing.T) {
+func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	token := srv.SessionToken()
@@ -441,7 +441,7 @@ func TestPNAHeaders(t *testing.T) {
 			if strings.Contains(ep.path, "?") {
 				delim = "&"
 			}
-			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path+delim+"s="+token, nil)
+			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path+delim+"token="+token, nil)
 			require.NoError(t, err)
 
 			resp, err := http.DefaultClient.Do(req)
@@ -449,24 +449,72 @@ func TestPNAHeaders(t *testing.T) {
 			defer resp.Body.Close()
 
 			assert.Equal(t, http.StatusNoContent, resp.StatusCode)
-			assert.Equal(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 		})
 
-		t.Run(fmt.Sprintf("Authenticated %s %s", ep.method, ep.path), func(t *testing.T) {
-			delim := "?"
-			if strings.Contains(ep.path, "?") {
-				delim = "&"
-			}
+		t.Run(fmt.Sprintf("Unauthenticated %s %s", ep.method, ep.path), func(t *testing.T) {
 			var req *http.Request
 			if ep.method == http.MethodPost {
 				var b bytes.Buffer
 				writer := multipart.NewWriter(&b)
 				writer.Close()
-				req, err = http.NewRequest(http.MethodPost, ts.URL+ep.path+delim+"s="+token, &b)
+				req, err = http.NewRequest(http.MethodPost, ts.URL+ep.path, &b)
 				require.NoError(t, err)
 				req.Header.Set("Content-Type", writer.FormDataContentType())
 			} else {
-				req, err = http.NewRequest(ep.method, ts.URL+ep.path+delim+"s="+token, nil)
+				req, err = http.NewRequest(ep.method, ts.URL+ep.path, nil)
+				require.NoError(t, err)
+			}
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run(fmt.Sprintf("Authenticated query token %s", ep.path), func(t *testing.T) {
+			sep := "?"
+			if bytes.Contains([]byte(ep.path), []byte("?")) {
+				sep = "&"
+			}
+			reqURL := ts.URL + ep.path + sep + "token=" + srv.Token()
+			var req *http.Request
+			if ep.method == http.MethodPost {
+				var b bytes.Buffer
+				writer := multipart.NewWriter(&b)
+				writer.Close()
+				req, err = http.NewRequest(http.MethodPost, reqURL, &b)
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", writer.FormDataContentType())
+			} else {
+				req, err = http.NewRequest(ep.method, reqURL, nil)
+				require.NoError(t, err)
+			}
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run(fmt.Sprintf("Authenticated Bearer header %s", ep.path), func(t *testing.T) {
+			var req *http.Request
+			if ep.method == http.MethodPost {
+				var b bytes.Buffer
+				writer := multipart.NewWriter(&b)
+				writer.Close()
+				req, err = http.NewRequest(http.MethodPost, ts.URL+ep.path, &b)
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", writer.FormDataContentType())
+			} else {
+				req, err = http.NewRequest(ep.method, ts.URL+ep.path, nil)
 				require.NoError(t, err)
 			}
 			req.Header.Set("Authorization", "Bearer "+srv.Token())
@@ -475,7 +523,31 @@ func TestPNAHeaders(t *testing.T) {
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
-			assert.Equal(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run(fmt.Sprintf("Authenticated X-Beam-Token header %s", ep.path), func(t *testing.T) {
+			var req *http.Request
+			if ep.method == http.MethodPost {
+				var b bytes.Buffer
+				writer := multipart.NewWriter(&b)
+				writer.Close()
+				req, err = http.NewRequest(http.MethodPost, ts.URL+ep.path, &b)
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", writer.FormDataContentType())
+			} else {
+				req, err = http.NewRequest(ep.method, ts.URL+ep.path, nil)
+				require.NoError(t, err)
+			}
+			req.Header.Set("X-Beam-Token", srv.Token())
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
 		})
 	}
 }
@@ -538,7 +610,7 @@ func TestSessionTokenAuthAndCORS(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 		assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
-		assert.Equal(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 	})
 
 	// 4. Authenticated via ?token= query parameter
@@ -600,7 +672,7 @@ func TestLiveStream_ConcurrentSubscribersStress(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	token := srv.Token()
@@ -671,7 +743,6 @@ func TestLiveStream_ConcurrentSubscribersStress(t *testing.T) {
 		return len(srv.liveClients) == 0
 	}, 5*time.Second, 20*time.Millisecond)
 }
-
 func TestLiveStreamReader_ContinuousStreaming(t *testing.T) {
 	srv, err := New("", 10*1024*1024)
 	require.NoError(t, err)
@@ -1178,7 +1249,7 @@ func TestSessionTokenAuth_DynamicCORS(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 		assert.Equal(t, origin, resp.Header.Get("Access-Control-Allow-Origin"))
-		assert.Equal(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 	})
 
 	t.Run("Header Authorization Bearer authentication", func(t *testing.T) {
@@ -1219,7 +1290,7 @@ func TestSessionTokenAuth_DynamicCORS(t *testing.T) {
 
 		assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 		assert.Equal(t, origin, resp.Header.Get("Access-Control-Allow-Origin"))
-		assert.Equal(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 		assert.Contains(t, resp.Header.Get("Access-Control-Allow-Methods"), "GET")
 	})
 }

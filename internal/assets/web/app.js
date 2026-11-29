@@ -563,7 +563,7 @@ function waitForDataChannelBuffer(dc, maxBuffered = 1024 * 1024, targetBuffered 
 
 function getBackendURL() {
   const params = new URLSearchParams(window.location.search);
-  let backend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let backend = window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   if (!backend) {
     backend = window.location.origin;
     if (backend.includes('vercel.app') || backend.startsWith('file://')) {
@@ -571,10 +571,10 @@ function getBackendURL() {
     }
   }
   if (backend) {
-    const qIdx = backend.indexOf('?');
-    if (qIdx !== -1) backend = backend.substring(0, qIdx);
     const hIdx = backend.indexOf('#');
     if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    const qIdx = backend.indexOf('?');
+    if (qIdx !== -1) backend = backend.substring(0, qIdx);
     if (backend.endsWith('/')) {
       backend = backend.slice(0, -1);
     }
@@ -611,7 +611,7 @@ function getSessionToken(customBackend) {
 
 function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
-  let rawBackend = customBackend || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let rawBackend = customBackend || window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   let backend = customBackend || getBackendURL();
   let s = customBackend ? '' : (params.get('s') || '');
   let token = getSessionToken(customBackend);
@@ -2896,15 +2896,18 @@ async function startHTTPDownload() {
     const res = await fetch(apiPath('/api/download'), { headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
-    const reader = res.body.getReader();
-    let received = initialOffset;
-    let encBuffer = new Uint8Array(0);
     let decryptionKey = null;
     try {
       decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-    } catch (e) {
-      console.warn("Failed to import decryption key", e);
+    } catch(e) {
+      console.error("Failed to import decryption key", e);
+      showError("Decryption key error: " + e.message);
+      return;
     }
+
+    const reader = res.body.getReader();
+    let received = initialOffset;
+    let encBuffer = new Uint8Array(0);
 
     while (true) {
       const { done, value } = await reader.read();
