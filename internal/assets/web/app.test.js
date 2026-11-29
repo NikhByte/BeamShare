@@ -883,11 +883,11 @@ describe('Gaze Web Sender Test Suite', () => {
     app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
-    window.fetch = global.fetch = async (url) => {
+    global.fetch = window.fetch = async (url) => {
       const urlStr = url.toString();
       externalRequests.push(urlStr);
       if (urlStr.includes('/poll')) return { ok: false, status: 404 };
-      return { ok: true, json: async () => ({ session: 'mock-session-123' }) };
+      return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
     global.fetch = window.fetch;
 
