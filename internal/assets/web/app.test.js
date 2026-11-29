@@ -885,6 +885,7 @@ describe('Gaze Web Sender Test Suite', () => {
     let externalRequests = [];
     global.fetch = window.fetch = async (url) => {
       externalRequests.push(url.toString());
+      if (url.includes('/poll')) return { ok: false, status: 404 };
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
     global.fetch = window.fetch;
