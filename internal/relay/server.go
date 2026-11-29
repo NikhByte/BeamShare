@@ -52,6 +52,11 @@ type Session struct {
 
 	pendingDownload *DownloadRequest
 	downloadNotify  chan struct{}
+	activePollers   atomic.Int32
+}
+
+func (s *Session) ActivePollers() int {
+	return int(s.activePollers.Load())
 }
 
 func (s *Session) Close(err error) {
@@ -71,14 +76,54 @@ func (s *Session) Close(err error) {
 		close(s.UploadReq)
 	}
 	s.closePipesIfMatchLocked(nil, nil, err)
+	s.pendingDownload = nil
+	if s.downloadNotify != nil {
+		select {
+		case <-s.downloadNotify:
+		default:
+		}
+	}
 	s.mu.Unlock()
+}
 
-	s.ClearDownloadQueue()
+func (s *Session) ensureContextDone() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		if s.closed {
+			cancel(fmt.Errorf("session closed"))
+		}
+		s.ctx = ctx
+		s.cancel = cancel
+	}
+	return s.ctx.Done()
+}
+
+func (s *Session) contextDone() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return nil
+	}
+	return s.ctx.Done()
+}
+
+func (s *Session) contextErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return nil
+	}
+	return s.ctx.Err()
 }
 
 func (s *Session) EnqueueDownload(req DownloadRequest) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
 	reqCopy := req
 	s.pendingDownload = &reqCopy
 	select {
@@ -224,12 +269,12 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 
 	matched := false
 
-	if (pr == nil || s.DataPipeR == pr) && (pw == nil || s.DataPipeW == pw) && (s.DataPipeR != nil || s.DataPipeW != nil) {
+	if (pr != nil && s.DataPipeR == pr) || (pw != nil && s.DataPipeW == pw) {
 		s.closeDataPipesLocked(err)
 		matched = true
 	}
 
-	if (pr == nil || s.UploadPipeR == pr) && (pw == nil || s.UploadPipeW == pw) && (s.UploadPipeR != nil || s.UploadPipeW != nil) {
+	if (pr != nil && s.UploadPipeR == pr) || (pw != nil && s.UploadPipeW == pw) {
 		s.closeUploadPipesLocked(err)
 		matched = true
 	}
@@ -292,6 +337,7 @@ const maxFailedAttemptsEntries = 10000
 
 type Server struct {
 	sessions                 map[string]*Session
+	expiredSessions          map[string]time.Time
 	sessionTTL               time.Duration
 	cleanupInterval          time.Duration
 	UploadTimeout            time.Duration
@@ -414,22 +460,47 @@ func (s *Server) purgeFailedAttempts() {
 }
 
 func (s *Server) SweepExpiredSessions() {
+	type expiredEntry struct {
+		id   string
+		sess *Session
+	}
+
 	s.mu.Lock()
 	now := time.Now()
-	var expired []*Session
+	for id, expTime := range s.expiredSessions {
+		if now.Sub(expTime) > time.Minute {
+			delete(s.expiredSessions, id)
+		}
+	}
+	var expired []expiredEntry
 	for id, sess := range s.sessions {
 		sess.mu.Lock()
 		exp := sess.expiresAt
 		sess.mu.Unlock()
 		if !exp.IsZero() && now.After(exp) {
-			expired = append(expired, sess)
-			delete(s.sessions, id)
+			expired = append(expired, expiredEntry{id: id, sess: sess})
 		}
 	}
 	s.mu.Unlock()
 
-	for _, sess := range expired {
-		sess.Close(fmt.Errorf("session expired"))
+	for _, entry := range expired {
+		entry.sess.Close(fmt.Errorf("session expired"))
+	}
+
+	if len(expired) > 0 {
+		s.mu.Lock()
+		for _, entry := range expired {
+			if s.sessions[entry.id] == entry.sess {
+				delete(s.sessions, entry.id)
+				if s.expiredSessions == nil {
+					s.expiredSessions = make(map[string]time.Time)
+				}
+				if len(s.expiredSessions) < maxFailedAttemptsEntries {
+					s.expiredSessions[entry.id] = now
+				}
+			}
+		}
+		s.mu.Unlock()
 	}
 
 	s.SweepExpiredIPs()
@@ -604,6 +675,7 @@ func (s *Server) createSession() *Session {
 		ctx:            ctx,
 		cancel:         cancel,
 	}
+	delete(s.expiredSessions, id)
 	s.sessions[id] = sess
 
 	return sess
@@ -735,9 +807,47 @@ func respondWithDownload(w http.ResponseWriter, dlReq DownloadRequest) {
 	json.NewEncoder(w).Encode(resp)
 }
 
+func (s *Server) lookupPollSession(id string) (*Session, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions != nil {
+		if sess, ok := s.sessions[id]; ok {
+			return sess, false
+		}
+	}
+	if id != "" && s.expiredSessions != nil {
+		if expTime, ok := s.expiredSessions[id]; ok {
+			if time.Since(expTime) <= time.Minute {
+				return nil, true
+			}
+			delete(s.expiredSessions, id)
+		}
+	}
+	return nil, false
+}
+
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
-	sess := s.getSessionFromQuery(w, r, "session")
+	ip := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
+	}
+	if !s.checkFailedAttempts(ip) {
+		http.Error(w, "rate limit exceeded: too many failed session lookups", http.StatusTooManyRequests)
+		return
+	}
+	id := r.URL.Query().Get("session")
+	if id == "" {
+		id = r.URL.Query().Get("s")
+	}
+	sess, expired := s.lookupPollSession(id)
+	if expired {
+		log.Printf("relay: session %s expired during poll", id)
+		http.Error(w, "session expired", http.StatusGone)
+		return
+	}
 	if sess == nil {
+		s.recordFailedAttempt(ip)
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 
@@ -746,18 +856,12 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if sess.ctx == nil {
-		ctx, cancel := context.WithCancelCause(context.Background())
-		sess.ctx = ctx
-		sess.cancel = cancel
-	}
+	ctxDone := sess.ensureContextDone()
+
+	sess.activePollers.Add(1)
+	defer sess.activePollers.Add(-1)
 
 	for {
-		var ctxDone <-chan struct{}
-		if sess.ctx != nil {
-			ctxDone = sess.ctx.Done()
-		}
-
 		select {
 		case answer, ok := <-sess.AnswerReady:
 			if !ok {
@@ -836,10 +940,7 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 
 	go func() {
-		var sessDone <-chan struct{}
-		if sess.ctx != nil {
-			sessDone = sess.ctx.Done()
-		}
+		sessDone := sess.contextDone()
 		select {
 		case <-done:
 			return
@@ -1180,10 +1281,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 
 	go func() {
-		var sessDone <-chan struct{}
-		if sess.ctx != nil {
-			sessDone = sess.ctx.Done()
-		}
+		sessDone := sess.contextDone()
 		select {
 		case <-done:
 			return
@@ -1256,16 +1354,20 @@ func (sr *seekingReader) Read(p []byte) (int, error) {
 	if sr.ctx != nil && sr.ctx.Err() != nil {
 		return 0, sr.ctx.Err()
 	}
-	if sr.sess != nil && sr.sess.ctx != nil && sr.sess.ctx.Err() != nil {
-		return 0, sr.sess.ctx.Err()
+	if sr.sess != nil {
+		if err := sr.sess.contextErr(); err != nil {
+			return 0, err
+		}
 	}
 
 	for {
 		if sr.ctx != nil && sr.ctx.Err() != nil {
 			return 0, sr.ctx.Err()
 		}
-		if sr.sess != nil && sr.sess.ctx != nil && sr.sess.ctx.Err() != nil {
-			return 0, sr.sess.ctx.Err()
+		if sr.sess != nil {
+			if err := sr.sess.contextErr(); err != nil {
+				return 0, err
+			}
 		}
 
 		if !sr.initDone {

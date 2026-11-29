@@ -282,7 +282,7 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 
 	// Verify goroutine count increased while polls are active
 	require.Eventually(t, func() bool {
-		return runtime.NumGoroutine() >= baselineGoroutines+numPollers
+		return sess.ActivePollers() == numPollers && runtime.NumGoroutine() >= baselineGoroutines+numPollers
 	}, 2*time.Second, 10*time.Millisecond, "Goroutine count should increase when long-polling HTTP handlers are blocked")
 
 	sess.mu.Lock()
@@ -676,14 +676,18 @@ func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
 	require.NoError(t, err)
 	writer.Close()
 
-	// Receiver goroutine to pull the new file
+	// Receiver goroutine to pull the new file once handleUpload replaces prOld
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		sess.mu.Lock()
-		prNew := sess.UploadPipeR
-		sess.mu.Unlock()
-		if prNew != nil {
-			io.ReadAll(prNew)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sess.mu.Lock()
+			prNew := sess.UploadPipeR
+			sess.mu.Unlock()
+			if prNew != nil && prNew != prOld {
+				io.ReadAll(prNew)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 
@@ -900,6 +904,130 @@ func TestSession_ClosePipes_ClosesUploadPipesAndSetsNil(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestSession_ClosePipesClosesUploadPipes(t *testing.T) {
+	pr, pw := io.Pipe()
+	sess := &Session{
+		ID:          "test-pipe-close",
+		UploadPipeR: pr,
+		UploadPipeW: pw,
+	}
+
+	testErr := fmt.Errorf("session expired")
+	sess.ClosePipes(testErr)
+
+	sess.mu.Lock()
+	assert.Nil(t, sess.UploadPipeR, "UploadPipeR should be reset to nil")
+	assert.Nil(t, sess.UploadPipeW, "UploadPipeW should be reset to nil")
+	sess.mu.Unlock()
+
+	buf := make([]byte, 10)
+	_, errRead := pr.Read(buf)
+	assert.Error(t, errRead, "Reading from closed UploadPipeR should return error")
+
+	_, errWrite := pw.Write([]byte("test"))
+	assert.Error(t, errWrite, "Writing to closed UploadPipeW should return error")
+}
+
+func TestServer_ClosePipesIfMatch_ClearsBothUploadAndDownloadPipes(t *testing.T) {
+	dlR, dlW := io.Pipe()
+	ulR, ulW := io.Pipe()
+
+	sess := &Session{
+		DataPipeR:   dlR,
+		DataPipeW:   dlW,
+		UploadPipeR: ulR,
+		UploadPipeW: ulW,
+	}
+
+	// Calling ClosePipesIfMatch with specific upload pipe handles should close only upload pipes
+	sess.ClosePipesIfMatch(ulR, ulW, fmt.Errorf("upload done"))
+	assert.Nil(t, sess.UploadPipeR)
+	assert.Nil(t, sess.UploadPipeW)
+	assert.NotNil(t, sess.DataPipeR)
+	assert.NotNil(t, sess.DataPipeW)
+
+	// Calling ClosePipes (nil pipe reader) should close both upload and download pipes
+	sess.ClosePipes(fmt.Errorf("session closed"))
+	assert.Nil(t, sess.DataPipeR)
+	assert.Nil(t, sess.DataPipeW)
+	assert.Nil(t, sess.UploadPipeR)
+	assert.Nil(t, sess.UploadPipeW)
+}
+
+func TestServer_SessionExpirationUnblocksBlockedUpload(t *testing.T) {
+	srv := NewServerWithConfig(10*time.Second, 10*time.Millisecond)
+	defer srv.Stop()
+
+	sess := srv.createSession()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	reqR, reqW := io.Pipe()
+	mw := multipart.NewWriter(reqW)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	go func() {
+		part, err := mw.CreateFormFile("file", "test.bin")
+		if err != nil {
+			reqW.CloseWithError(err)
+			return
+		}
+		part.Write([]byte("initial chunk"))
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/upload?s="+sess.ID, reqR)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	client := newTestHTTPClient()
+	respChan := make(chan *http.Response, 1)
+	errChan := make(chan error, 1)
+
+	go func() {
+		resp, errDo := client.Do(req)
+		if errDo != nil {
+			errChan <- errDo
+		} else {
+			respChan <- resp
+		}
+	}()
+
+	require.Eventually(t, func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return sess.UploadPipeR != nil && sess.UploadPipeW != nil
+	}, 2*time.Second, 10*time.Millisecond, "handleUpload did not set upload pipes")
+
+	sess.mu.Lock()
+	sess.expiresAt = time.Now().Add(-1 * time.Second)
+	sess.mu.Unlock()
+
+	srv.SweepExpiredSessions()
+
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		reqW.CloseWithError(fmt.Errorf("client cleanup"))
+	}()
+
+	select {
+	case resp := <-respChan:
+		defer resp.Body.Close()
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	case errDo := <-errChan:
+		t.Logf("Client received error: %v", errDo)
+	case <-ctx.Done():
+		t.Fatal("Test timed out waiting for upload request to be unblocked by session expiration")
+	}
+
+	sess.mu.Lock()
+	assert.Nil(t, sess.UploadPipeR)
+	assert.Nil(t, sess.UploadPipeW)
+	sess.mu.Unlock()
+}
+
 func TestSession_SetUploadPipes_ClosesPreviousUploadPipes(t *testing.T) {
 	pr1, pw1 := io.Pipe()
 	pr2, pw2 := io.Pipe()
@@ -915,6 +1043,75 @@ func TestSession_SetUploadPipes_ClosesPreviousUploadPipes(t *testing.T) {
 
 	_, err := pw1.Write([]byte("test"))
 	require.Error(t, err)
+}
+
+func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
+	srv := NewServerWithConfig(10*time.Minute, 1*time.Minute)
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	sess := srv.createSession()
+
+	bodyR, bodyW := io.Pipe()
+	mw := multipart.NewWriter(bodyW)
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, fmt.Sprintf("%s/api/upload?s=%s", ts.URL, sess.ID), bodyR)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	uploadDone := make(chan struct{})
+	go func() {
+		defer close(uploadDone)
+		resp, errDo := http.DefaultClient.Do(req)
+		if errDo == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	go func() {
+		pw, errCreate := mw.CreateFormFile("file", "test.txt")
+		if errCreate == nil {
+			buf := make([]byte, 64*1024)
+			for {
+				if _, werr := pw.Write(buf); werr != nil {
+					break
+				}
+			}
+		}
+		mw.Close()
+		bodyW.Close()
+	}()
+
+	assert.Eventually(t, func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return sess.UploadPipeR != nil
+	}, 2*time.Second, 10*time.Millisecond, "Upload pipe was not initialized on session")
+
+	sess.mu.Lock()
+	sess.expiresAt = time.Now().Add(-1 * time.Second)
+	sess.mu.Unlock()
+
+	srv.SweepExpiredSessions()
+
+	sess.mu.Lock()
+	assert.Nil(t, sess.UploadPipeR)
+	assert.Nil(t, sess.UploadPipeW)
+	sess.mu.Unlock()
+
+	bodyW.CloseWithError(fmt.Errorf("test completed"))
+	reqCancel()
+
+	select {
+	case <-uploadDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Upload client did not terminate after session expiration")
+	}
 }
 
 func TestServer_SessionSweeperUnblocksUploads(t *testing.T) {
@@ -1276,6 +1473,79 @@ func TestServer_SweepExpiredSessions_UnblocksUploadAndPullGoroutines(t *testing.
 	case <-time.After(2 * time.Second):
 		t.Fatal("Pull goroutine blocked on session expiration")
 	}
+}
+
+func TestServer_UploadPipeCleanupOnContextCancellation(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	sess := srv.createSession()
+
+	bodyR, bodyW := io.Pipe()
+	mw := multipart.NewWriter(bodyW)
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, fmt.Sprintf("%s/api/upload?s=%s", ts.URL, sess.ID), bodyR)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	client := newTestHTTPClient()
+
+	uploadDone := make(chan struct{})
+	go func() {
+		defer close(uploadDone)
+		resp, errDo := client.Do(req)
+		if errDo == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	go func() {
+		pw, errCreate := mw.CreateFormFile("file", "test.txt")
+		if errCreate == nil {
+			buf := make([]byte, 64*1024)
+			for {
+				if _, werr := pw.Write(buf); werr != nil {
+					break
+				}
+			}
+		}
+		mw.Close()
+		bodyW.Close()
+	}()
+
+	var pr *io.PipeReader
+	require.Eventually(t, func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		pr = sess.UploadPipeR
+		return pr != nil
+	}, 2*time.Second, 10*time.Millisecond, "Upload pipe was not initialized on session")
+
+	// Simulate pull reader draining UploadPipeR so handleUpload reads client disconnect
+	go func(r *io.PipeReader) {
+		io.Copy(io.Discard, r)
+	}(pr)
+
+	reqCancel()
+	bodyW.CloseWithError(context.Canceled)
+
+	select {
+	case <-uploadDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Upload handler did not terminate upon context cancellation")
+	}
+
+	assert.Eventually(t, func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return sess.UploadPipeR == nil && sess.UploadPipeW == nil
+	}, 2*time.Second, 10*time.Millisecond, "Upload pipes were not cleared upon context cancellation")
 }
 
 func TestServer_UploadContextCancellationClosesPipes(t *testing.T) {
