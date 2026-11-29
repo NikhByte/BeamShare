@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,12 +23,19 @@ type mockDataChannel struct {
 	sentTexts      []string
 	sentChunks     [][]byte
 	sendHook       func(data []byte)
+	sendTextHook   func(text string)
 }
 
 func (m *mockDataChannel) SendText(text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if strings.HasPrefix(text, "META:") {
+		m.sentChunks = nil
+	}
 	m.sentTexts = append(m.sentTexts, text)
+	if m.sendTextHook != nil {
+		m.sendTextHook(text)
+	}
 	return nil
 }
 
@@ -77,20 +85,22 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 
 	var completedCount int32
 	opts1 := StreamOptions{
-		FilePath: filePath,
-		FileName: "test_large.dat",
-		FileSize: int64(len(fileData)),
-		Offset:   0,
+		FilePath:     filePath,
+		FileName:     "test_large.dat",
+		FileSize:     int64(len(fileData)),
+		Offset:       0,
+		PollInterval: 5 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
 			atomic.AddInt32(&completedCount, 1)
 		},
 	}
 
 	opts2 := StreamOptions{
-		FilePath: filePath,
-		FileName: "test_large.dat",
-		FileSize: int64(len(fileData)),
-		Offset:   250 * 1024,
+		FilePath:     filePath,
+		FileName:     "test_large.dat",
+		FileSize:     int64(len(fileData)),
+		Offset:       250 * 1024,
+		PollInterval: 5 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
 			atomic.AddInt32(&completedCount, 1)
 		},
@@ -104,13 +114,13 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		dc.mu.Lock()
 		defer dc.mu.Unlock()
 		return len(dc.sentTexts) >= 1
-	}, 2*time.Second, 2*time.Millisecond)
+	}, 3*time.Second, 2*time.Millisecond)
 
 	// Override with duplicate OFFSET frame and release backpressure
 	mgr.StartStream(context.Background(), dc, opts2)
 	dc.SetBufferedAmount(0)
 
-	// Wait for transfer and completion callback to finish
+	// Wait for transfer and OnComplete callback to finish
 	require.Eventually(t, func() bool {
 		if atomic.LoadInt32(&completedCount) < 1 {
 			return false
@@ -271,6 +281,10 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	var bufferCleared atomic.Bool
 	var completedAfterClear atomic.Bool
+	var seq atomic.Int64
+	var clearSeq atomic.Int64
+	var eofSeq atomic.Int64
+	var clearedWhenEOFSent atomic.Bool
 
 	done := make(chan struct{})
 
@@ -278,6 +292,14 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	dc.sendHook = func(data []byte) {
 		// Simulation: when chunks are sent, simulate buffered data in DataChannel
 		dc.bufferedAmount = 500 * 1024
+	}
+	dc.sendTextHook = func(text string) {
+		if text == "EOF" {
+			eofSeq.Store(seq.Add(1))
+			if dc.bufferedAmount == 0 {
+				clearedWhenEOFSent.Store(true)
+			}
+		}
 	}
 
 	opts := StreamOptions{
@@ -316,6 +338,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	// Set bufferedAmount to 0
 	bufferCleared.Store(true)
+	clearSeq.Store(seq.Add(1))
 	dc.SetBufferedAmount(0)
 
 	select {
@@ -325,6 +348,8 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	}
 
 	assert.True(t, completedAfterClear.Load())
+	assert.True(t, clearedWhenEOFSent.Load(), "EOF must only be sent when BufferedAmount == 0")
+	assert.Greater(t, eofSeq.Load(), clearSeq.Load(), "EOF must be sent after buffer cleared")
 
 	dc.mu.Lock()
 	require.Contains(t, dc.sentTexts, "EOF")

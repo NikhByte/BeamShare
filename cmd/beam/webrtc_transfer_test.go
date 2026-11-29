@@ -382,12 +382,10 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 				if metaCount >= 2 {
 					receivedBytes.Reset()
 				}
-			} else if dataStr == "EOF" {
-				if metaCount >= 2 {
-					select {
-					case eofCh <- struct{}{}:
-					default:
-					}
+			} else if dataStr == "EOF" && metaCount >= 2 {
+				select {
+				case eofCh <- struct{}{}:
+				default:
 				}
 			}
 		} else {
