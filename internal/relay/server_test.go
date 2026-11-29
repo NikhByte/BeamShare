@@ -1235,7 +1235,7 @@ func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
 	}
 }
 
-func TestServer_UploadPipeCleanupOnManualSweep(t *testing.T) {
+func TestServer_UploadPipeCleanupOnSessionExpiration_ManualContextCancel(t *testing.T) {
 	srv := NewServerWithConfig(10*time.Minute, 1*time.Minute)
 	defer srv.Stop()
 
