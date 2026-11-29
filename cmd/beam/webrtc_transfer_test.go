@@ -96,8 +96,8 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	gatherSender := webrtc.GatheringCompletePromise(senderPC)
 	require.NoError(t, senderPC.SetLocalDescription(offer))
 	<-gatherSender
-	require.NoError(t, receiverPC.SetRemoteDescription(*senderPC.LocalDescription()))
 
+	require.NoError(t, receiverPC.SetRemoteDescription(*senderPC.LocalDescription()))
 	mu.Lock()
 	receiverRemoteSet = true
 	for _, cand := range pendingForReceiver {
@@ -111,8 +111,8 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	gatherReceiver := webrtc.GatheringCompletePromise(receiverPC)
 	require.NoError(t, receiverPC.SetLocalDescription(answer))
 	<-gatherReceiver
-	require.NoError(t, senderPC.SetRemoteDescription(*receiverPC.LocalDescription()))
 
+	require.NoError(t, senderPC.SetRemoteDescription(*receiverPC.LocalDescription()))
 	mu.Lock()
 	senderRemoteSet = true
 	for _, cand := range pendingForSender {
@@ -144,6 +144,7 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 }
 
 // setupSenderDataChannelHandler simulates the session.OnOpen logic from main.go
+// and returns a cleanup function that cancels and waits for any active sender goroutine.
 func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, fileName string, fileSize int64, activeSendersCount *int32) func() {
 	var senderMu sync.Mutex
 	var activeCancel context.CancelFunc
@@ -237,6 +238,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 
 			go func(ctx context.Context, reqOffset int64) {
 				defer func() {
+					cancel()
 					close(done)
 					senderWg.Done()
 				}()

@@ -186,6 +186,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Handler returns the HTTP handler wrapped with session token authentication middleware.
 func (s *Server) Handler() http.Handler {
+	if s.srv != nil && s.srv.Handler != nil {
+		return s.srv.Handler
+	}
 	return s
 }
 
@@ -335,11 +338,15 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 				q.Get("t"),
 				r.Header.Get("X-Beam-Token"),
 			}
-			authHeader := r.Header.Get("Authorization")
-			if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-				candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
-			} else if authHeader != "" {
-				candidates = append(candidates, strings.TrimSpace(authHeader))
+			if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+				fields := strings.Fields(authHeader)
+				if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
+					candidates = append(candidates, fields[1])
+				} else if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+					candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
+				} else {
+					candidates = append(candidates, strings.TrimSpace(authHeader))
+				}
 			}
 			for _, cand := range candidates {
 				if matchesConstantTime(cand, expectedToken) {
@@ -365,15 +372,18 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error": "unauthorized: missing or invalid session token",
+				"error":   "unauthorized: missing or invalid session token",
+				"message": "valid session token required",
 			})
 			return
 		}
 
-		// Authenticated request: reflect requesting Origin without wildcard or PNA headers
-		if rawOrigin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", rawOrigin)
-			w.Header().Set("Vary", "Origin")
+		// Authenticated request: reflect valid requesting Origin without wildcard or PNA headers
+		if rawOrigin != "" && rawOrigin != "*" {
+			if u, err := url.Parse(rawOrigin); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+				w.Header().Set("Access-Control-Allow-Origin", rawOrigin)
+				w.Header().Set("Vary", "Origin")
+			}
 		}
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
 
