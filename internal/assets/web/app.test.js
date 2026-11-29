@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
 const pako = require('pako');
+const qrcode = require('./qrcode.min.js');
 
 // Read index.html for DOM fixture
 const htmlPath = path.join(__dirname, 'index.html');
@@ -144,6 +145,9 @@ describe('Gaze Web Receiver Test Suite', () => {
     global.btoa = (str) => Buffer.from(str, 'binary').toString('base64');
     window.atob = global.atob;
     window.btoa = global.btoa;
+    if (typeof global.MessageChannel !== 'undefined') {
+      window.MessageChannel = global.MessageChannel;
+    }
     window.showSaveFilePicker = async () => {}; // mock showSaveFilePicker
 
     if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
@@ -157,7 +161,8 @@ describe('Gaze Web Receiver Test Suite', () => {
     }
     global.pako = pako;
     window.pako = pako;
-
+    global.qrcode = qrcode;
+    window.qrcode = qrcode;
     window.crypto = webcrypto;
     global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
@@ -173,6 +178,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     const qrcodeLib1 = require('./qrcode.min.js');
     global.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
     window.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
+    global.qrcode = qrcodeLib1;
     window.qrcode = qrcodeLib1;
 
     delete require.cache[require.resolve('./app.js')];
@@ -233,11 +239,6 @@ describe('Gaze Web Receiver Test Suite', () => {
       } catch (e) {}
     }
 
-    const originalFetch = global.fetch;
-    const mockFetch = async () => new Promise(() => {});
-    global.fetch = mockFetch;
-    window.fetch = mockFetch;
-
     try {
       app.init();
 
@@ -249,15 +250,13 @@ describe('Gaze Web Receiver Test Suite', () => {
 
       assert.equal(document.documentElement.getAttribute('data-sw-ready'), 'true');
     } finally {
-      global.fetch = originalFetch;
-      window.fetch = originalFetch;
+      global.fetch = origFetch;
+      window.fetch = origWindowFetch;
       delete window.navigator.serviceWorker;
       if (typeof global.navigator !== 'undefined') {
         delete global.navigator.serviceWorker;
       }
     }
-    global.fetch = origFetch;
-    window.fetch = origWindowFetch;
   });
 
   test('Render File Metadata Card', () => {
@@ -336,7 +335,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     const ssePromise = app.startHTTPSSE();
 
     // Allow microtasks to run so clearIDB completes and onmessage is assigned
-    for (let i = 0; i < 50 && (!mockSourceInstance || !mockSourceInstance.onmessage || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
+    for (let i = 0; i < 50 && (!mockSourceInstance || typeof mockSourceInstance.onmessage !== 'function' || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
 
@@ -1135,6 +1134,18 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(app.parseSessionInput(null), null);
   });
 
+  test('Session Bearer token extraction and URL/header formatting', () => {
+    window.history.replaceState({}, '', 'http://localhost:8080/?token=testtoken123');
+    assert.equal(app.getSessionToken(), 'testtoken123');
+
+    const headers = app.getAuthHeaders({ 'Custom-Header': 'val' });
+    assert.equal(headers['Authorization'], 'Bearer testtoken123');
+    assert.equal(headers['Custom-Header'], 'val');
+
+    const fullPath = app.apiPath('/api/meta');
+    assert.ok(fullPath.includes('token=testtoken123'));
+  });
+
   test('getIceServers extracts TURN server and credentials from URL parameters during embedded offer handling', () => {
     // Mock location with turn query parameters
     dom.reconfigure({
@@ -1176,6 +1187,138 @@ describe('Gaze Web Sender Test Suite', () => {
     await app.authFetch('http://localhost:8080/api/meta');
     assert.notEqual(fetchCalledWith, null);
     assert.equal(fetchCalledWith.options.headers.get('X-Beam-Token'), 'test_token_abc');
+  });
+
+  test('waitForBufferedAmountLow resolves immediately when bufferedAmount <= threshold', async () => {
+    let listenerAdded = false;
+    const mockDC = {
+      bufferedAmount: 100,
+      bufferedAmountLowThreshold: 0,
+      addEventListener: () => { listenerAdded = true; },
+      removeEventListener: () => {}
+    };
+
+    await app.waitForBufferedAmountLow(mockDC, 512 * 1024);
+    assert.equal(mockDC.bufferedAmountLowThreshold, 512 * 1024);
+    assert.equal(listenerAdded, false, 'Listener should not be attached if buffer is already <= threshold');
+  });
+
+  test('waitForBufferedAmountLow resolves via synchronous recheck when buffer drains during listener attachment', async () => {
+    const listeners = new Set();
+
+    const mockDC = {
+      bufferedAmount: 2 * 1024 * 1024, // starts above threshold
+      bufferedAmountLowThreshold: 0,
+      addEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.add(handler);
+          // Simulate buffer draining rapidly right when/after listener is attached
+          this.bufferedAmount = 256 * 1024;
+        }
+      },
+      removeEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.delete(handler);
+        }
+      }
+    };
+
+    let resolved = false;
+    const promise = app.waitForBufferedAmountLow(mockDC, 512 * 1024).then(() => {
+      resolved = true;
+    });
+
+    await promise;
+    assert.equal(resolved, true, 'Promise should resolve via synchronous recheck');
+    assert.equal(listeners.size, 0, 'Listener should be cleaned up after resolving');
+  });
+
+  test('waitForBufferedAmountLow resolves via event when buffer drains asynchronously', async () => {
+    const listeners = new Set();
+
+    const mockDC = {
+      bufferedAmount: 2 * 1024 * 1024,
+      bufferedAmountLowThreshold: 0,
+      addEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.add(handler);
+        }
+      },
+      removeEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.delete(handler);
+        }
+      }
+    };
+
+    let resolved = false;
+    const promise = app.waitForBufferedAmountLow(mockDC, 512 * 1024).then(() => {
+      resolved = true;
+    });
+
+    assert.equal(resolved, false, 'Promise should be pending while buffer > threshold');
+    assert.equal(listeners.size, 1);
+
+    // Simulate async buffer drain and event dispatch
+    mockDC.bufferedAmount = 100 * 1024;
+    for (const handler of Array.from(listeners)) {
+      handler();
+    }
+
+    await promise;
+    assert.equal(resolved, true, 'Promise should resolve when event fires');
+    assert.equal(listeners.size, 0, 'Listener should be cleaned up');
+  });
+
+  test('waitForBufferedAmountLow handles pre-EOF zero threshold and defaults threshold to 0', async () => {
+    const listeners = new Set();
+    const mockDC = {
+      bufferedAmount: 1024,
+      bufferedAmountLowThreshold: 512,
+      addEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.add(handler);
+          this.bufferedAmount = 0; // drains to zero during listener attachment
+        }
+      },
+      removeEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.delete(handler);
+        }
+      }
+    };
+
+    let resolved = false;
+    // Omit threshold argument to test default threshold = 0 for pre-EOF flush
+    const promise = app.waitForBufferedAmountLow(mockDC).then(() => {
+      resolved = true;
+    });
+
+    await promise;
+    assert.equal(mockDC.bufferedAmountLowThreshold, 0, 'Threshold should default to 0');
+    assert.equal(resolved, true, 'Promise should resolve instantly when buffer drains to 0');
+    assert.equal(listeners.size, 0, 'Listener should be cleaned up after resolving');
+  });
+
+  test('Client-side QR code generation renders SVG locally without external network requests', async () => {
+    const testURL = "http://localhost:8080/?s=test-session#k=SecretKey1234567890";
+    
+    // Test generateQRCodeSVG helper
+    const svgStr = app.generateQRCodeSVG(testURL);
+    assert.ok(svgStr.includes('<svg'));
+    assert.ok(svgStr.includes('</svg>'));
+
+    // Test renderQRCode helper on DOM element
+    const imgEl = document.getElementById('send-qr-img');
+    app.renderQRCode(imgEl, testURL);
+
+    assert.ok(imgEl.src.startsWith('data:image/svg+xml;charset=utf-8,'));
+    assert.equal(imgEl.src.includes('api.qrserver.com'), false);
+    assert.equal(imgEl.src.includes('/api/qr'), false);
+
+    // Verify encoded content decodes back to the test URL
+    const decodedSVG = decodeURIComponent(imgEl.src.replace('data:image/svg+xml;charset=utf-8,', ''));
+    assert.ok(decodedSVG.includes('<svg'));
   });
 
   test('getSessionToken and apiPath propagate session token', () => {

@@ -115,9 +115,7 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	}
 
 	s.mu.Lock()
-	if s.cancel != nil {
-		s.cancel()
-	}
+	prevCancel := s.cancel
 	prevDone := s.doneCh
 	ctx, cancel := context.WithCancel(parentCtx)
 	doneCh := make(chan struct{})
@@ -125,10 +123,13 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	s.doneCh = doneCh
 	s.mu.Unlock()
 
+	if prevCancel != nil {
+		prevCancel()
+	}
+
 	go func() {
 		defer close(doneCh)
 		defer cancel()
-
 		if prevDone != nil {
 			<-prevDone
 		}
@@ -268,6 +269,7 @@ func WaitBufferedAmountWithInterval(ctx context.Context, dc DataChannel, targetT
 		default:
 		}
 	})
+	defer dc.OnBufferedAmountLow(nil)
 
 	if dc.BufferedAmount() <= targetThreshold {
 		return nil
@@ -333,6 +335,7 @@ func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.D
 		default:
 		}
 	})
+	defer dc.OnBufferedAmountLow(nil)
 
 	if dc.BufferedAmount() == 0 {
 		return sendEOF()
