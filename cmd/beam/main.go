@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -157,13 +158,207 @@ func (c *p2pFileStreamController) Start(parentCtx context.Context, fn func(ctx c
 		defer close(done)
 		defer cancel()
 		if prevDone != nil {
-			<-prevDone
+			select {
+			case <-prevDone:
+			case <-time.After(5 * time.Second):
+			}
 			if ctx.Err() != nil {
 				return
 			}
 		}
 		fn(ctx)
 	}(prevDone)
+}
+
+// DataChannelStreamer defines the WebRTC DataChannel operations required for P2P file streaming.
+type DataChannelStreamer interface {
+	Send(data []byte) error
+	SendText(text string) error
+	BufferedAmount() uint64
+	SetBufferedAmountLowThreshold(threshold uint64)
+	OnBufferedAmountLow(f func())
+}
+
+var dcStreamSems sync.Map
+
+func getDCStreamSem(dc DataChannelStreamer) chan struct{} {
+	if dc == nil || !reflect.TypeOf(dc).Comparable() {
+		return nil
+	}
+	actual, _ := dcStreamSems.LoadOrStore(dc, make(chan struct{}, 1))
+	return actual.(chan struct{})
+}
+
+func streamFileP2P(ctx context.Context, dc DataChannelStreamer, filePath string, fileName string, fileSize int64, offset int64, pausers ...pauser) {
+	var pauseCtrl pauser
+	if len(pausers) > 0 {
+		pauseCtrl = pausers[0]
+	}
+
+	if sem := getDCStreamSem(dc); sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
+	file, err := os.Open(filePath)
+	if err != nil {
+		fmt.Printf("  Error opening file: %v\n", err)
+		return
+	}
+	defer file.Close()
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	if offset > 0 {
+		_, err = file.Seek(offset, io.SeekStart)
+		if err != nil {
+			fmt.Printf("  Error seeking file: %v\n", err)
+			return
+		}
+	}
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Send META header
+	metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
+	if errSend := dc.SendText(metaHeader); errSend != nil {
+		fmt.Printf("  Error sending meta header: %v\n", errSend)
+		return
+	}
+
+	bufferedAmountLowChan := make(chan struct{}, 1)
+	dc.SetBufferedAmountLowThreshold(512 * 1024)
+	dc.OnBufferedAmountLow(func() {
+		select {
+		case bufferedAmountLowChan <- struct{}{}:
+		default:
+		}
+	})
+	defer dc.OnBufferedAmountLow(nil)
+
+	const chunkSize = 32 * 1024
+	totalSent := offset
+	start := time.Now()
+
+	waitPaused := func() bool {
+		if pauseCtrl == nil {
+			return true
+		}
+		if cp, ok := pauseCtrl.(interface{ WaitIfPausedContext(context.Context) bool }); ok {
+			return cp.WaitIfPausedContext(ctx)
+		}
+		return pauseCtrl.WaitIfPaused()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		if !waitPaused() {
+			return
+		}
+
+		// Backpressure check: wait if buffered amount > 1MB
+		if dc.BufferedAmount() > 1024*1024 {
+			ticker := time.NewTicker(10 * time.Millisecond)
+			for dc.BufferedAmount() > 512*1024 {
+				select {
+				case <-ctx.Done():
+					ticker.Stop()
+					return
+				case <-bufferedAmountLowChan:
+				case <-ticker.C:
+				}
+			}
+			ticker.Stop()
+		}
+
+		if !waitPaused() {
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		// Fresh byte slice allocation per chunk send for slice memory isolation
+		chunk := make([]byte, chunkSize)
+		n, errRead := file.Read(chunk)
+		if n > 0 {
+			if ctx.Err() != nil {
+				return
+			}
+			errSend := dc.Send(chunk[:n])
+			if errSend != nil {
+				fmt.Printf("\n  Error sending chunk: %v\n", errSend)
+				return
+			}
+			totalSent += int64(n)
+			fmt.Printf("\r  📤 Sending P2P: %s (%s/%s)",
+				ui.FormatPercentage(totalSent, fileSize),
+				ui.FormatBytes(totalSent),
+				ui.FormatBytes(fileSize),
+			)
+		}
+		if errRead != nil {
+			break
+		}
+	}
+
+	_ = file.Close()
+
+	// Wait for buffer to clear before sending EOF
+	dc.SetBufferedAmountLowThreshold(0)
+	if dc.BufferedAmount() > 0 {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		for dc.BufferedAmount() > 0 {
+			select {
+			case <-ctx.Done():
+				ticker.Stop()
+				return
+			case <-bufferedAmountLowChan:
+			case <-ticker.C:
+			}
+		}
+		ticker.Stop()
+	}
+
+	select {
+	case <-ctx.Done():
+		return
+	default:
+	}
+
+	if errSend := dc.SendText("EOF"); errSend != nil {
+		fmt.Printf("\n  Error sending EOF: %v\n", errSend)
+		return
+	}
+
+	elapsed := time.Since(start)
+	sentInSession := totalSent - offset
+	fmt.Printf("\n  ✅ P2P Transfer Complete! Sent %s in %.1fs (avg %s)\n",
+		ui.FormatBytes(sentInSession),
+		elapsed.Seconds(),
+		ui.FormatSpeed(sentInSession, elapsed),
+	)
 }
 
 func main() {
@@ -460,7 +655,7 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 		}
 	}
 
-	readBuf := make([]byte, 64*1024) // 64KB chunk size
+	readBuf := make([]byte, 32*1024) // 32KB chunk size (under 65,535-byte SCTP threshold)
 	totalSent := offset
 	start := time.Now()
 
@@ -879,7 +1074,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
 							streamCtrl.Start(mainCtx, func(ctx context.Context) {
-								_ = streamFile(ctx, dc, filePath, fileName, fileSize, reqOffset, pauseCtrl)
+								streamFileP2P(ctx, dc, filePath, fileName, fileSize, reqOffset, pauseCtrl)
 							})
 						}
 					} else {
@@ -1251,35 +1446,49 @@ func downloadFile(code string, keyOverride ...string) error {
 		return fmt.Errorf("invalid code/URL: %w", err)
 	}
 
+	token := u.Query().Get("token")
+	if token == "" {
+		token = u.Query().Get("t")
+	}
+	s := u.Query().Get("s")
 	backend := u.Query().Get("backend")
+	if backend != "" {
+		if bu, err := url.Parse(backend); err == nil {
+			if token == "" {
+				token = bu.Query().Get("token")
+				if token == "" {
+					token = bu.Query().Get("t")
+				}
+			}
+			if s == "" {
+				s = bu.Query().Get("s")
+			}
+			bu.RawQuery = ""
+			bu.Fragment = ""
+			backend = bu.String()
+		}
+	}
+
 	if backend == "" {
 		backend = u.Scheme + "://" + u.Host
 	}
-	var backendToken, backendS string
 	if idx := strings.Index(backend, "?"); idx != -1 {
 		if bVals, err := url.ParseQuery(backend[idx+1:]); err == nil {
-			backendToken = bVals.Get("token")
-			if backendToken == "" {
-				backendToken = bVals.Get("t")
+			if token == "" {
+				token = bVals.Get("token")
+				if token == "" {
+					token = bVals.Get("t")
+				}
 			}
-			backendS = bVals.Get("s")
+			if s == "" {
+				s = bVals.Get("s")
+			}
 		}
 		backend = backend[:idx]
 	}
 	backend = strings.TrimRight(backend, "/")
 
-	s := u.Query().Get("s")
-	if s == "" && backendS != "" {
-		s = backendS
-	}
-	tok := u.Query().Get("token")
-	if tok == "" {
-		tok = u.Query().Get("t")
-	}
-	if tok == "" && backendToken != "" {
-		tok = backendToken
-	}
-	bearerToken := tok
+	bearerToken := token
 	if bearerToken == "" {
 		bearerToken = s
 	}
@@ -1311,8 +1520,8 @@ func downloadFile(code string, keyOverride ...string) error {
 		if s != "" {
 			q.Set("s", s)
 		}
-		if tok != "" {
-			q.Set("token", tok)
+		if token != "" {
+			q.Set("token", token)
 		}
 		enc := q.Encode()
 		if enc != "" {
