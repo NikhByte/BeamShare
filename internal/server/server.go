@@ -185,6 +185,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Handler returns the HTTP handler wrapped with session token authentication middleware.
 func (s *Server) Handler() http.Handler {
+	if s.srv != nil && s.srv.Handler != nil {
+		return s.srv.Handler
+	}
 	return s
 }
 
@@ -391,7 +394,8 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error": "unauthorized: missing or invalid session token",
+				"error":   "unauthorized: missing or invalid session token",
+				"message": "valid session token required",
 			})
 			return
 		}
