@@ -131,6 +131,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       expect(parsed.localURL).toBeTruthy();
 
       await page.goto(parsed.localURL);
+      await waitForServiceWorkerReady(page);
 
       // Should enter ready state displaying file metadata and Download button
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
@@ -197,6 +198,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       }
 
       await page.goto(relayURL.toString());
+      await waitForServiceWorkerReady(page);
 
       // Should connect via relay and reach state-ready
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
@@ -240,6 +242,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       const fallbackURL = url.toString();
 
       await page.goto(fallbackURL);
+      await waitForServiceWorkerReady(page);
 
       // WebRTC attempt will fail due to aborted signaling, and app should seamlessly transition to HTTP ready state
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
