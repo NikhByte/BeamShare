@@ -79,6 +79,7 @@ type StreamSender struct {
 	mu            sync.Mutex
 	cond          *sync.Cond
 	cancel        context.CancelFunc
+	activeDone    chan struct{}
 	activeWorkers int
 }
 
@@ -125,13 +126,17 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	if s.cancel != nil {
 		s.cancel()
 	}
+	prevDone := s.activeDone
+	done := make(chan struct{})
+	s.activeDone = done
 	ctx, cancel := context.WithCancel(parentCtx)
 	s.cancel = cancel
 	s.activeWorkers++
 	s.mu.Unlock()
 
-	go func() {
+	go func(waitPrev <-chan struct{}, doneCh chan struct{}) {
 		defer func() {
+			close(doneCh)
 			cancel()
 			s.mu.Lock()
 			s.activeWorkers--
@@ -140,6 +145,10 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 			}
 			s.mu.Unlock()
 		}()
+
+		if waitPrev != nil {
+			<-waitPrev
+		}
 
 		if ctx.Err() != nil {
 			return
@@ -176,6 +185,10 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 			}
 		}
 
+		if ctx.Err() != nil {
+			return
+		}
+
 		// Send META header
 		metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
 		if errSend := dc.SendText(metaHeader); errSend != nil {
@@ -206,8 +219,15 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				}
 			}
 
+			if ctx.Err() != nil {
+				return
+			}
+
 			n, readErr := file.Read(readBuf)
 			if n > 0 {
+				if ctx.Err() != nil {
+					return
+				}
 				// Per-chunk buffer isolation: allocate independent chunk slice for every read
 				chunk := make([]byte, n)
 				copy(chunk, readBuf[:n])
@@ -251,7 +271,7 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 			sentInSession := totalSent - offset
 			options.OnComplete(sentInSession, time.Since(start))
 		}
-	}()
+	}(prevDone, done)
 }
 
 // WaitBufferedAmount waits until dc.BufferedAmount() drops to targetThreshold or below.

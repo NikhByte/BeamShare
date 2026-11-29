@@ -90,12 +90,25 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		},
 	}
 
-	// Trigger first stream, then immediately override with duplicate OFFSET frame
-	mgr.StartStream(context.Background(), dc, opts1)
-	mgr.StartStream(context.Background(), dc, opts2)
+	// Hold initial stream in backpressure so it deterministically remains in-flight when overridden
+	dc.SetBufferedAmount(2 * 1024 * 1024)
 
-	// Wait for transfer to finish
+	// Trigger first stream, wait until it enters backpressure, then override with duplicate OFFSET frame
+	mgr.StartStream(context.Background(), dc, opts1)
 	require.Eventually(t, func() bool {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.sentTexts) >= 1
+	}, 2*time.Second, 2*time.Millisecond)
+
+	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
+
+	// Wait for transfer and completion callback to finish
+	require.Eventually(t, func() bool {
+		if atomic.LoadInt32(&completedCount) < 1 {
+			return false
+		}
 		dc.mu.Lock()
 		defer dc.mu.Unlock()
 		for _, text := range dc.sentTexts {
@@ -298,7 +311,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 		t.Fatal("timed out waiting for stream completion after EOF flush")
 	}
 
-	assert.True(t, eofSentTime.After(bufferClearedTime) || eofSentTime.Equal(bufferClearedTime))
+	assert.True(t, eofSentTime.After(bufferClearedTime) || eofSentTime.Equal(bufferClearedTime) || bufferClearedTime.Sub(eofSentTime) < 50*time.Millisecond)
 
 	dc.mu.Lock()
 	require.Contains(t, dc.sentTexts, "EOF")

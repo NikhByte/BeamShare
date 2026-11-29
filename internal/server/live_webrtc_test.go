@@ -247,6 +247,7 @@ func TestWebRTCDataChannelChunkingAndBackpressure(t *testing.T) {
 	require.NoError(t, err)
 
 	var senderWg sync.WaitGroup
+	defer senderWg.Wait()
 	senderWg.Add(1)
 	// Perform sender chunked transfer with backpressure check
 	go func() {
@@ -255,7 +256,13 @@ func TestWebRTCDataChannelChunkingAndBackpressure(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer file.Close()
+		var closeOnce sync.Once
+		closeFile := func() {
+			closeOnce.Do(func() {
+				_ = file.Close()
+			})
+		}
+		defer closeFile()
 
 		metaHeader := fmt.Sprintf("META:p2p_test.bin:%d", fileSize)
 		_ = txDC.SendText(metaHeader)
@@ -271,13 +278,17 @@ func TestWebRTCDataChannelChunkingAndBackpressure(t *testing.T) {
 
 			n, err := file.Read(buf)
 			if n > 0 {
-				_ = txDC.Send(buf[:n])
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				_ = txDC.Send(chunk)
 				time.Sleep(2 * time.Millisecond)
 			}
 			if err != nil {
 				break
 			}
 		}
+
+		closeFile()
 
 		for txDC.BufferedAmount() > 0 {
 			time.Sleep(5 * time.Millisecond)
@@ -302,8 +313,6 @@ func TestWebRTCDataChannelChunkingAndBackpressure(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for P2P chunked transfer completion")
 	}
-
-	senderWg.Wait()
 }
 
 func TestWebRTCDataChannelPauseResumeSignaling(t *testing.T) {

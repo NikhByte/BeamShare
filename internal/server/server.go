@@ -191,6 +191,11 @@ func (s *Server) Token() string {
 	return s.SessionToken()
 }
 
+// Handler returns the HTTP handler wrapped with authentication middleware.
+func (s *Server) Handler() http.Handler {
+	return s
+}
+
 // SessionToken returns the active session token.
 func (s *Server) SessionToken() string {
 	s.mu.RLock()
@@ -213,20 +218,19 @@ func (s *Server) SetTrustedOrigins(origins []string) {
 }
 
 func (s *Server) validateRequestAuth(r *http.Request) bool {
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		token = r.URL.Query().Get("s")
+	q := r.URL.Query()
+	candidates := []string{
+		q.Get("token"),
+		q.Get("s"),
+		q.Get("t"),
+		r.Header.Get("X-Beam-Token"),
 	}
-	if token == "" {
-		authHeader := r.Header.Get("Authorization")
-		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-			token = strings.TrimSpace(authHeader[7:])
-		} else if authHeader != "" {
-			token = strings.TrimSpace(authHeader)
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
+		} else {
+			candidates = append(candidates, strings.TrimSpace(authHeader))
 		}
-	}
-	if token == "" {
-		token = r.Header.Get("X-Beam-Token")
 	}
 
 	s.mu.RLock()
@@ -234,9 +238,11 @@ func (s *Server) validateRequestAuth(r *http.Request) bool {
 	trustedOrigins := append([]string(nil), s.trustedOrigins...)
 	s.mu.RUnlock()
 
-	if token != "" && expectedToken != "" {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(expectedToken)) == 1 {
-			return true
+	if expectedToken != "" {
+		for _, candidate := range candidates {
+			if candidate != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(expectedToken)) == 1 {
+				return true
+			}
 		}
 	}
 
@@ -620,6 +626,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "create file error: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
+			_ = outFile.Chmod(0600)
 
 			buffer := make([]byte, 64*1024)
 			totalReceived := int64(0)

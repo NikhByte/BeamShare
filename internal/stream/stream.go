@@ -21,6 +21,7 @@ type Manager struct {
 	mu            sync.Mutex
 	cond          *sync.Cond
 	cancelFunc    context.CancelFunc
+	activeDone    chan struct{}
 	activeWorkers int
 }
 
@@ -60,13 +61,17 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 		parentCtx = context.Background()
 	}
 
+	prevDone := m.activeDone
+	done := make(chan struct{})
+	m.activeDone = done
 	ctx, cancel := context.WithCancel(parentCtx)
 	m.cancelFunc = cancel
 	m.activeWorkers++
 	m.mu.Unlock()
 
-	go func() {
+	go func(waitPrev <-chan struct{}, doneCh chan struct{}) {
 		defer func() {
+			close(doneCh)
 			cancel()
 			m.mu.Lock()
 			m.activeWorkers--
@@ -75,8 +80,11 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 			}
 			m.mu.Unlock()
 		}()
+		if waitPrev != nil {
+			<-waitPrev
+		}
 		m.runWorker(ctx, dc, opts)
-	}()
+	}(prevDone, done)
 }
 
 func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
@@ -168,6 +176,9 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 
 		n, errRead := file.Read(readBuf)
 		if n > 0 {
+			if ctx.Err() != nil {
+				return
+			}
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
 			chunk := make([]byte, n)
