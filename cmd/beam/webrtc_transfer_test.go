@@ -33,18 +33,32 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	require.NoError(t, err)
 
 	var mu sync.Mutex
+	var senderCandidates []webrtc.ICECandidateInit
+	var receiverCandidates []webrtc.ICECandidateInit
+	var senderRemoteSet, receiverRemoteSet bool
+
 	senderPC.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c != nil {
+			cand := c.ToJSON()
 			mu.Lock()
-			_ = receiverPC.AddICECandidate(c.ToJSON())
+			if receiverRemoteSet {
+				_ = receiverPC.AddICECandidate(cand)
+			} else {
+				senderCandidates = append(senderCandidates, cand)
+			}
 			mu.Unlock()
 		}
 	})
 
 	receiverPC.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c != nil {
+			cand := c.ToJSON()
 			mu.Lock()
-			_ = senderPC.AddICECandidate(c.ToJSON())
+			if senderRemoteSet {
+				_ = senderPC.AddICECandidate(cand)
+			} else {
+				receiverCandidates = append(receiverCandidates, cand)
+			}
 			mu.Unlock()
 		}
 	})
@@ -66,11 +80,27 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	<-webrtc.GatheringCompletePromise(senderPC)
 	require.NoError(t, receiverPC.SetRemoteDescription(*senderPC.LocalDescription()))
 
+	mu.Lock()
+	receiverRemoteSet = true
+	for _, cand := range senderCandidates {
+		_ = receiverPC.AddICECandidate(cand)
+	}
+	senderCandidates = nil
+	mu.Unlock()
+
 	answer, err := receiverPC.CreateAnswer(nil)
 	require.NoError(t, err)
 	require.NoError(t, receiverPC.SetLocalDescription(answer))
 	<-webrtc.GatheringCompletePromise(receiverPC)
 	require.NoError(t, senderPC.SetRemoteDescription(*receiverPC.LocalDescription()))
+
+	mu.Lock()
+	senderRemoteSet = true
+	for _, cand := range receiverCandidates {
+		_ = senderPC.AddICECandidate(cand)
+	}
+	receiverCandidates = nil
+	mu.Unlock()
 
 	var receiverDC *webrtc.DataChannel
 	select {
@@ -122,6 +152,7 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 func setupSenderDataChannelHandler(t *testing.T, dc *webrtc.DataChannel, filePath string, fileName string, fileSize int64, activeSendersCount *int32) {
 	var senderMu sync.Mutex
 	var activeCancel context.CancelFunc
+	var activeDone chan struct{}
 	var senderWg sync.WaitGroup
 	var stopped bool
 
@@ -152,6 +183,7 @@ func setupSenderDataChannelHandler(t *testing.T, dc *webrtc.DataChannel, filePat
 		if activeCancel != nil {
 			activeCancel()
 			activeCancel = nil
+			activeDone = nil
 		}
 		dcSendMu.Unlock()
 		senderMu.Unlock()
@@ -184,17 +216,32 @@ func setupSenderDataChannelHandler(t *testing.T, dc *webrtc.DataChannel, filePat
 				return
 			}
 			dcSendMu.Lock()
-			if activeCancel != nil {
-				activeCancel()
+			prevCancel := activeCancel
+			prevDone := activeDone
+			if prevCancel != nil {
+				prevCancel()
+				activeCancel = nil
+				activeDone = nil
 			}
+			dcSendMu.Unlock()
+			if prevDone != nil {
+				<-prevDone
+			}
+
 			transferCtx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			dcSendMu.Lock()
 			activeCancel = cancel
+			activeDone = done
 			dcSendMu.Unlock()
 			senderWg.Add(1)
 			senderMu.Unlock()
 
 			go func(ctx context.Context, reqOffset int64) {
-				defer senderWg.Done()
+				defer func() {
+					close(done)
+					senderWg.Done()
+				}()
 				if activeSendersCount != nil {
 					atomic.AddInt32(activeSendersCount, 1)
 					defer atomic.AddInt32(activeSendersCount, -1)

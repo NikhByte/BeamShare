@@ -874,6 +874,7 @@ describe('Gaze Web Sender Test Suite', () => {
       externalRequests.push(url.toString());
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
+    global.fetch = window.fetch;
 
     await app.startSenderSharing();
 

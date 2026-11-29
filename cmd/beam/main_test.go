@@ -215,6 +215,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 		var (
 			senderCancel context.CancelFunc
+			senderDone   chan struct{}
 			senderMu     sync.Mutex
 			dcSendMu     sync.Mutex
 		)
@@ -242,6 +243,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 			if senderCancel != nil {
 				senderCancel()
 				senderCancel = nil
+				senderDone = nil
 			}
 			dcSendMu.Unlock()
 			senderMu.Unlock()
@@ -260,6 +262,19 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				}
 
 				senderMu.Lock()
+				dcSendMu.Lock()
+				prevCancel := senderCancel
+				prevDone := senderDone
+				if prevCancel != nil {
+					prevCancel()
+					senderCancel = nil
+					senderDone = nil
+				}
+				dcSendMu.Unlock()
+				if prevDone != nil {
+					<-prevDone
+				}
+
 				stoppedMu.Lock()
 				if stopped {
 					stoppedMu.Unlock()
@@ -267,18 +282,20 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					return
 				}
 				dcSendMu.Lock()
-				if senderCancel != nil {
-					senderCancel()
-				}
 				var ctx context.Context
 				ctx, senderCancel = context.WithCancel(mainCtx)
+				done := make(chan struct{})
+				senderDone = done
 				dcSendMu.Unlock()
 				senderWg.Add(1)
 				stoppedMu.Unlock()
 				senderMu.Unlock()
 
 				go func(ctx context.Context, reqOffset int64) {
-					defer senderWg.Done()
+					defer func() {
+						close(done)
+						senderWg.Done()
+					}()
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
