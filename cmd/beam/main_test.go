@@ -96,7 +96,7 @@ func TestDownloadFile_PlainHTTP(t *testing.T) {
 
 	defer os.Remove("received_test_download.txt")
 
-	err := downloadFile(ts.URL)
+	err := downloadFile(ts.URL + "/?s=testtoken")
 	if err != nil {
 		t.Fatalf("downloadFile failed: %v", err)
 	}
@@ -234,10 +234,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					senderCancel()
 				}
 				prevDone := senderDone
-				senderDone = make(chan struct{})
+				currDone := make(chan struct{})
+				senderDone = currDone
 				var ctx context.Context
 				ctx, senderCancel = context.WithCancel(mainCtx)
-				currDone := senderDone
 				senderMu.Unlock()
 
 				go func(ctx context.Context, off int64, prevDone <-chan struct{}, currDone chan struct{}) {
