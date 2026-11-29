@@ -187,12 +187,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 			activeDone = doneCh
 			senderMu.Unlock()
 
-			go func(ctx context.Context, waitPrev <-chan struct{}, done chan<- struct{}) {
+			go func(ctx context.Context, reqOffset int64, waitPrev <-chan struct{}, done chan<- struct{}) {
 				defer close(done)
-				if activeSendersCount != nil {
-					atomic.AddInt32(activeSendersCount, 1)
-					defer atomic.AddInt32(activeSendersCount, -1)
-				}
 				if waitPrev != nil {
 					<-waitPrev
 				}
@@ -203,14 +199,19 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				default:
 				}
 
+				if activeSendersCount != nil {
+					atomic.AddInt32(activeSendersCount, 1)
+					defer atomic.AddInt32(activeSendersCount, -1)
+				}
+
 				file, err := os.Open(filePath)
 				if err != nil {
 					return
 				}
 				defer file.Close()
 
-				if offset > 0 {
-					_, err = file.Seek(offset, io.SeekStart)
+				if reqOffset > 0 {
+					_, err = file.Seek(reqOffset, io.SeekStart)
 					if err != nil {
 						return
 					}
@@ -237,7 +238,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				})
 
 				buffer := make([]byte, 64*1000) // 64KB chunk size
-				totalSent := offset
+				totalSent := reqOffset
 
 				for {
 					select {
@@ -302,7 +303,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 
 				dc.SendText("EOF")
-			}(transferCtx, prevDone, doneCh)
+			}(transferCtx, offset, prevDone, doneCh)
 		}
 	})
 

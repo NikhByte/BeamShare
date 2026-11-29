@@ -287,7 +287,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 
 	// 1. Full Download without Range header
 	t.Run("Full Download", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download", nil)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
@@ -305,7 +305,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 	})
 
 	t.Run("Initial Range bytes=0-9", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+token, nil)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=0-9")
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
@@ -324,7 +324,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 	})
 
 	t.Run("Resume Range bytes=20-", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+token, nil)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=20-")
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
@@ -344,7 +344,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 	})
 
 	t.Run("Suffix Range bytes=-10", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+token, nil)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=-10")
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
@@ -363,7 +363,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 	})
 
 	t.Run("Unsatisfiable Range", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+token, nil)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=5000-6000")
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
@@ -413,6 +413,7 @@ func TestServer_CacheControlHeaders(t *testing.T) {
 func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
+	assert.Len(t, srv.Token(), 64, "Token should be a 64-char hex string (256 bits)")
 
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -431,7 +432,7 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 	}
 
 	for _, ep := range endpoints {
-		t.Run(fmt.Sprintf("Unauthenticated OPTIONS %s returns 401 without PNA", ep.path), func(t *testing.T) {
+		t.Run(fmt.Sprintf("Unauthenticated OPTIONS %s", ep.path), func(t *testing.T) {
 			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path, nil)
 			require.NoError(t, err)
 
@@ -439,9 +440,9 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
-			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
-			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, "Unauthenticated OPTIONS request must return 401")
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"), "Unauthenticated OPTIONS response must not contain wildcard CORS")
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"), "Unauthenticated OPTIONS response must not contain PNA header")
 		})
 
 		t.Run(fmt.Sprintf("Unauthenticated %s %s returns 401 without PNA", ep.method, ep.path), func(t *testing.T) {
@@ -474,12 +475,14 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 			}
 			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path+delim+"token="+token, nil)
 			require.NoError(t, err)
+			req.Header.Set("Origin", "http://example.com")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+			assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 		})
@@ -497,12 +500,14 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 				req, err = http.NewRequest(ep.method, ts.URL+ep.path, nil)
 				require.NoError(t, err)
 			}
+			req.Header.Set("Origin", "http://example.com")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
@@ -525,12 +530,14 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 				req, err = http.NewRequest(ep.method, reqURL, nil)
 				require.NoError(t, err)
 			}
+			req.Header.Set("Origin", "http://example.com")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
@@ -549,12 +556,14 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 				require.NoError(t, err)
 			}
 			req.Header.Set("Authorization", "Bearer "+srv.Token())
+			req.Header.Set("Origin", "http://example.com")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
@@ -573,12 +582,14 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 				require.NoError(t, err)
 			}
 			req.Header.Set("X-Beam-Token", srv.Token())
+			req.Header.Set("Origin", "http://example.com")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
@@ -1587,4 +1598,134 @@ func TestSessionTokenAuth_TokenInvalidationOnShutdown(t *testing.T) {
 	defer resp.Body.Close()
 
 	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+}
+
+func TestAuthMiddleware(t *testing.T) {
+	srv, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	token := srv.Token()
+	require.NotEmpty(t, token)
+	assert.Len(t, token, 64)
+
+	// 1. Unauthenticated requests receive 401 Unauthorized and zero CORS/PNA headers
+	apiEndpoints := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/meta"},
+		{http.MethodGet, "/api/download"},
+		{http.MethodPost, "/api/upload"},
+		{http.MethodGet, "/api/live/stream"},
+		{http.MethodGet, "/api/qr?url=test"},
+	}
+
+	for _, ep := range apiEndpoints {
+		t.Run("Unauthenticated "+ep.method+" "+ep.path, func(t *testing.T) {
+			req, err := http.NewRequest(ep.method, ts.URL+ep.path, nil)
+			require.NoError(t, err)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run("Unauthenticated OPTIONS "+ep.path, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path, nil)
+			require.NoError(t, err)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+	}
+
+	// 2. Token via Query Parameter ?token=
+	t.Run("Auth via ?token=", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+token, nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "https://receiver.example.com")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "https://receiver.example.com", resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+	})
+
+	// 3. Token via Query Parameter ?s=
+	t.Run("Auth via ?s=", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?s="+token, nil)
+		require.NoError(t, err)
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	// 4. Token via Header X-Beam-Token
+	t.Run("Auth via X-Beam-Token header", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Beam-Token", token)
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	// 5. Token via Authorization: Bearer <token>
+	t.Run("Auth via Authorization Bearer header", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	// 6. Invalid token returns 401 Unauthorized
+	t.Run("Invalid Token", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token=invalidtoken123", nil)
+		require.NoError(t, err)
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	})
+
+	// 7. Static endpoints accessible without token
+	t.Run("Static endpoints public", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/")
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+		respSW, err := http.Get(ts.URL + "/sw.js")
+		require.NoError(t, err)
+		respSW.Body.Close()
+		assert.Equal(t, http.StatusOK, respSW.StatusCode)
+	})
 }
