@@ -160,17 +160,17 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				reqOffset, _ = strconv.ParseInt(parts[1], 10, 64)
 			}
 
-			offset := reqOffset
 			streamCtrl.Start(context.Background(), func(ctx context.Context) {
-				if activeSendersCount != nil {
-					atomic.AddInt32(activeSendersCount, 1)
-					defer atomic.AddInt32(activeSendersCount, -1)
-				}
 
 				select {
 				case <-ctx.Done():
 					return
 				default:
+				}
+
+				if activeSendersCount != nil {
+					atomic.AddInt32(activeSendersCount, 1)
+					defer atomic.AddInt32(activeSendersCount, -1)
 				}
 
 				file, err := os.Open(filePath)
@@ -179,8 +179,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 				defer file.Close()
 
-				if offset > 0 {
-					_, err = file.Seek(offset, io.SeekStart)
+				if reqOffset > 0 {
+					_, err = file.Seek(reqOffset, io.SeekStart)
 					if err != nil {
 						return
 					}
@@ -207,7 +207,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				})
 
 				buffer := make([]byte, 64*1000) // 64KB chunk size
-				totalSent := offset
+				totalSent := reqOffset
 
 				for {
 					select {
