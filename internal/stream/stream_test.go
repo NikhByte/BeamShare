@@ -22,12 +22,16 @@ type mockDataChannel struct {
 	sentTexts      []string
 	sentChunks     [][]byte
 	sendHook       func(data []byte)
+	sendTextHook   func(text string)
 }
 
 func (m *mockDataChannel) SendText(text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sentTexts = append(m.sentTexts, text)
+	if m.sendTextHook != nil {
+		m.sendTextHook(text)
+	}
 	return nil
 }
 
@@ -66,7 +70,11 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
+	// Hold initial backpressure above HighWater so the first worker remains active
+	// until the duplicate OFFSET call overrides and cancels it.
+	dc.SetBufferedAmount(2 * 1024 * 1024)
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	var completedCount int32
 	opts1 := StreamOptions{
@@ -92,17 +100,11 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	// Trigger first stream, then immediately override with duplicate OFFSET frame
 	mgr.StartStream(context.Background(), dc, opts1)
 	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
 
-	// Wait for transfer to finish
+	// Wait for transfer and completion callback to finish
 	require.Eventually(t, func() bool {
-		dc.mu.Lock()
-		defer dc.mu.Unlock()
-		for _, text := range dc.sentTexts {
-			if text == "EOF" {
-				return true
-			}
-		}
-		return false
+		return atomic.LoadInt32(&completedCount) >= 1
 	}, 3*time.Second, 10*time.Millisecond)
 
 	// Ensure only 1 worker completed (the single-flight active worker)
@@ -245,16 +247,22 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
-	var eofSentTime time.Time
-	var bufferClearedTime time.Time
+	var bufferCleared atomic.Bool
+	var eofObservedAfterClear atomic.Bool
 
 	done := make(chan struct{})
 
-	// Hook into Send to track when buffer clears and EOF is sent
+	// Hook into Send and SendText to deterministically verify EOF is sent only after BufferedAmount == 0
 	dc.sendHook = func(data []byte) {
 		// Simulation: when chunks are sent, simulate buffered data in DataChannel
 		dc.bufferedAmount = 500 * 1024
+	}
+	dc.sendTextHook = func(text string) {
+		if text == "EOF" && bufferCleared.Load() && dc.bufferedAmount == 0 {
+			eofObservedAfterClear.Store(true)
+		}
 	}
 
 	opts := StreamOptions{
@@ -270,7 +278,14 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	mgr.StartStream(context.Background(), dc, opts)
 
-	// Wait 50ms while bufferedAmount is 500KB
+	// Wait until the chunk has actually been sent and bufferedAmount is 500KB
+	require.Eventually(t, func() bool {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.sentChunks) == 1 && dc.bufferedAmount == 500*1024
+	}, 3*time.Second, 5*time.Millisecond)
+
+	// Wait 50ms while bufferedAmount remains 500KB
 	time.Sleep(50 * time.Millisecond)
 
 	dc.mu.Lock()
@@ -283,18 +298,17 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	assert.False(t, eofFound, "EOF must not be sent while BufferedAmount > 0")
 	dc.mu.Unlock()
 
-	// Set bufferedAmount to 0
-	bufferClearedTime = time.Now()
+	// Clear bufferedAmount to 0 and verify EOF flushes
+	bufferCleared.Store(true)
 	dc.SetBufferedAmount(0)
 
 	select {
 	case <-done:
-		eofSentTime = time.Now()
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for stream completion after EOF flush")
 	}
 
-	assert.True(t, eofSentTime.After(bufferClearedTime) || eofSentTime.Equal(bufferClearedTime))
+	assert.True(t, eofObservedAfterClear.Load(), "EOF should only be sent after BufferedAmount drops to 0")
 
 	dc.mu.Lock()
 	require.Contains(t, dc.sentTexts, "EOF")

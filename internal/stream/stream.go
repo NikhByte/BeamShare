@@ -20,6 +20,7 @@ type DataChannel interface {
 type Manager struct {
 	mu         sync.Mutex
 	cancelFunc context.CancelFunc
+	workerDone chan struct{}
 }
 
 // NewManager creates a new single-flight stream manager.
@@ -48,16 +49,29 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 	}
+	prevDone := m.workerDone
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	m.cancelFunc = cancel
+	m.workerDone = done
 	m.mu.Unlock()
 
-	go m.runWorker(ctx, dc, opts)
+	go func() {
+		defer close(done)
+		defer cancel()
+		if prevDone != nil {
+			<-prevDone
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		m.runWorker(ctx, dc, opts)
+	}()
 }
 
 func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
@@ -126,8 +140,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 				select {
 				case <-ctx.Done():
 					return
-				default:
-					time.Sleep(opts.PollInterval)
+				case <-time.After(opts.PollInterval):
 				}
 			}
 		}
@@ -162,10 +175,13 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 		if errRead != nil {
 			if errRead != io.EOF && opts.OnError != nil {
 				opts.OnError(fmt.Errorf("read file: %w", errRead))
+				return
 			}
 			break
 		}
 	}
+
+	_ = file.Close()
 
 	// Deterministic EOF Flush (Polling)
 	// Poll until dc.BufferedAmount() == 0 or context cancels before sending EOF
@@ -173,8 +189,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			time.Sleep(opts.PollInterval)
+		case <-time.After(opts.PollInterval):
 		}
 	}
 
@@ -198,12 +213,18 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 	}
 }
 
-// Stop cancels any currently active streaming worker.
+// Stop cancels any currently active streaming worker and waits for it to exit.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.cancelFunc != nil {
-		m.cancelFunc()
-		m.cancelFunc = nil
+	cancel := m.cancelFunc
+	done := m.workerDone
+	m.cancelFunc = nil
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }

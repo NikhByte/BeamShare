@@ -76,8 +76,9 @@ func WithPollInterval(d time.Duration) StreamOption {
 
 // StreamSender manages WebRTC file streaming lifecycle and state thread-safely.
 type StreamSender struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	mu         sync.Mutex
+	cancel     context.CancelFunc
+	workerDone chan struct{}
 }
 
 // NewStreamSender creates a new thread-safe StreamSender instance.
@@ -85,13 +86,19 @@ func NewStreamSender() *StreamSender {
 	return &StreamSender{}
 }
 
-// Stop cancels any active stream context.
+// Stop cancels any active stream context and waits for the active worker to exit.
 func (s *StreamSender) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
+	cancel := s.cancel
+	done := s.workerDone
+	s.cancel = nil
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -112,12 +119,23 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	if s.cancel != nil {
 		s.cancel()
 	}
+	prevDone := s.workerDone
 	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	s.cancel = cancel
+	s.workerDone = done
 	s.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		defer cancel()
+
+		if prevDone != nil {
+			<-prevDone
+		}
+		if ctx.Err() != nil {
+			return
+		}
 
 		if dc == nil {
 			if options.OnError != nil {
@@ -142,6 +160,10 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				}
 				return
 			}
+		}
+
+		if ctx.Err() != nil {
+			return
 		}
 
 		// Send META header
@@ -174,6 +196,10 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				}
 			}
 
+			if ctx.Err() != nil {
+				return
+			}
+
 			n, readErr := file.Read(readBuf)
 			if n > 0 {
 				// Per-chunk buffer isolation: allocate independent chunk slice for every read
@@ -203,6 +229,8 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				return
 			}
 		}
+
+		_ = file.Close()
 
 		// Flush buffer and send EOF
 		if err := FlushWithInterval(ctx, dc, options.PollInterval); err != nil {

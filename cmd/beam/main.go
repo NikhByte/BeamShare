@@ -741,6 +741,8 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									}
 								}
 
+								_ = file.Close()
+
 								// Wait for buffer to clear before sending EOF
 								if dc.BufferedAmount() > 0 {
 									if errWait := waitForBufferLow(0); errWait != nil {
