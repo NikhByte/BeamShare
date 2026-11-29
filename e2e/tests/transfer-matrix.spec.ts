@@ -180,7 +180,22 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
 
       // Modify local parameter to point to an unreachable port (simulate restricted firewalled LAN)
       const relayURL = new URL(parsed.relayDisplayURL!);
-      relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+      const localVal = relayURL.searchParams.get('local');
+      if (localVal) {
+        try {
+          const localObj = new URL(localVal);
+          const token = localObj.searchParams.get('token');
+          if (token) {
+            relayURL.searchParams.set('local', `http://127.0.0.1:0/?token=${token}`);
+          } else {
+            relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+          }
+        } catch (e) {
+          relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+        }
+      } else {
+        relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+      }
 
       await page.goto(relayURL.toString());
       await waitForServiceWorkerReady(page);
