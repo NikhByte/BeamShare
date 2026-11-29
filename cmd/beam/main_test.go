@@ -231,14 +231,14 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				senderMu.Lock()
 				if senderCancel != nil {
 					senderCancel()
+					if senderDone != nil {
+						<-senderDone
+					}
 				}
-				if senderDone != nil {
-					<-senderDone
-				}
-				done := make(chan struct{})
-				senderDone = done
 				var ctx context.Context
 				ctx, senderCancel = context.WithCancel(mainCtx)
+				done := make(chan struct{})
+				senderDone = done
 				senderMu.Unlock()
 
 				go func(ctx context.Context, reqOffset int64, done chan struct{}) {
