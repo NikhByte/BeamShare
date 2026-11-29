@@ -782,6 +782,8 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 
 	senderTxReady := make(chan struct{})
 	var isStreaming atomic.Bool
+	var senderWg sync.WaitGroup
+	var eofOnce sync.Once
 	var metaCount int32
 	var eofCount int32
 
@@ -809,7 +811,9 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 					if len(parts) == 2 {
 						offset, _ = strconv.ParseInt(parts[1], 10, 64)
 					}
+					senderWg.Add(1)
 					go func() {
+						defer senderWg.Done()
 						defer isStreaming.Store(false)
 						file, err := os.Open(filePath)
 						if err != nil {
@@ -844,6 +848,8 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 								break
 							}
 						}
+
+						_ = file.Close()
 
 						for dc.BufferedAmount() > 0 {
 							if dc.ReadyState() == webrtc.DataChannelStateClosed {
@@ -902,7 +908,9 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 					atomic.AddInt32(&metaCount, 1)
 				} else if str == "EOF" {
 					atomic.AddInt32(&eofCount, 1)
-					close(eofReceived)
+					eofOnce.Do(func() {
+						close(eofReceived)
+					})
 				}
 			} else {
 				receivedBuf.Write(msg.Data)
@@ -991,4 +999,6 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for single-flight transfer completion")
 	}
+
+	senderWg.Wait()
 }
