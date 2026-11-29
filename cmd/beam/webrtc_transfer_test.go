@@ -166,10 +166,10 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 			if activeDone != nil {
 				<-activeDone
 			}
-			done := make(chan struct{})
-			activeDone = done
 			transferCtx, cancel := context.WithCancel(context.Background())
 			activeCancel = cancel
+			done := make(chan struct{})
+			activeDone = done
 			senderMu.Unlock()
 
 			go func(ctx context.Context, reqOffset int64, done chan struct{}) {
