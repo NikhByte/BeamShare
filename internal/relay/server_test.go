@@ -261,7 +261,7 @@ func TestSession_ClosePipesIfMatchUploadPipes(t *testing.T) {
 }
 
 func TestServer_WebUploadPipeCleanupOnSessionExpiration(t *testing.T) {
-	srv := NewServerWithConfig(100*time.Millisecond, 20*time.Millisecond)
+	srv := NewServerWithConfig(10*time.Second, 20*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
@@ -330,6 +330,10 @@ func TestServer_WebUploadPipeCleanupOnSessionExpiration(t *testing.T) {
 			resp.Body.Close()
 		}
 	}()
+
+	sess.mu.Lock()
+	sess.expiresAt = time.Now().Add(-1 * time.Second)
+	sess.mu.Unlock()
 
 	// Wait for session to expire and sweep to run
 	assert.Eventually(t, func() bool {
@@ -476,7 +480,7 @@ func TestServer_SeekingReaderCheckSessionContextCancellation(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
-func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
+func TestServer_UploadPipeTeardownOnSessionExpiration(t *testing.T) {
 	srv := NewServerWithConfig(10*time.Second, 10*time.Millisecond)
 	defer srv.Stop()
 
@@ -912,7 +916,7 @@ func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
 }
 
 func TestServer_HandleUpload_SessionExpirationMidTransfer(t *testing.T) {
-	srv := NewServerWithConfig(50*time.Millisecond, 10*time.Millisecond)
+	srv := NewServerWithConfig(10*time.Second, 10*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
@@ -937,6 +941,18 @@ func TestServer_HandleUpload_SessionExpirationMidTransfer(t *testing.T) {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	go func() {
+		for i := 0; i < 400; i++ {
+			if sess.IsUploadPipeReady() {
+				sess.mu.Lock()
+				sess.expiresAt = time.Now().Add(-1 * time.Second)
+				sess.mu.Unlock()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 
@@ -1245,8 +1261,8 @@ func TestServer_SessionExpirationUnblocksBlockedUpload(t *testing.T) {
 }
 
 func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
-	// Relay server with short TTL (50ms) and fast cleanup interval (10ms)
-	srv := NewServerWithConfig(50*time.Millisecond, 10*time.Millisecond)
+	// Relay server with deterministic post-ready expiration and fast cleanup interval (10ms)
+	srv := NewServerWithConfig(10*time.Second, 10*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
@@ -1289,6 +1305,14 @@ func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
 		resp.Body.Close()
 		respStatusCh <- resp.StatusCode
 	}()
+
+	require.Eventually(t, func() bool {
+		return sess.IsUploadPipeReady()
+	}, 2*time.Second, 5*time.Millisecond, "Upload pipe should be initialized before session expiration")
+
+	sess.mu.Lock()
+	sess.expiresAt = time.Now().Add(-1 * time.Second)
+	sess.mu.Unlock()
 
 	// Wait for session to expire and sweeper to sweep it
 	assert.Eventually(t, func() bool {

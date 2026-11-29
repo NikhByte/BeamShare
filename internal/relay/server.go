@@ -43,11 +43,11 @@ type Session struct {
 	RequestedOffset int64
 	SenderOffset    int64
 
-	expiresAt     time.Time
-	ctx           context.Context
-	cancel        context.CancelCauseFunc
-	mu            sync.Mutex
-	closed bool
+	expiresAt time.Time
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	mu        sync.Mutex
+	closed    bool
 
 	pendingDownload *DownloadRequest
 	downloadNotify  chan struct{}
