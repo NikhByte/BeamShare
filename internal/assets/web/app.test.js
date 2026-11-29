@@ -139,14 +139,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.atob = global.atob;
     window.btoa = global.btoa;
     window.showSaveFilePicker = async () => {}; // mock showSaveFilePicker
-    window.QRious = QRious;
-    global.QRious = QRious;
-    window.fetch = global.fetch = async (url) => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ filename: 'test.dat', size: 1024, mime: 'application/octet-stream' }),
-      text: async () => ''
-    });
+
     if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
         fillRect: () => {}, clearRect: () => {}, getImageData: () => ({ data: [] }), putImageData: () => {},
@@ -158,6 +151,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     }
     global.pako = pako;
     window.pako = pako;
+
     window.crypto = webcrypto;
     global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
@@ -207,6 +201,7 @@ describe('Gaze Web Receiver Test Suite', () => {
 
   test('Service Worker Registration & data-sw-ready attribute', async () => {
     const origFetch = global.fetch;
+    const origWindowFetch = window.fetch;
     global.fetch = window.fetch = () => new Promise(() => {});
 
     let readyResolver;
@@ -255,7 +250,8 @@ describe('Gaze Web Receiver Test Suite', () => {
         delete global.navigator.serviceWorker;
       }
     }
-    global.fetch = window.fetch = origFetch;
+    global.fetch = origFetch;
+    window.fetch = origWindowFetch;
   });
 
   test('Render File Metadata Card', () => {
@@ -847,6 +843,7 @@ describe('Gaze Web Sender Test Suite', () => {
       });
     }
 
+    fetchedURLs = [];
     global.fetch = async (url) => {
       if (url.includes('/poll')) {
           return { ok: false, status: 404 };
@@ -886,7 +883,7 @@ describe('Gaze Web Sender Test Suite', () => {
     app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
-    window.fetch = global.fetch = async (url) => {
+    global.fetch = window.fetch = async (url) => {
       externalRequests.push(url.toString());
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
@@ -1468,5 +1465,33 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
 
     assert.equal(sent.length, 4, 'Should send 3 chunks and EOF');
     assert.equal(sent[3], 'EOF');
+  });
+
+  test('getToken reads beam-token meta tag fallback and apiPath preserves both s and token', () => {
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'beam-token');
+    meta.setAttribute('content', 'meta-secret-token');
+    document.head.appendChild(meta);
+
+    assert.equal(app.getToken(), 'meta-secret-token');
+    assert.equal(app.apiPath('/api/meta'), 'http://localhost:8080/api/meta?token=meta-secret-token');
+
+    const relayDom = new JSDOM(htmlContent, {
+      url: 'http://127.0.0.1:9000/?s=relay-sess-123&token=cli-token-456'
+    });
+    global.window = relayDom.window;
+    global.document = relayDom.window.document;
+    global.location = relayDom.window.location;
+    global.URLSearchParams = relayDom.window.URLSearchParams;
+    relayDom.window.__BEAM_TEST_ENV__ = true;
+
+    delete require.cache[require.resolve('./app.js')];
+    const relayApp = require('./app.js');
+
+    assert.equal(relayApp.getToken(), 'cli-token-456');
+    assert.equal(
+      relayApp.apiPath('/api/meta'),
+      'http://127.0.0.1:9000/api/meta?s=relay-sess-123&token=cli-token-456'
+    );
   });
 });
