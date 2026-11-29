@@ -128,13 +128,27 @@ func New(filePath string, bufferSize int) (*Server, error) {
 
 	s.srv = &http.Server{
 		Addr:         fmt.Sprintf(":%d", port),
-		Handler:      s.rootHandler(),
+		Handler:      s,
 		ReadTimeout:  0, // disable read timeout for large uploads
 		WriteTimeout: 0, // disable write timeout for large downloads
 		IdleTimeout:  120 * time.Second,
 	}
 
 	return s, nil
+}
+
+// ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
+		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+// Handler returns the HTTP handler wrapped with session token authentication middleware.
+func (s *Server) Handler() http.Handler {
+	return s
 }
 
 // WriteLive broadcasts new input to all connected SSE clients.
@@ -177,7 +191,12 @@ func (s *Server) GetLiveBacklog() []byte {
 	return nil
 }
 
-// Token returns the session token generated for this server session.
+// BaseURL returns the http://lan-ip:port URL without query parameters.
+func (s *Server) BaseURL() string {
+	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
+}
+
+// Token returns the cryptographic session token generated for this server session.
 func (s *Server) Token() string {
 	return s.SessionToken()
 }
@@ -196,38 +215,27 @@ func (s *Server) SetSessionToken(token string) {
 	s.sessionToken = token
 }
 
-// SetTrustedOrigins explicitly sets trusted web origins for CORS/PNA.
+// SetTrustedOrigins explicitly sets trusted web origins for CORS.
 func (s *Server) SetTrustedOrigins(origins []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.trustedOrigins = append([]string(nil), origins...)
 }
 
-func (s *Server) rootHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") {
-			s.AuthMiddleware(s.mux).ServeHTTP(w, r)
-			return
-		}
-		s.mux.ServeHTTP(w, r)
-	})
-}
-
 func (s *Server) validateRequestAuth(r *http.Request) bool {
-	token := r.URL.Query().Get("s")
-	if token == "" {
-		token = r.URL.Query().Get("token")
+	q := r.URL.Query()
+	candidates := []string{
+		q.Get("token"),
+		q.Get("s"),
+		q.Get("t"),
+		r.Header.Get("X-Beam-Token"),
 	}
-	if token == "" {
-		authHeader := r.Header.Get("Authorization")
-		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-			token = strings.TrimSpace(authHeader[7:])
-		} else if authHeader != "" {
-			token = strings.TrimSpace(authHeader)
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
+		} else {
+			candidates = append(candidates, strings.TrimSpace(authHeader))
 		}
-	}
-	if token == "" {
-		token = r.Header.Get("X-Beam-Token")
 	}
 
 	s.mu.RLock()
@@ -235,9 +243,11 @@ func (s *Server) validateRequestAuth(r *http.Request) bool {
 	trustedOrigins := append([]string(nil), s.trustedOrigins...)
 	s.mu.RUnlock()
 
-	if token != "" && expectedToken != "" {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(expectedToken)) == 1 {
-			return true
+	if expectedToken != "" {
+		for _, candidate := range candidates {
+			if candidate != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(expectedToken)) == 1 {
+				return true
+			}
 		}
 	}
 
@@ -257,7 +267,7 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return s.AuthMiddleware(next).ServeHTTP
 }
 
-// AuthMiddleware wraps an http.Handler with session token authentication and token-gated CORS/PNA headers.
+// AuthMiddleware wraps an http.Handler to enforce session token validation and hardened CORS headers.
 func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Value(authCheckedKey) != nil {
@@ -266,6 +276,7 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 		}
 
 		if !s.validateRequestAuth(r) {
+			// Unauthenticated responses must NOT contain wildcard CORS or PNA headers.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -274,14 +285,12 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// Authenticated request: reflect requesting Origin without wildcard or PNA headers
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-		} else {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Vary", "Origin")
 		}
-		w.Header().Set("Access-Control-Allow-Private-Network", "true")
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
 
 		if r.Method == http.MethodOptions {
@@ -290,7 +299,7 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			if reqHeaders != "" {
 				w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 			} else {
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, Authorization, X-Beam-Token")
+				w.Header().Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Beam-Token, Authorization")
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -304,11 +313,11 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 // Mux returns the underlying ServeMux.
 func (s *Server) Mux() *http.ServeMux { return s.mux }
 
-// LocalURL returns the http://lan-ip:port/?s=<token> URL for this session.
+// LocalURL returns the http://lan-ip:port/?token=<token> URL for this session.
 func (s *Server) LocalURL() string {
 	tok := s.SessionToken()
 	if tok != "" {
-		return fmt.Sprintf("http://%s:%d/?s=%s", GetLocalIP(), s.port, tok)
+		return fmt.Sprintf("http://%s:%d/?token=%s", GetLocalIP(), s.port, tok)
 	}
 	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
 }

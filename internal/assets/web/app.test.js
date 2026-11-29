@@ -141,6 +141,12 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.showSaveFilePicker = async () => {}; // mock showSaveFilePicker
     window.QRious = QRious;
     global.QRious = QRious;
+    window.fetch = global.fetch = async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ filename: 'test.dat', size: 1024, mime: 'application/octet-stream' }),
+      text: async () => ''
+    });
     if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
         fillRect: () => {}, clearRect: () => {}, getImageData: () => ({ data: [] }), putImageData: () => {},
@@ -226,19 +232,28 @@ describe('Gaze Web Receiver Test Suite', () => {
       } catch (e) {}
     }
 
-    app.init();
+    const originalFetch = global.fetch;
+    const mockFetch = async () => new Promise(() => {});
+    global.fetch = mockFetch;
+    window.fetch = mockFetch;
 
-    assert.equal(document.documentElement.getAttribute('data-sw-ready'), null);
+    try {
+      app.init();
 
-    readyResolver({ active: {} });
-    await readyPromise;
-    await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(document.documentElement.getAttribute('data-sw-ready'), null);
 
-    assert.equal(document.documentElement.getAttribute('data-sw-ready'), 'true');
+      readyResolver({ active: {} });
+      await readyPromise;
+      await new Promise(resolve => setTimeout(resolve, 20));
 
-    delete window.navigator.serviceWorker;
-    if (typeof global.navigator !== 'undefined') {
-      delete global.navigator.serviceWorker;
+      assert.equal(document.documentElement.getAttribute('data-sw-ready'), 'true');
+    } finally {
+      global.fetch = originalFetch;
+      window.fetch = originalFetch;
+      delete window.navigator.serviceWorker;
+      if (typeof global.navigator !== 'undefined') {
+        delete global.navigator.serviceWorker;
+      }
     }
     global.fetch = window.fetch = origFetch;
   });
@@ -318,8 +333,8 @@ describe('Gaze Web Receiver Test Suite', () => {
     // Start SSE streaming
     const ssePromise = app.startHTTPSSE();
 
-    // Allow microtasks to run so clearIDB completes and onmessage is assigned
-    for (let i = 0; i < 50 && (!mockSourceInstance || !mockSourceInstance.onmessage); i++) {
+    // Allow microtasks to run so clearIDB completes, state-livepipe is revealed, and onmessage is assigned
+    for (let i = 0; i < 50 && (!mockSourceInstance || !mockSourceInstance.onmessage || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
 
@@ -797,6 +812,7 @@ describe('Gaze Web Sender Test Suite', () => {
     global.btoa = (str) => Buffer.from(str, 'binary').toString('base64');
     window.atob = global.atob;
     window.btoa = global.btoa;
+    window.__BEAM_TEST_ENV__ = true;
 
     const QRious = require('./qrious.min.js');
     window.QRious = QRious;
@@ -870,10 +886,11 @@ describe('Gaze Web Sender Test Suite', () => {
     app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
-    window.fetch = async (url) => {
+    window.fetch = global.fetch = async (url) => {
       externalRequests.push(url.toString());
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
+    global.fetch = window.fetch;
 
     await app.startSenderSharing();
 
@@ -1082,12 +1099,27 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(servers[0].username, 'alice');
     assert.equal(servers[0].credential, 'secret');
   });
+
+  test('getSessionToken and apiPath propagate session token', () => {
+    // Test with URL search params containing token
+    dom.reconfigure({ url: 'http://localhost:8080/?b=http://localhost:8080&token=sec_tok_12345' });
+    global.window = dom.window;
+    global.location = dom.window.location;
+    global.URLSearchParams = dom.window.URLSearchParams;
+
+    assert.equal(app.getSessionToken(), 'sec_tok_12345');
+    assert.equal(app.apiPath('/api/meta'), 'http://localhost:8080/api/meta?token=sec_tok_12345');
+    assert.equal(app.apiPath('/api/qr?url=abc'), 'http://localhost:8080/api/qr?url=abc&token=sec_tok_12345');
+  });
 });
 
 describe('WebRTC Buffer Backpressure Suite', () => {
   let app;
 
   beforeEach(() => {
+    if (typeof window !== 'undefined') {
+      window.__BEAM_TEST_ENV__ = true;
+    }
     delete require.cache[require.resolve('./app.js')];
     app = require('./app.js');
   });
@@ -1189,7 +1221,7 @@ describe('WebRTC Buffer Backpressure Suite', () => {
 
     await assert.rejects(
       async () => await waitPromise,
-      { message: /closed or closing/i }
+      { message: /no longer open|closed or closing/i }
     );
 
     assert.equal(dc.getListenerCount('bufferedamountlow'), 0);
