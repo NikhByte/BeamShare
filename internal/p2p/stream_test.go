@@ -141,11 +141,11 @@ func TestStartStream_RepeatedCallsCancelsPriorGoroutine(t *testing.T) {
 		}),
 	)
 
-	// Wait for dc2 stream to complete
+	// Wait for dc2 stream and completion callback to finish
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		txts := dc2.getSentText()
-		if len(txts) > 0 && txts[len(txts)-1] == "EOF" {
+		if len(txts) > 0 && txts[len(txts)-1] == "EOF" && completedCount.Load() >= 1 {
 			break
 		}
 		if time.Now().After(deadline) {

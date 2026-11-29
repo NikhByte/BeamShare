@@ -34,7 +34,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	srv, err := server.New("", 0)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
 	// Prepare test file
@@ -58,9 +58,10 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	err = writer.Close()
 	require.NoError(t, err)
 
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+srv.SessionToken(), body)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), body)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	defer os.Remove("received_source.dat")
 
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
@@ -75,7 +76,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	assert.Equal(t, "ok", uploadResp["status"])
 
 	// Download file
-	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+srv.SessionToken(), nil)
+	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+srv.Token(), nil)
 	require.NoError(t, err)
 
 	downloadResp, err := http.DefaultClient.Do(downloadReq)
@@ -554,6 +555,7 @@ func TestEndToEndWebRTCP2P_PauseResumeFlowControl(t *testing.T) {
 // TestEndToEndRelayLongPollingAndEncryptedStream tests the in-memory relay server harness and encrypted fallback streaming.
 func TestEndToEndRelayLongPollingAndEncryptedStream(t *testing.T) {
 	relayServer := relay.NewServer()
+	defer relayServer.Stop()
 	ts := httptest.NewServer(relayServer)
 	defer ts.Close()
 
@@ -641,14 +643,14 @@ func TestEndToEndLiveStdinPipeStreaming(t *testing.T) {
 	srv, err := server.New("", 10*1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
 	// Initial backlog
 	srv.WriteLive([]byte("line 1\nline 2\n"))
 
 	// Connect SSE client
-	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?s="+srv.SessionToken(), nil)
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?token="+srv.Token(), nil)
 	require.NoError(t, err)
 
 	resp, err := http.DefaultClient.Do(req)
@@ -693,6 +695,7 @@ func TestEndToEndLiveStdinPipeStreaming(t *testing.T) {
 // TestEndToEndRelayLiveStreamPipeTransfer tests live stdin pipe transfer continuously streaming over relay bridge.
 func TestEndToEndRelayLiveStreamPipeTransfer(t *testing.T) {
 	relayServer := relay.NewServer()
+	defer relayServer.Stop()
 	tsRelay := httptest.NewServer(relayServer)
 	defer tsRelay.Close()
 
@@ -780,6 +783,8 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 
 	senderTxReady := make(chan struct{})
 	var isStreaming atomic.Bool
+	var senderWg sync.WaitGroup
+	var eofOnce sync.Once
 	var metaCount int32
 	var eofCount int32
 
@@ -807,7 +812,9 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 					if len(parts) == 2 {
 						offset, _ = strconv.ParseInt(parts[1], 10, 64)
 					}
+					senderWg.Add(1)
 					go func() {
+						defer senderWg.Done()
 						defer isStreaming.Store(false)
 						file, err := os.Open(filePath)
 						if err != nil {
@@ -842,6 +849,8 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 								break
 							}
 						}
+
+						_ = file.Close()
 
 						for dc.BufferedAmount() > 0 {
 							if dc.ReadyState() == webrtc.DataChannelStateClosed {
@@ -900,7 +909,9 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 					atomic.AddInt32(&metaCount, 1)
 				} else if str == "EOF" {
 					atomic.AddInt32(&eofCount, 1)
-					close(eofReceived)
+					eofOnce.Do(func() {
+						close(eofReceived)
+					})
 				}
 			} else {
 				receivedBuf.Write(msg.Data)
@@ -989,4 +1000,6 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for single-flight transfer completion")
 	}
+
+	senderWg.Wait()
 }

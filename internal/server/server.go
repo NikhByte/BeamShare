@@ -138,13 +138,18 @@ func New(filePath string, bufferSize int) (*Server, error) {
 	return s, nil
 }
 
-// ServeHTTP wraps the ServeMux with session token authentication on API endpoints.
+// ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
 		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
 		return
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// Handler returns the HTTP handler wrapped with session token authentication middleware.
+func (s *Server) Handler() http.Handler {
+	return s
 }
 
 // WriteLive broadcasts new input to all connected SSE clients.
@@ -185,6 +190,11 @@ func (s *Server) GetLiveBacklog() []byte {
 		return s.liveBuf.Bytes()
 	}
 	return nil
+}
+
+// BaseURL returns the http://lan-ip:port URL without query parameters.
+func (s *Server) BaseURL() string {
+	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
 }
 
 // SessionToken returns the active session token.
@@ -246,11 +256,6 @@ func (s *Server) SetAllowedOrigins(origins []string) {
 			s.allowedOrigins[strings.TrimRight(o, "/")] = true
 		}
 	}
-}
-
-// Handler returns the HTTP handler wrapped with authentication and CORS middleware.
-func (s *Server) Handler() http.Handler {
-	return s
 }
 
 // Mux returns the underlying ServeMux.
@@ -319,6 +324,7 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 
 		isPreflightAllowed := r.Method == http.MethodOptions && isAllowedOrigin
 		if !isValidToken && !isTrustedOrigin && !isPreflightAllowed {
+			// Unauthenticated responses must NOT contain wildcard CORS or PNA headers.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -340,7 +346,7 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			if reqHeaders != "" {
 				w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 			} else {
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, Authorization, X-Beam-Token")
+				w.Header().Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Beam-Token, Authorization")
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return

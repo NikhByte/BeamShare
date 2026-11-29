@@ -59,6 +59,9 @@ func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 	httpClient := newTestHTTPClient()
 	cancels := make([]context.CancelFunc, 0, len(ranges))
 
+	sess := relayServer.getSession(sessID)
+	require.NotNil(t, sess)
+
 	for _, rng := range ranges {
 		reqCtx, reqCancel := context.WithCancel(testCtx)
 		cancels = append(cancels, reqCancel)
@@ -74,12 +77,14 @@ func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 			}
 		}(req)
 
-		// Brief delay to guarantee sequential HTTP request arrival order
-		time.Sleep(10 * time.Millisecond)
+		// Wait until this request reaches EnqueueDownload before launching the next one
+		require.Eventually(t, func() bool {
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			return sess.pendingDownload != nil && sess.pendingDownload.Range == rng
+		}, 2*time.Second, 2*time.Millisecond)
 	}
 
-	sess := relayServer.getSession(sessID)
-	require.NotNil(t, sess)
 	assert.Equal(t, 1, sess.DownloadQueueLen())
 
 	// Poll should yield the latest request in single-slot buffer
@@ -176,7 +181,7 @@ func TestServer_DownloadQueueCleanupOnSessionExpiration(t *testing.T) {
 
 	// Wait for sweeper to clean up expired session
 	assert.Eventually(t, func() bool {
-		return srv.GetSession(sess.ID) == nil
+		return srv.GetSession(sess.ID) == nil && sess.DownloadQueueLen() == 0
 	}, 2*time.Second, 10*time.Millisecond, "Session did not expire in time")
 
 	assert.Equal(t, 0, sess.DownloadQueueLen())
@@ -275,9 +280,9 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 		}()
 	}
 
-	// Verify goroutine count increased while polls are active
+	// Verify all long-poll handlers are active on the server and goroutine count increased while polls are blocked
 	require.Eventually(t, func() bool {
-		return runtime.NumGoroutine() >= baselineGoroutines+numPollers
+		return sess.ActivePollers() == numPollers && runtime.NumGoroutine() >= baselineGoroutines+numPollers
 	}, 2*time.Second, 10*time.Millisecond, "Goroutine count should increase when long-polling HTTP handlers are blocked")
 
 	sess.mu.Lock()
@@ -309,9 +314,10 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 	_, uploadChanOpen := <-sess.UploadReq
 	assert.False(t, uploadChanOpen, "UploadReq channel must be closed on session expiration")
 
-	// Verify goroutine count returns to baseline post-expiration
+	// Verify active pollers and goroutine count return to baseline post-expiration
+	ts.CloseClientConnections()
 	require.Eventually(t, func() bool {
-		return runtime.NumGoroutine() <= baselineGoroutines+1
+		return sess.ActivePollers() == 0 && runtime.NumGoroutine() <= baselineGoroutines+1
 	}, 3*time.Second, 20*time.Millisecond, "Goroutine count must return to baseline after long-poll handlers unblock on session expiration")
 }
 
@@ -341,6 +347,115 @@ func TestServer_SeekingReaderCheckSessionContextCancellation(t *testing.T) {
 	n, err := sr.Read(buf)
 	assert.Equal(t, 0, n)
 	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestServer_UploadWriteTimeout(t *testing.T) {
+	srv := NewServerWithConfig(1*time.Hour, 100*time.Millisecond)
+	srv.uploadTimeout = 100 * time.Millisecond // Short timeout for testing
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	sess := srv.createSession()
+
+	// Perform multipart file upload without any sender reading from /relay/pull
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	part, err := writer.CreateFormFile("file", "test.txt")
+	require.NoError(t, err)
+	_, err = part.Write([]byte("hello world data that will stall because no reader"))
+	require.NoError(t, err)
+	writer.Close()
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+sess.ID, body)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	duration := time.Since(start)
+
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusGatewayTimeout, resp.StatusCode)
+	assert.GreaterOrEqual(t, duration, 80*time.Millisecond)
+	assert.Less(t, duration, 2*time.Second)
+}
+
+func TestServer_UploadWriteSuccess(t *testing.T) {
+	srv := NewServerWithConfig(1*time.Hour, 100*time.Millisecond)
+	srv.uploadTimeout = 2 * time.Second
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	sess := srv.createSession()
+
+	uploadData := []byte("upload data content to be read by pull endpoint")
+
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	part, err := writer.CreateFormFile("file", "upload.txt")
+	require.NoError(t, err)
+	_, err = part.Write(uploadData)
+	require.NoError(t, err)
+	writer.Close()
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+sess.ID, body)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	// Concurrently pull data from /relay/pull
+	pullDone := make(chan []byte, 1)
+	go func() {
+		// Small sleep to ensure pipe is set up by /api/upload
+		time.Sleep(50 * time.Millisecond)
+		pullResp, errPull := http.Get(ts.URL + "/relay/pull?session=" + sess.ID)
+		if errPull != nil {
+			pullDone <- nil
+			return
+		}
+		defer pullResp.Body.Close()
+		data, _ := io.ReadAll(pullResp.Body)
+		pullDone <- data
+	}()
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	select {
+	case pulled := <-pullDone:
+		assert.Equal(t, uploadData, pulled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pull")
+	}
+}
+
+func TestServer_RateLimiterBackgroundSweeper(t *testing.T) {
+	srv := NewServerWithConfig(1*time.Hour, 20*time.Millisecond)
+	srv.SetRateLimitWindow(50 * time.Millisecond)
+	defer srv.Stop()
+
+	// Record failed attempts from multiple IPs
+	srv.recordFailedAttempt("192.0.2.1")
+	srv.recordFailedAttempt("192.0.2.2")
+
+	srv.failedAttemptsMu.Lock()
+	assert.Len(t, srv.failedAttempts, 2)
+	srv.failedAttemptsMu.Unlock()
+
+	// Wait for rate limiter background sweeper worker to evict entries older than rateLimitWindow
+	assert.Eventually(t, func() bool {
+		srv.failedAttemptsMu.Lock()
+		defer srv.failedAttemptsMu.Unlock()
+		return len(srv.failedAttempts) == 0
+	}, 2*time.Second, 10*time.Millisecond, "Rate limiter sweeper should evict stale IP entries")
 }
 
 func TestSession_CloseUploadPipes(t *testing.T) {
@@ -453,6 +568,7 @@ func TestServer_SweepExpiredSessions_ClosesUploadAndDataPipes(t *testing.T) {
 
 func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
 	srv := NewServer()
+	defer srv.Stop()
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -549,6 +665,7 @@ func TestServer_HandleUpload_SessionExpirationMidTransfer(t *testing.T) {
 
 func TestServer_HandleUpload_ClientDisconnectContextCleanup(t *testing.T) {
 	srv := NewServer()
+	defer srv.Stop()
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -632,6 +749,7 @@ func TestServer_HandleUpload_ClientDisconnectContextCleanup(t *testing.T) {
 
 func TestServer_HandlePull_ClientDisconnectContextCleanup(t *testing.T) {
 	srv := NewServer()
+	defer srv.Stop()
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
