@@ -2777,8 +2777,19 @@ async function startHTTPDownload() {
   receivedBytes = 0;
   totalBytes    = currentFile.size;
 
+  let decryptionKey = null;
+  if (typeof window !== 'undefined' && window.location && window.location.hash) {
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (err) {
+      console.error("Failed to import decryption key", err);
+      showError("Decryption key error: " + err.message);
+      return;
+    }
+  }
+
   // Try to use FileSystem API for streaming to disk if supported
-  const useDiskStream = typeof window.showSaveFilePicker === 'function';
+  const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
   const opfsSupported = !!(navigator.storage && navigator.storage.getDirectory);
   const swSupported = 'serviceWorker' in navigator;
   useIndexedDB = !useDiskStream && !opfsSupported && !swSupported;
@@ -2849,16 +2860,6 @@ async function startHTTPDownload() {
     }
     const res = await fetch(apiPath('/api/download'), { headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-    let decryptionKey = null;
-    try {
-      const hash = (typeof window !== 'undefined' && window.location) ? window.location.hash : '';
-      decryptionKey = await parseDecryptionKeyFromHash(hash);
-    } catch (e) {
-      console.error("Failed to import decryption key", e);
-      showError("Decryption key error: " + e.message);
-      return;
-    }
 
     const reader = res.body.getReader();
     let received = initialOffset;
@@ -3191,7 +3192,7 @@ async function startWebRTC() {
     };
   } else {
     // ── Direct-to-Disk File transfer over WebRTC data channel ──────────────────
-    const useDiskStream = typeof window.showSaveFilePicker === 'function';
+    const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
     const opfsSupported = !!(navigator.storage && navigator.storage.getDirectory);
     const swSupported = 'serviceWorker' in navigator;
     useIndexedDB = !useDiskStream && !opfsSupported && !swSupported;
@@ -4156,7 +4157,7 @@ async function receiveFileFromHTTP(backend, filename) {
   const url = `${backend}/relay/pull?session=${senderSessionID}`;
   
   try {
-    const useDiskStream = typeof window.showSaveFilePicker === 'function';
+    const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
     let writableStream = null;
     let fileHandle = null;
     
