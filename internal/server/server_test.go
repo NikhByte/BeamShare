@@ -440,7 +440,7 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
 		})
 
-		t.Run(fmt.Sprintf("%s %s Unauthenticated", ep.method, ep.path), func(t *testing.T) {
+		t.Run(fmt.Sprintf("Unauthenticated %s %s returns 401 without PNA", ep.method, ep.path), func(t *testing.T) {
 			var req *http.Request
 			if ep.method == http.MethodPost {
 				var b bytes.Buffer
@@ -459,8 +459,8 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 			defer resp.Body.Close()
 
 			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
 		})
 
 		t.Run(fmt.Sprintf("Authenticated OPTIONS %s", ep.path), func(t *testing.T) {
@@ -575,6 +575,8 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
 	}
 }
