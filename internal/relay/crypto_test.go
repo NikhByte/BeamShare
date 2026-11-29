@@ -464,8 +464,8 @@ func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if !errors.Is(err, ErrInvalidFrameLength) && err != io.ErrUnexpectedEOF {
-		t.Fatalf("expected ErrInvalidFrameLength or io.ErrUnexpectedEOF, got %v", err)
+	if err != io.ErrUnexpectedEOF && !errors.Is(err, ErrInvalidFrameLength) {
+		t.Fatalf("expected io.ErrUnexpectedEOF or ErrInvalidFrameLength, got %v", err)
 	}
 }
 
