@@ -500,40 +500,44 @@ function renderQRElements(url, canvasId, imgId) {
   return canvasRendered || imageRendered;
 }
 
-function getBackendURL() {
-  const params = new URLSearchParams(window.location.search);
-  let backend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-  if (!backend) {
-    backend = window.location.origin;
-    if (backend.includes('vercel.app') || backend.startsWith('file://')) {
-      backend = 'https://beamshare.onrender.com';
-    }
-  }
-  if (backend) {
-    const qIdx = backend.indexOf('?');
-    if (qIdx !== -1) backend = backend.substring(0, qIdx);
-    const hIdx = backend.indexOf('#');
-    if (hIdx !== -1) backend = backend.substring(0, hIdx);
-    if (backend.endsWith('/')) {
-      backend = backend.slice(0, -1);
-    }
-  }
-  return backend;
-}
-
-function getSessionToken() {
+function getSessionToken(customBackend) {
   if (typeof window === 'undefined') return '';
-  const params = new URLSearchParams(window.location.search || '');
-  let token = params.get('token');
+  const params = new URLSearchParams((window.location && window.location.search) || '');
+
+  if (customBackend && customBackend.includes('?')) {
+    try {
+      const cQuery = customBackend.split('#')[0].split('?')[1];
+      const cParams = new URLSearchParams(cQuery);
+      const cTok = cParams.get('token') || cParams.get('s');
+      if (cTok) return cTok;
+    } catch (e) {}
+  }
+
+  const activeBackend = window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || '';
+  if (activeBackend && activeBackend.includes('?')) {
+    try {
+      const bQuery = activeBackend.split('#')[0].split('?')[1];
+      const bParams = new URLSearchParams(bQuery);
+      const bTok = bParams.get('token') || bParams.get('s');
+      if (bTok) {
+        try { sessionStorage.setItem('beam_token', bTok); } catch (e) {}
+        return bTok;
+      }
+    } catch (e) {}
+  }
+
+  let token = params.get('token') || params.get('s');
   if (!token) {
-    const backend = params.get('backend') || params.get('b') || params.get('local') || window.GAZE_BACKEND_URL || '';
-    if (backend && backend.includes('token=')) {
+    const rawLocal = params.get('local') || '';
+    if (rawLocal && rawLocal.includes('?')) {
       try {
-        const u = new URL(backend);
-        token = u.searchParams.get('token');
+        const lQuery = rawLocal.split('#')[0].split('?')[1];
+        const localParams = new URLSearchParams(lQuery);
+        token = localParams.get('token') || localParams.get('s');
       } catch (e) {}
     }
   }
+
   if (token) {
     try { sessionStorage.setItem('beam_token', token); } catch (e) {}
     return token;
@@ -541,20 +545,41 @@ function getSessionToken() {
   try { return sessionStorage.getItem('beam_token') || ''; } catch (e) { return ''; }
 }
 
-function getAuthHeaders(headers = {}) {
-  const token = getSessionToken();
+function getAuthHeaders(headers = {}, customBackend) {
+  const token = getSessionToken(customBackend);
   if (token) {
     return Object.assign({}, headers, { 'Authorization': 'Bearer ' + token });
   }
   return headers;
 }
 
+function getBackendURL() {
+  const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
+  let backend = (typeof window !== 'undefined' && window.GAZE_BACKEND_URL) || params.get('backend') || params.get('b') || (typeof window !== 'undefined' && window.BACKEND_URL) || '';
+  if (!backend && typeof window !== 'undefined' && window.location) {
+    backend = window.location.origin;
+    if (backend.includes('vercel.app') || backend.startsWith('file://')) {
+      backend = 'https://beamshare.onrender.com';
+    }
+  }
+  if (backend) {
+    const hIdx = backend.indexOf('#');
+    if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    const qIdx = backend.indexOf('?');
+    if (qIdx !== -1) backend = backend.substring(0, qIdx);
+    if (backend.endsWith('/')) {
+      backend = backend.slice(0, -1);
+    }
+  }
+  return backend;
+}
+
 function apiPath(path, customBackend) {
   const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
-  let rawBackend = customBackend || params.get('backend') || params.get('b') || (typeof window !== 'undefined' && (window.GAZE_BACKEND_URL || window.BACKEND_URL)) || '';
+  let rawBackend = customBackend || (typeof window !== 'undefined' && window.GAZE_BACKEND_URL) || params.get('backend') || params.get('b') || (typeof window !== 'undefined' && window.BACKEND_URL) || '';
   let backend = customBackend || getBackendURL();
-  let s = customBackend ? null : params.get('s');
-  let token = customBackend ? null : getSessionToken();
+  let token = null;
+  let paramName = 'token';
 
   if (rawBackend) {
     const hIdx = rawBackend.indexOf('#');
@@ -562,18 +587,27 @@ function apiPath(path, customBackend) {
     if (rawBackend.includes('?')) {
       const bQuery = rawBackend.split('?')[1];
       const bParams = new URLSearchParams(bQuery);
-      if (bParams.get('s') && !s) {
-        s = bParams.get('s');
-      }
-      if (bParams.get('token') && !token) {
+      if (bParams.get('token')) {
         token = bParams.get('token');
+        paramName = 'token';
+      } else if (bParams.get('s')) {
+        token = bParams.get('s');
+        paramName = 's';
       }
     }
   }
 
-  if (!s && !token) {
-    s = params.get('s');
-    token = getSessionToken();
+  if (!token && !customBackend) {
+    if (params.get('token')) {
+      token = params.get('token');
+      paramName = 'token';
+    } else if (params.get('s')) {
+      token = params.get('s');
+      paramName = 's';
+    } else {
+      token = getSessionToken();
+      paramName = 'token';
+    }
   }
 
   let cleanBackend = backend;
@@ -587,12 +621,12 @@ function apiPath(path, customBackend) {
       cleanBackend = cleanBackend.slice(0, -1);
     }
   }
+
   let fullPath = path;
-  if (s && !fullPath.includes('s=')) {
-    fullPath = fullPath.includes('?') ? fullPath + '&s=' + encodeURIComponent(s) : fullPath + '?s=' + encodeURIComponent(s);
-  }
-  if (token && !fullPath.includes('token=')) {
-    fullPath = fullPath.includes('?') ? fullPath + '&token=' + encodeURIComponent(token) : fullPath + '?token=' + encodeURIComponent(token);
+  if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
+    fullPath = fullPath.includes('?')
+      ? fullPath + '&' + paramName + '=' + encodeURIComponent(token)
+      : fullPath + '?' + paramName + '=' + encodeURIComponent(token);
   }
   if (cleanBackend) {
     return cleanBackend + fullPath;
@@ -2646,7 +2680,7 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      const res = await fetch(apiPath('/api/meta', localURL), { signal: controller.signal, headers: getAuthHeaders() });
+      const res = await fetch(apiPath('/api/meta', localURL), { signal: controller.signal, headers: getAuthHeaders({}, localURL) });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2836,18 +2870,22 @@ async function startHTTPDownload() {
     const res = await fetch(apiPath('/api/download'), { headers: getAuthHeaders(headers) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
-    const reader = res.body.getReader();
-    let received = initialOffset;
-    let encBuffer = new Uint8Array(0);
     let decryptionKey = null;
     try {
       decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-    } catch (e) {
-      console.warn("Failed to import decryption key", e);
+    } catch(e) {
+      console.error("Failed to import decryption key", e);
+      showError("Decryption key error: " + e.message);
+      return;
     }
+
+    const reader = res.body.getReader();
+    let received = initialOffset;
+    let encBuffer = new Uint8Array(0);
 
     while (true) {
       const { done, value } = await reader.read();
+      if (done) break;
 
       if (value && value.length > 0) {
         if (decryptionKey) {
@@ -3726,7 +3764,7 @@ function renderFileCard(meta) {
 
 function triggerSave(blob, name) {
   const url = URL.createObjectURL(blob);
-  const a   = Object.assign(document.createElement('a'), { href: url, download: name, target: '_blank', rel: 'noopener' });
+  const a   = Object.assign(document.createElement('a'), { href: url, download: name });
   document.body.appendChild(a);
   a.click();
   setTimeout(() => {
@@ -4780,6 +4818,7 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    init,
     waitForBufferedAmountLow,
     waitForDataChannelBuffer,
     waitForInitialICECandidate,
@@ -4815,7 +4854,6 @@ if (typeof module !== 'undefined' && module.exports) {
     extractKeyFragment,
     parseDecryptionKeyFromHash,
     parseSessionInput,
-    getIceServers,
-    init
+    getIceServers
   };
 }
