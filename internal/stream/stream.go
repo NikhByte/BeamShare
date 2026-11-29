@@ -45,15 +45,15 @@ type StreamOptions struct {
 
 // StartStream cancels any active worker goroutine and starts a new worker streaming from the requested offset.
 func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts StreamOptions) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
 	m.mu.Lock()
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 	}
 	prevDone := m.doneCh
-
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	doneCh := make(chan struct{})
@@ -63,6 +63,7 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 
 	go func() {
 		defer close(doneCh)
+		defer cancel()
 		if prevDone != nil {
 			<-prevDone
 		}
@@ -143,8 +144,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 				select {
 				case <-ctx.Done():
 					return
-				default:
-					time.Sleep(opts.PollInterval)
+				case <-time.After(opts.PollInterval):
 				}
 			}
 		}
@@ -197,8 +197,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			time.Sleep(opts.PollInterval)
+		case <-time.After(opts.PollInterval):
 		}
 	}
 
