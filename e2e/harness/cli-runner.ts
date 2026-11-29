@@ -174,7 +174,7 @@ export function startBeamSender(options: {
     if (resolved || isCheckingPort) return;
 
     // Check if output contains URLs
-    const directMatch = output.match(/http:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\d{1,3}(?:\.\d{1,3}){3}):\d+(?:\/\?s=[^&\s#]+)?(?=\s|$)/);
+    const directMatch = output.match(/http:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\d{1,3}(?:\.\d{1,3}){3}):\d+(?:\/\?(?:token|s)=[^&\s#]+)?(?=\s|$)/);
     const webrtcMatch = output.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
     const relayMatch = output.match(/http:\/\/[^\s]+[\?&]s=[^&\s#]+&local=[^\s]*/);
 
