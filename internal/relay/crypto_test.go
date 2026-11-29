@@ -770,6 +770,37 @@ func TestMemoryFlatOnOversizedFrameHeader(t *testing.T) {
 	}
 }
 
+func TestMaxFramePayloadSizeConstantAndBounds(t *testing.T) {
+	if MaxFramePayloadSize != 65564 {
+		t.Fatalf("expected MaxFramePayloadSize to be 65564, got %d", MaxFramePayloadSize)
+	}
+
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	for _, claimLen := range []uint32{MaxFramePayloadSize + 1, 1024 * 1024 * 1024, 0xFFFFFFFF} {
+		buf := new(bytes.Buffer)
+		_ = binary.Write(buf, binary.BigEndian, claimLen)
+		buf.Write(make([]byte, 32))
+
+		decReader, err := NewDecryptingReader(buf, key)
+		if err != nil {
+			t.Fatalf("NewDecryptingReader failed: %v", err)
+		}
+
+		out := make([]byte, 64)
+		_, err = decReader.Read(out)
+		if !errors.Is(err, ErrFrameTooLarge) {
+			t.Fatalf("expected ErrFrameTooLarge for length %d, got %v", claimLen, err)
+		}
+		if buf.Len() != 32 {
+			t.Fatalf("expected payload bytes to remain unread for oversized length %d, got %d remaining", claimLen, buf.Len())
+		}
+	}
+}
+
 func TestMaxFrameSizeAccepted(t *testing.T) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
