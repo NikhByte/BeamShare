@@ -509,33 +509,66 @@ function getBackendURL() {
       backend = 'https://beamshare.onrender.com';
     }
   }
-  if (backend && backend.endsWith('/')) {
-    backend = backend.slice(0, -1);
+  if (backend) {
+    const qIdx = backend.indexOf('?');
+    if (qIdx !== -1) backend = backend.substring(0, qIdx);
+    const hIdx = backend.indexOf('#');
+    if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    if (backend.endsWith('/')) {
+      backend = backend.slice(0, -1);
+    }
   }
   return backend;
 }
 
-function apiPath(path) {
-  let backend = getBackendURL();
+function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
-  let token = params.get('s') || params.get('token');
   const explicitToken = params.get('token');
-  let cleanBackend = backend;
-  if (backend && backend.includes('?')) {
-    const [bBase, bQuery] = backend.split('?');
-    cleanBackend = bBase;
-    const bParams = new URLSearchParams(bQuery);
-    const bToken = bParams.get('s') || bParams.get('token');
-    if (bToken) {
-      token = bToken;
+  let rawBackend = customBackend || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let backend = customBackend || getBackendURL();
+  let token = null;
+  let paramName = 's';
+
+  if (rawBackend) {
+    const hIdx = rawBackend.indexOf('#');
+    if (hIdx !== -1) rawBackend = rawBackend.substring(0, hIdx);
+    if (rawBackend.includes('?')) {
+      const bQuery = rawBackend.split('?')[1];
+      const bParams = new URLSearchParams(bQuery);
+      if (bParams.get('s')) {
+        token = bParams.get('s');
+        paramName = 's';
+      } else if (bParams.get('token')) {
+        token = bParams.get('token');
+        paramName = 'token';
+      }
     }
   }
-  if (cleanBackend && cleanBackend.endsWith('/')) {
-    cleanBackend = cleanBackend.slice(0, -1);
+
+  if (!token) {
+    if (params.get('s')) {
+      token = params.get('s');
+      paramName = 's';
+    } else if (params.get('token')) {
+      token = params.get('token');
+      paramName = 'token';
+    }
+  }
+
+  let cleanBackend = backend;
+  if (cleanBackend) {
+    const hIdx = cleanBackend.indexOf('#');
+    if (hIdx !== -1) cleanBackend = cleanBackend.substring(0, hIdx);
+    if (cleanBackend.includes('?')) {
+      cleanBackend = cleanBackend.split('?')[0];
+    }
+    if (cleanBackend.endsWith('/')) {
+      cleanBackend = cleanBackend.slice(0, -1);
+    }
   }
   let fullPath = path;
   if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
-    fullPath = fullPath.includes('?') ? fullPath + '&s=' + encodeURIComponent(token) : fullPath + '?s=' + encodeURIComponent(token);
+    fullPath = fullPath.includes('?') ? fullPath + '&' + paramName + '=' + encodeURIComponent(token) : fullPath + '?' + paramName + '=' + encodeURIComponent(token);
   }
   if (explicitToken && explicitToken !== token && !fullPath.includes('token=')) {
     fullPath = fullPath.includes('?') ? fullPath + '&token=' + encodeURIComponent(explicitToken) : fullPath + '?token=' + encodeURIComponent(explicitToken);
@@ -2592,17 +2625,7 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      let metaURL;
-      if (localURL.includes('?')) {
-        const [bBase, bQuery] = localURL.split('?');
-        metaURL = `${bBase.replace(/\/$/, '')}/api/meta?${bQuery}`;
-      } else {
-        metaURL = `${localURL.replace(/\/$/, '')}/api/meta`;
-        const s = params.get('token') || params.get('s');
-        if (s) metaURL += `?s=${encodeURIComponent(s)}`;
-      }
-
-      const res = await fetch(metaURL, { signal: controller.signal });
+      const res = await fetch(apiPath('/api/meta', localURL), { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2795,6 +2818,12 @@ async function startHTTPDownload() {
     const reader = res.body.getReader();
     let received = initialOffset;
     let encBuffer = new Uint8Array(0);
+    let decryptionKey = null;
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (e) {
+      console.warn("Failed to import decryption key", e);
+    }
 
     while (true) {
       const { done, value } = await reader.read();
@@ -3302,7 +3331,7 @@ async function startWebRTC() {
         }
       });
 
-      encBuffer = new Uint8Array(0);
+      let msgEncBuffer = new Uint8Array(0);
       let decryptChain = Promise.resolve();
 
       dc.onmessage = (e) => {
@@ -3341,17 +3370,17 @@ async function startWebRTC() {
             }
 
             const value = new Uint8Array(e.data);
-            let newBuffer = new Uint8Array(encBuffer.length + value.length);
-            newBuffer.set(encBuffer, 0);
-            newBuffer.set(value, encBuffer.length);
-            encBuffer = newBuffer;
+            let newBuffer = new Uint8Array(msgEncBuffer.length + value.length);
+            newBuffer.set(msgEncBuffer, 0);
+            newBuffer.set(value, msgEncBuffer.length);
+            msgEncBuffer = newBuffer;
 
-            while (encBuffer.length >= 4) {
-              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
+            while (msgEncBuffer.length >= 4) {
+              const dv = new DataView(msgEncBuffer.buffer, msgEncBuffer.byteOffset, msgEncBuffer.byteLength);
               const frameLen = dv.getUint32(0, false);
-              if (encBuffer.length >= 4 + frameLen) {
-                const frame = encBuffer.slice(4, 4 + frameLen);
-                encBuffer = encBuffer.slice(4 + frameLen);
+              if (msgEncBuffer.length >= 4 + frameLen) {
+                const frame = msgEncBuffer.slice(4, 4 + frameLen);
+                msgEncBuffer = msgEncBuffer.slice(4 + frameLen);
 
                 const nonce = new Uint8Array(frame.subarray(0, 12));
                 const ciphertext = new Uint8Array(frame.subarray(12));
@@ -3483,11 +3512,10 @@ async function startWebRTC() {
  * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
+function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
   return new Promise((resolve, reject) => {
-    if (!dc) return resolve();
-    if (dc.readyState !== 'open') {
-      return reject(new Error("Data channel is no longer open"));
+    if (!dc || dc.readyState !== 'open') {
+      return reject(new Error("Data channel is closed or closing"));
     }
 
     try {
@@ -3525,9 +3553,9 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
     }
 
     intervalId = setInterval(() => {
-      if (dc.readyState !== 'open') {
+      if (!dc || dc.readyState !== 'open') {
         cleanup();
-        reject(new Error("Data channel is no longer open"));
+        reject(new Error("Data channel is closed or closing"));
         return;
       }
       if (dc.bufferedAmount <= targetThreshold) {
@@ -4302,8 +4330,8 @@ if (typeof window !== 'undefined') {
 }
 
 // ── Client-side QR Code Generator ─────────────────────────────────────────────
-const GF256_EXP = new Uint8Array(512);
-const GF256_LOG = new Uint8Array(256);
+var GF256_EXP = typeof GF256_EXP !== 'undefined' ? GF256_EXP : new Uint8Array(512);
+var GF256_LOG = typeof GF256_LOG !== 'undefined' ? GF256_LOG : new Uint8Array(256);
 (function initGF256() {
   let x = 1;
   for (let i = 0; i < 255; i++) {
@@ -4733,9 +4761,7 @@ if (typeof module !== 'undefined' && module.exports) {
     waitForInitialICECandidate,
     uploadFileP2P,
     sendWebRTCFile,
-    generateQRCodeSVG,
-    generateQRCodeDataURL,
-    generateClientQRCodeDataURL,
+
     SequentialChunkQueue,
     WebRTCStreamDecrypter,
     decompressOffer,
