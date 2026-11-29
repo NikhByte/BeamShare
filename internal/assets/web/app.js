@@ -1,16 +1,15 @@
 function getToken() {
   const params = new URLSearchParams(window.location.search);
-  let token = params.get('token') || params.get('t') || '';
-  if (!token) {
-    const backend = params.get('backend') || params.get('b') || '';
-    if (backend && backend.includes('token=')) {
-      try {
-        const backendUrl = new URL(backend);
-        token = backendUrl.searchParams.get('token') || backendUrl.searchParams.get('t') || '';
-      } catch (e) {}
-    }
+  const rawBackend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  if (rawBackend && rawBackend.includes('?')) {
+    try {
+      const bQuery = rawBackend.split('?')[1];
+      const bParams = new URLSearchParams(bQuery);
+      const bTok = bParams.get('token') || bParams.get('t');
+      if (bTok) return bTok;
+    } catch (e) {}
   }
-  return token;
+  return params.get('token') || params.get('t') || '';
 }
 
 // ── Client-side QR Code Generator Engine (Zero Network Dependencies) ──────
@@ -534,16 +533,22 @@ function getBackendURL() {
 }
 
 function apiPath(path) {
-  const backend = getBackendURL();
+  let backend = getBackendURL();
   const params = new URLSearchParams(window.location.search);
-  const s = params.get('s');
+  const rawBackend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let bParams = null;
+  if (rawBackend && rawBackend.includes('?')) {
+    bParams = new URLSearchParams(rawBackend.split('?')[1]);
+  }
+
+  const s = (bParams && bParams.get('s')) || params.get('s');
   const token = getToken();
 
   const urlParts = path.split('?');
   const basePath = urlParts[0];
   const queryParams = new URLSearchParams(urlParts[1] || '');
 
-  if (s) queryParams.set('s', s);
+  if (s && !queryParams.has('s')) queryParams.set('s', s);
   if (token && !queryParams.has('token')) queryParams.set('token', token);
 
   const queryString = queryParams.toString();
@@ -576,7 +581,6 @@ function apiPath(path) {
 
 // ── Local QR Code Generator & Renderer ─────────────────────────────────────
 "use strict";
-// var qrcodegen;
 (function (qrcodegen) {
  class QrCode {
  constructor(
@@ -1281,7 +1285,6 @@ const CIRCUMFERENCE   = 2 * Math.PI * 42; // SVG progress ring
 
 // ── State ──────────────────────────────────────────────────────────────────────
 let currentFile      = null;
-
 let transferMode     = 'http';   // 'webrtc' | 'http'
 let startTime        = 0;
 let receivedBytes    = 0;
@@ -2603,7 +2606,17 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      const res = await fetch(`${localURL}/api/meta`, { signal: controller.signal });
+      let metaURL;
+      if (localURL.includes('?')) {
+        const [bBase, bQuery] = localURL.split('?');
+        metaURL = `${bBase.replace(/\/$/, '')}/api/meta?${bQuery}`;
+      } else {
+        metaURL = `${localURL.replace(/\/$/, '')}/api/meta`;
+        const s = params.get('s') || params.get('token');
+        if (s) metaURL += `?s=${encodeURIComponent(s)}`;
+      }
+
+      const res = await fetch(metaURL, { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2701,6 +2714,15 @@ async function parseDecryptionKeyFromHash(hash) {
 
 async function startHTTPDownload() {
   if (!currentFile) return;
+
+  let decryptionKey = null;
+  if (typeof window !== 'undefined' && window.location && window.location.hash) {
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (err) {
+      console.warn("Failed to parse decryption key from hash:", err);
+    }
+  }
 
   const proceed = await checkRamWarning(currentFile.size);
   if (!proceed) {
@@ -3504,9 +3526,11 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
 
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
-        dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
-        dc.removeEventListener('close', onCloseOrError);
-        dc.removeEventListener('error', onCloseOrError);
+        try {
+          dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+          dc.removeEventListener('close', onCloseOrError);
+          dc.removeEventListener('error', onCloseOrError);
+        } catch (e) {}
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3525,9 +3549,11 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
     };
 
     if (dc && typeof dc.addEventListener === 'function') {
-      dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
-      dc.addEventListener('close', onCloseOrError);
-      dc.addEventListener('error', onCloseOrError);
+      try {
+        dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+        dc.addEventListener('close', onCloseOrError);
+        dc.addEventListener('error', onCloseOrError);
+      } catch (e) {}
     }
 
     if (dc.bufferedAmount <= targetThreshold) {
