@@ -353,6 +353,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 							}
 						}
 
+						if ctx.Err() != nil {
+							return
+						}
+
 						n, err := file.Read(buffer)
 						if n > 0 {
 							if ctx.Err() != nil {
