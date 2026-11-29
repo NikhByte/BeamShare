@@ -3457,34 +3457,39 @@ async function startWebRTC() {
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
 function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
+  if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
+    return Promise.reject(new Error("Data channel is closed or closing"));
+  }
+  if (dc.readyState !== 'open') {
+    return Promise.reject(new Error("Data channel is no longer open"));
+  }
+
+  try {
+    dc.bufferedAmountLowThreshold = targetThreshold;
+  } catch (e) {}
+
+  if (dc.bufferedAmount <= targetThreshold) {
+    return Promise.resolve();
+  }
+
   return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
-      return reject(new Error("Data channel is closed or closing"));
-    }
-    if (dc.readyState !== 'open') {
-      return reject(new Error("Data channel is no longer open"));
-    }
-
-    try {
-      dc.bufferedAmountLowThreshold = targetThreshold;
-    } catch (e) {}
-
-    if (dc.bufferedAmount <= targetThreshold) {
-      return resolve();
-    }
-
-    let intervalId = null;
+    let timer = null;
+    let resolved = false;
 
     const cleanup = () => {
-      if (dc && typeof dc.removeEventListener === 'function') {
-        try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
-        try { dc.removeEventListener('close', onCloseOrError); } catch (e) {}
-        try { dc.removeEventListener('error', onCloseOrError); } catch (e) {}
+      if (resolved) return;
+      resolved = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
       }
-      if (intervalId !== null) {
-        clearInterval(intervalId);
-        intervalId = null;
-      }
+      try {
+        if (dc && typeof dc.removeEventListener === 'function') {
+          try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
+          try { dc.removeEventListener('close', onClose); } catch (e) {}
+          try { dc.removeEventListener('error', onClose); } catch (e) {}
+        }
+      } catch (e) {}
     };
 
     const onBufferedAmountLow = () => {
@@ -3492,28 +3497,28 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
       resolve();
     };
 
-    const onCloseOrError = () => {
+    const onClose = () => {
       cleanup();
       reject(new Error("Data channel is closed or closing"));
     };
 
-    if (dc && typeof dc.addEventListener === 'function') {
-      try {
+    try {
+      if (dc && typeof dc.addEventListener === 'function') {
         dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
-        dc.addEventListener('close', onCloseOrError);
-        dc.addEventListener('error', onCloseOrError);
-      } catch (e) {}
-    }
+        dc.addEventListener('close', onClose);
+        dc.addEventListener('error', onClose);
+      }
+    } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
       return resolve();
     }
 
-    intervalId = setInterval(() => {
+    // Polling fallback to check for buffer drain or closed channel
+    timer = setInterval(() => {
       if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
-        cleanup();
-        reject(new Error("Data channel is closed or closing"));
+        onClose();
         return;
       }
       if (dc.readyState !== 'open') {
@@ -4319,7 +4324,7 @@ function setupSenderDataChannel() {
         const offset = parseInt(e.data.split(':')[1], 10);
         document.getElementById('send-status-label').textContent = "Uploading file…";
         try {
-          await streamFileToDataChannel(offset);
+          await sendWebRTCFile(offset);
         } catch (err) {
           console.error("WebRTC streaming failed:", err);
         }

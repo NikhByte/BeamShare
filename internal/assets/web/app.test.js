@@ -139,14 +139,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.atob = global.atob;
     window.btoa = global.btoa;
     window.showSaveFilePicker = async () => {}; // mock showSaveFilePicker
-    window.QRious = QRious;
-    global.QRious = QRious;
-    window.fetch = global.fetch = async (url) => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ filename: 'test.dat', size: 1024, mime: 'application/octet-stream' }),
-      text: async () => ''
-    });
+
     if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
         fillRect: () => {}, clearRect: () => {}, getImageData: () => ({ data: [] }), putImageData: () => {},
@@ -158,6 +151,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     }
     global.pako = pako;
     window.pako = pako;
+
     window.crypto = webcrypto;
     global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
@@ -847,6 +841,7 @@ describe('Gaze Web Sender Test Suite', () => {
       });
     }
 
+    fetchedURLs = [];
     global.fetch = async (url) => {
       if (url.includes('/poll')) {
           return { ok: false, status: 404 };
@@ -886,7 +881,7 @@ describe('Gaze Web Sender Test Suite', () => {
     app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
-    window.fetch = global.fetch = async (url) => {
+    global.fetch = window.fetch = async (url) => {
       externalRequests.push(url.toString());
       return { ok: true, json: async () => ({ session: 'test-session' }) };
     };
