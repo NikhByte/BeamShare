@@ -51,6 +51,11 @@ type Session struct {
 
 	pendingDownload *DownloadRequest
 	downloadNotify  chan struct{}
+	activePollers   atomic.Int32
+}
+
+func (s *Session) ActivePollers() int {
+	return int(s.activePollers.Load())
 }
 
 func (s *Session) Close(err error) {
@@ -70,14 +75,22 @@ func (s *Session) Close(err error) {
 		close(s.UploadReq)
 	}
 	s.closePipesIfMatchLocked(nil, nil, err)
+	s.pendingDownload = nil
+	if s.downloadNotify != nil {
+		select {
+		case <-s.downloadNotify:
+		default:
+		}
+	}
 	s.mu.Unlock()
-
-	s.ClearDownloadQueue()
 }
 
 func (s *Session) EnqueueDownload(req DownloadRequest) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
 	reqCopy := req
 	s.pendingDownload = &reqCopy
 	select {
@@ -402,22 +415,36 @@ func (s *Server) purgeFailedAttempts() {
 }
 
 func (s *Server) SweepExpiredSessions() {
+	type expiredEntry struct {
+		id   string
+		sess *Session
+	}
+
 	s.mu.Lock()
 	now := time.Now()
-	var expired []*Session
+	var expired []expiredEntry
 	for id, sess := range s.sessions {
 		sess.mu.Lock()
 		exp := sess.expiresAt
 		sess.mu.Unlock()
 		if !exp.IsZero() && now.After(exp) {
-			expired = append(expired, sess)
-			delete(s.sessions, id)
+			expired = append(expired, expiredEntry{id: id, sess: sess})
 		}
 	}
 	s.mu.Unlock()
 
-	for _, sess := range expired {
-		sess.Close(fmt.Errorf("session expired"))
+	for _, entry := range expired {
+		entry.sess.Close(fmt.Errorf("session expired"))
+	}
+
+	if len(expired) > 0 {
+		s.mu.Lock()
+		for _, entry := range expired {
+			if s.sessions[entry.id] == entry.sess {
+				delete(s.sessions, entry.id)
+			}
+		}
+		s.mu.Unlock()
 	}
 
 	s.SweepExpiredIPs()
@@ -734,18 +761,19 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sess.mu.Lock()
 	if sess.ctx == nil {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		sess.ctx = ctx
 		sess.cancel = cancel
 	}
+	ctxDone := sess.ctx.Done()
+	sess.mu.Unlock()
+
+	sess.activePollers.Add(1)
+	defer sess.activePollers.Add(-1)
 
 	for {
-		var ctxDone <-chan struct{}
-		if sess.ctx != nil {
-			ctxDone = sess.ctx.Done()
-		}
-
 		select {
 		case answer, ok := <-sess.AnswerReady:
 			if !ok {
