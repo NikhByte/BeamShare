@@ -69,7 +69,7 @@ func TestUploadDownloadLargeFile(t *testing.T) {
 			require.NoError(t, err)
 		}()
 
-		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+token, bodyReader)
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+token, bodyReader)
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", writer.FormDataContentType())
 
@@ -92,7 +92,7 @@ func TestUploadDownloadLargeFile(t *testing.T) {
 		srv.UpdateSharedFile(outName, "large_test.bin", int64(fileSize))
 
 		t.Run("Download large file", func(t *testing.T) {
-			resp, err := http.Get(ts.URL + "/api/download?s=" + token)
+			resp, err := http.Get(ts.URL + "/api/download?token=" + token)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
@@ -126,7 +126,7 @@ func TestUploadInterruptedFile(t *testing.T) {
 		_ = bodyWriter.CloseWithError(fmt.Errorf("connection reset by peer"))
 	}()
 
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+srv.SessionToken(), bodyReader)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), bodyReader)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
@@ -197,7 +197,7 @@ func TestUploadPathTraversalAndPermissions(t *testing.T) {
 				require.NoError(t, err)
 			}()
 
-			req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+srv.SessionToken(), bodyReader)
+			req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), bodyReader)
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", writer.FormDataContentType())
 
@@ -228,7 +228,7 @@ func TestLiveStream_ClientCleanupOnUpdateSharedFile(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/live/stream?s="+srv.SessionToken(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/live/stream?token="+srv.Token(), nil)
 	require.NoError(t, err)
 
 	resp, err := http.DefaultClient.Do(req)
@@ -566,6 +566,59 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+	}
+}
+
+func TestSessionTokenAuth_AllEndpoints(t *testing.T) {
+	srv, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	endpoints := []string{"/api/meta", "/api/download", "/api/upload", "/api/qr?url=test", "/api/live/stream", "/sw-download-pipe/test"}
+
+	for _, ep := range endpoints {
+		t.Run("Rejects missing token "+ep, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+ep, nil)
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run("Rejects invalid token "+ep, func(t *testing.T) {
+			sep := "?"
+			if strings.Contains(ep, "?") {
+				sep = "&"
+			}
+			req, err := http.NewRequest(http.MethodGet, ts.URL+ep+sep+"token=invalid_token", nil)
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run("Accepts Bearer token in header "+ep, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+ep, nil)
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer "+srv.Token())
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
 		})
 	}
 }
@@ -941,7 +994,6 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 		tr.MaxIdleConnsPerHost = 64
 	}
 
-	token := srv.Token()
 	stopCh := make(chan struct{})
 	var wg sync.WaitGroup
 
@@ -956,7 +1008,7 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 				case <-stopCh:
 					return
 				default:
-					resp, err := client.Get(ts.URL + "/api/meta?s=" + token)
+					resp, err := client.Get(ts.URL + "/api/meta?token=" + srv.Token())
 					if err == nil {
 						assert.Equal(t, http.StatusOK, resp.StatusCode)
 						assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
@@ -982,7 +1034,7 @@ func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 				case <-stopCh:
 					return
 				default:
-					resp, err := client.Get(ts.URL + "/api/download?s=" + token)
+					resp, err := client.Get(ts.URL + "/api/download?token=" + srv.Token())
 					if err == nil {
 						assert.Equal(t, http.StatusOK, resp.StatusCode)
 						body, err := io.ReadAll(resp.Body)
@@ -1186,6 +1238,90 @@ func TestConcurrentMetaAndDownloadDuringUpload(t *testing.T) {
 
 	time.Sleep(500 * time.Millisecond)
 	close(stop)
+	wg.Wait()
+}
+
+func TestConcurrentUpdateSharedFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	filePath := filepath.Join(tmpDir, "testfile.txt")
+	require.NoError(t, os.WriteFile(filePath, []byte("hello world"), 0600))
+
+	srv, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Mux())
+	defer ts.Close()
+
+	client := ts.Client()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+
+	// Continuous GET /api/meta
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/meta?token="+srv.Token(), nil)
+				if reqErr != nil {
+					return
+				}
+				resp, err := client.Do(req)
+				if err == nil {
+					assert.Equal(t, http.StatusOK, resp.StatusCode)
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}
+		}
+	}()
+
+	// Continuous GET /api/download
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/download?token="+srv.Token(), nil)
+				if reqErr != nil {
+					return
+				}
+				resp, err := client.Do(req)
+				if err == nil {
+					assert.Equal(t, http.StatusOK, resp.StatusCode)
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}
+		}
+	}()
+
+	// Continuous UpdateSharedFile
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		i := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				i++
+				fileName := fmt.Sprintf("file_%d.txt", i)
+				srv.UpdateSharedFile(filePath, fileName, int64(100+i))
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
 	wg.Wait()
 }
 

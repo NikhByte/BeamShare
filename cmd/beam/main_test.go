@@ -260,9 +260,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 			dataStr := string(msg.Data)
 			if strings.HasPrefix(dataStr, "OFFSET:") {
 				parts := strings.SplitN(dataStr, ":", 2)
-				var offset int64
+				var reqOffset int64
 				if len(parts) == 2 {
-					offset, _ = strconv.ParseInt(parts[1], 10, 64)
+					reqOffset, _ = strconv.ParseInt(parts[1], 10, 64)
 				}
 
 				senderMu.Lock()
@@ -300,6 +300,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 						close(done)
 						senderWg.Done()
 					}()
+					if ctx.Err() != nil {
+						return
+					}
 					file, err := os.Open(filePath)
 					if err != nil {
 						return
@@ -380,7 +383,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					}
 
 					_ = sendText(ctx, "EOF")
-				}(ctx, offset)
+				}(ctx, reqOffset)
 			}
 		})
 	}
