@@ -267,7 +267,6 @@ func TestUploadReaderAtOffset(t *testing.T) {
 			t.Fatalf("expected offset uploaded data '%s', got '%s'", string(offsetData), string(receivedOffset))
 		}
 	})
-
 }
 
 func TestRelayClient_InvalidKeyLength(t *testing.T) {
