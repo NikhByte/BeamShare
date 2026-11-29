@@ -4021,8 +4021,8 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
       reader.readAsArrayBuffer(chunkBlob);
     });
 
-    while (dc.bufferedAmount > 1024 * 1024 || senderPaused) {
-      if (dc.readyState !== 'open') throw new Error("Data channel is no longer open");
+    while ((dc && dc.bufferedAmount > 1024 * 1024) || senderPaused) {
+      if (!dc || dc.readyState !== 'open') throw new Error("Data channel is no longer open");
       if (dc.bufferedAmount > 1024 * 1024) {
         await waitForBufferedAmountLow(dc, 512 * 1024);
       } else if (senderPaused) {
@@ -4739,9 +4739,6 @@ if (typeof module !== 'undefined' && module.exports) {
     parseDecryptionKeyFromHash,
     parseSessionInput,
     getIceServers,
-    waitForDataChannelBuffer,
-    uploadFileP2P,
-    sendWebRTCFile,
     init
   };
 }

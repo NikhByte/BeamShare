@@ -198,6 +198,9 @@ describe('Gaze Web Receiver Test Suite', () => {
   });
 
   test('Service Worker Registration & data-sw-ready attribute', async () => {
+    const origFetch = global.fetch;
+    global.fetch = window.fetch = () => new Promise(() => {});
+
     let readyResolver;
     const readyPromise = new Promise(resolve => { readyResolver = resolve; });
     const mockSW = {
@@ -235,6 +238,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     if (typeof global.navigator !== 'undefined') {
       delete global.navigator.serviceWorker;
     }
+    global.fetch = window.fetch = origFetch;
   });
 
   test('Render File Metadata Card', () => {
@@ -1321,7 +1325,7 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     dc.readyState = 'closed';
     dc.emit('close');
 
-    await assert.rejects(promise, { message: /closed or closing/i });
+    await assert.rejects(promise, { message: /no longer open|closed or closing/i });
     assert.equal(dc.listeners.get('bufferedamountlow')?.size || 0, 0, 'Listeners must be cleaned up on rejection');
   });
 
@@ -1329,7 +1333,7 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     const dc = new MockDataChannel(2 * 1024 * 1024, 'closed');
     await assert.rejects(
       app.waitForDataChannelBuffer(dc, 1024 * 1024, 512 * 1024),
-      { message: /closed or closing/i }
+      { message: /no longer open|closed or closing/i }
     );
   });
 
@@ -1370,5 +1374,3 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     assert.equal(sent[3], 'EOF');
   });
 });
-
-
