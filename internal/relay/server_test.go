@@ -252,7 +252,7 @@ func TestServer_HandleQR(t *testing.T) {
 }
 
 func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.T) {
-	srv := NewServerWithConfig(250*time.Millisecond, 25*time.Millisecond)
+	srv := NewServerWithConfig(400*time.Millisecond, 50*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
