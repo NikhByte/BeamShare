@@ -179,7 +179,7 @@ export function startBeamSender(options: {
     // Check if output contains URLs
     const directLineMatch = cleanOutput.match(/(http:\/\/[^\s]+)\s+\(numeric IP\)/);
     const directFallbackMatch = cleanOutput.match(
-      /http:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+):\d+[^\s]*/
+      /http:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+):\d+[^\s]*/
     );
     const rawLocalURL = directLineMatch ? directLineMatch[1] : (directFallbackMatch ? directFallbackMatch[0] : undefined);
 
