@@ -446,6 +446,28 @@ func TestOversizedFrameHeader_NoAllocationOrOOM(t *testing.T) {
 	}
 }
 
+func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	// Frame length = 11 bytes (GCM nonce is 12 bytes)
+	buf := make([]byte, 4+11)
+	binary.BigEndian.PutUint32(buf[0:4], 11)
+
+	decReader, err := NewDecryptingReader(bytes.NewReader(buf), key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	out := make([]byte, 64)
+	_, err = decReader.Read(out)
+	if err != io.ErrUnexpectedEOF && !errors.Is(err, ErrInvalidFrameLength) {
+		t.Fatalf("expected io.ErrUnexpectedEOF or ErrInvalidFrameLength, got %v", err)
+	}
+}
+
 func TestOversizedFrameHeader(t *testing.T) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
