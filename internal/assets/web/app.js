@@ -1,18 +1,3 @@
-function getToken() {
-  const params = new URLSearchParams(window.location.search);
-  const rawBackend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-  if (rawBackend && rawBackend.includes('?')) {
-    try {
-      const cleanRaw = rawBackend.split('#')[0];
-      const bQuery = cleanRaw.split('?')[1];
-      const bParams = new URLSearchParams(bQuery);
-      const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
-      if (bTok) return bTok;
-    } catch (e) {}
-  }
-  return params.get('token') || params.get('t') || params.get('s') || '';
-}
-
 // ── Client-side QR Code Generator Engine (Zero Network Dependencies) ──────
 var qrcodegen = (function() {
 	function QrCode(version, errorCorrectionLevel, dataCodewords, msk) {
@@ -535,14 +520,20 @@ function getSessionToken() {
       } catch (e) {}
     }
   }
+  if (!token && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const meta = document.querySelector('meta[name="beam-token"]');
+    if (meta && typeof meta.getAttribute === 'function') {
+      token = meta.getAttribute('content') || '';
+    }
+  }
   return token || '';
 }
 
 function getBackendURL() {
   const params = new URLSearchParams(window.location.search);
   let backend = window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
-  if (!backend) {
-    backend = window.location.origin;
+  if (!backend || backend === 'null') {
+    backend = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
     if (backend.includes('vercel.app') || backend.startsWith('file://')) {
       backend = 'https://beamshare.onrender.com';
     }
@@ -559,12 +550,37 @@ function getBackendURL() {
   return backend;
 }
 
+function getToken() {
+  const params = new URLSearchParams(window.location.search);
+  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || null;
+  if (!token) {
+    const local = params.get('local') || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL;
+    if (local) {
+      try {
+        const u = new URL(local, window.location.origin);
+        token = u.searchParams.get('token') || u.searchParams.get('t') || u.searchParams.get('s');
+      } catch (e) {}
+    }
+  }
+  if (!token && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const meta = document.querySelector('meta[name="beam-token"]');
+    if (meta && typeof meta.getAttribute === 'function') {
+      token = meta.getAttribute('content') || null;
+    }
+  }
+  if (!token) {
+    token = params.get('s') || null;
+  }
+  return token;
+}
+
 function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
   let rawBackend = customBackend || window.GAZE_BACKEND_URL || params.get('backend') || params.get('b') || window.BACKEND_URL || '';
   let backend = customBackend || getBackendURL();
-  let token = null;
-  let paramName = 'token';
+  let sParam = null;
+  let tokenParam = null;
+  let hasBackendQueryAuth = false;
 
   if (rawBackend) {
     const hIdx = rawBackend.indexOf('#');
@@ -572,23 +588,32 @@ function apiPath(path, customBackend) {
     if (rawBackend.includes('?')) {
       const bQuery = rawBackend.split('?')[1];
       const bParams = new URLSearchParams(bQuery);
+      if (bParams.get('s')) {
+        sParam = bParams.get('s');
+        hasBackendQueryAuth = true;
+      }
       if (bParams.get('token') || bParams.get('t')) {
-        token = bParams.get('token') || bParams.get('t');
-        paramName = 'token';
-      } else if (bParams.get('s')) {
-        token = bParams.get('s');
-        paramName = 's';
+        tokenParam = bParams.get('token') || bParams.get('t');
+        hasBackendQueryAuth = true;
       }
     }
   }
 
-  if (!token) {
-    if (params.get('token') || params.get('t') || window.GAZE_TOKEN) {
-      token = params.get('token') || params.get('t') || window.GAZE_TOKEN;
-      paramName = 'token';
-    } else if (params.get('s')) {
-      token = params.get('s');
-      paramName = 's';
+  if (!hasBackendQueryAuth) {
+    sParam = params.get('s');
+    tokenParam = getToken();
+  } else if (!customBackend) {
+    if (!sParam) {
+      const extraS = params.get('s') || '';
+      if (extraS && extraS !== tokenParam) {
+        sParam = extraS;
+      }
+    }
+    if (!tokenParam) {
+      const extraToken = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
+      if (extraToken && extraToken !== sParam) {
+        tokenParam = extraToken;
+      }
     }
   }
 
@@ -605,20 +630,17 @@ function apiPath(path, customBackend) {
   }
 
   let fullPath = path;
-  if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
-    fullPath = fullPath.includes('?')
-      ? fullPath + '&' + paramName + '=' + encodeURIComponent(token)
-      : fullPath + '?' + paramName + '=' + encodeURIComponent(token);
-  }
-  const extraToken = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
-  if (paramName === 's' && extraToken && extraToken !== token && !fullPath.includes('token=')) {
-    const sep = fullPath.includes('?') ? '&' : '?';
-    fullPath = fullPath + sep + 'token=' + encodeURIComponent(extraToken);
-  }
-  const extraS = params.get('s') || '';
-  if (paramName === 'token' && extraS && extraS !== token && !fullPath.includes('s=')) {
-    const sep = fullPath.includes('?') ? '&' : '?';
-    fullPath = fullPath + sep + 's=' + encodeURIComponent(extraS);
+  if (!fullPath.includes('s=') && !fullPath.includes('token=')) {
+    const queryParts = [];
+    if (sParam) {
+      queryParts.push('s=' + encodeURIComponent(sParam));
+    }
+    if (tokenParam && tokenParam !== sParam) {
+      queryParts.push('token=' + encodeURIComponent(tokenParam));
+    }
+    if (queryParts.length > 0) {
+      fullPath = fullPath.includes('?') ? fullPath + '&' + queryParts.join('&') : fullPath + '?' + queryParts.join('&');
+    }
   }
 
   if (cleanBackend) {
@@ -2901,7 +2923,7 @@ async function startHTTPDownload() {
           while (encBuffer.length >= 4) {
             const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
             const frameLen = dv.getUint32(0, false);
-            const maxFrameSize = 65536 + 12 + 16; // 64KB chunk + 12B nonce + 16B tag
+            const maxFrameSize = 1024 * 1024; // 1MB maximum frame limit
             if (frameLen < 12 || frameLen > maxFrameSize) {
               console.error("Invalid encrypted frame size:", frameLen);
               encBuffer = new Uint8Array(0);
@@ -3466,34 +3488,39 @@ async function startWebRTC() {
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
 function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
+  if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
+    return Promise.reject(new Error("Data channel is closed or closing"));
+  }
+  if (dc.readyState !== 'open') {
+    return Promise.reject(new Error("Data channel is no longer open"));
+  }
+
+  try {
+    dc.bufferedAmountLowThreshold = targetThreshold;
+  } catch (e) {}
+
+  if (dc.bufferedAmount <= targetThreshold) {
+    return Promise.resolve();
+  }
+
   return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
-      return reject(new Error("Data channel is closed or closing"));
-    }
-    if (dc.readyState !== 'open') {
-      return reject(new Error("Data channel is no longer open"));
-    }
-
-    try {
-      dc.bufferedAmountLowThreshold = targetThreshold;
-    } catch (e) {}
-
-    if (dc.bufferedAmount <= targetThreshold) {
-      return resolve();
-    }
-
-    let intervalId = null;
+    let timer = null;
+    let resolved = false;
 
     const cleanup = () => {
-      if (dc && typeof dc.removeEventListener === 'function') {
-        try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
-        try { dc.removeEventListener('close', onCloseOrError); } catch (e) {}
-        try { dc.removeEventListener('error', onCloseOrError); } catch (e) {}
+      if (resolved) return;
+      resolved = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
       }
-      if (intervalId !== null) {
-        clearInterval(intervalId);
-        intervalId = null;
-      }
+      try {
+        if (dc && typeof dc.removeEventListener === 'function') {
+          try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
+          try { dc.removeEventListener('close', onClose); } catch (e) {}
+          try { dc.removeEventListener('error', onClose); } catch (e) {}
+        }
+      } catch (e) {}
     };
 
     const onBufferedAmountLow = () => {
@@ -3501,28 +3528,28 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
       resolve();
     };
 
-    const onCloseOrError = () => {
+    const onClose = () => {
       cleanup();
       reject(new Error("Data channel is closed or closing"));
     };
 
-    if (dc && typeof dc.addEventListener === 'function') {
-      try {
+    try {
+      if (dc && typeof dc.addEventListener === 'function') {
         dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
-        dc.addEventListener('close', onCloseOrError);
-        dc.addEventListener('error', onCloseOrError);
-      } catch (e) {}
-    }
+        dc.addEventListener('close', onClose);
+        dc.addEventListener('error', onClose);
+      }
+    } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
       return resolve();
     }
 
-    intervalId = setInterval(() => {
+    // Polling fallback to check for buffer drain or closed channel
+    timer = setInterval(() => {
       if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
-        cleanup();
-        reject(new Error("Data channel is closed or closing"));
+        onClose();
         return;
       }
       if (dc.readyState !== 'open') {
@@ -3538,9 +3565,72 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
   });
 }
 
-function waitForDataChannelBuffer(dc, highWatermark = 1024 * 1024, lowWatermark = 512 * 1024, pollMs = 250) {
-  const targetThreshold = (typeof lowWatermark === 'number') ? lowWatermark : highWatermark;
-  return waitForBufferedAmountLow(dc, targetThreshold, pollMs);
+function waitForDataChannelBuffer(dc, targetAmount = 1024 * 1024, lowThreshold = 512 * 1024, pollMs = 250) {
+  return new Promise((resolve, reject) => {
+    if (!dc || dc.readyState !== 'open') {
+      return reject(new Error("Data channel is closed or closing"));
+    }
+
+    const threshold = lowThreshold !== undefined && lowThreshold !== null ? lowThreshold : targetAmount;
+    dc.bufferedAmountLowThreshold = threshold;
+
+    if (dc.bufferedAmount <= targetAmount) {
+      return resolve();
+    }
+
+    let timer = null;
+    let resolved = false;
+
+    const cleanup = () => {
+      if (resolved) return;
+      resolved = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      try {
+        dc.removeEventListener('bufferedamountlow', onLow);
+        dc.removeEventListener('close', onClose);
+        dc.removeEventListener('error', onClose);
+      } catch (e) {}
+    };
+
+    const onLow = () => {
+      cleanup();
+      resolve();
+    };
+
+    const onClose = () => {
+      cleanup();
+      reject(new Error("Data channel is closed or closing"));
+    };
+
+    try {
+      dc.addEventListener('bufferedamountlow', onLow);
+      dc.addEventListener('close', onClose);
+      dc.addEventListener('error', onClose);
+    } catch (e) {
+      cleanup();
+      return resolve();
+    }
+
+    // Immediate post-listener re-check
+    if (dc.bufferedAmount <= threshold) {
+      cleanup();
+      return resolve();
+    }
+
+    // Periodic fallback timer
+    timer = setInterval(() => {
+      if (!dc || dc.readyState !== 'open') {
+        onClose();
+        return;
+      }
+      if (dc.bufferedAmount <= threshold) {
+        onLow();
+      }
+    }, pollMs);
+  });
 }
 
 // ── Phone-to-Laptop Upload Handler ───────────────────────────────────────────
@@ -4267,7 +4357,8 @@ async function startSenderSharing() {
     senderStatePublished = true;
     publishCandidateUpdate();
 
-    const shareURL = new URL(window.location.origin);
+    const baseOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
+    const shareURL = new URL(baseOrigin);
     shareURL.searchParams.set('s', senderSessionID);
     shareURL.searchParams.set('backend', backend);
     shareURL.searchParams.set('mode', 'webrtc');
@@ -4328,7 +4419,7 @@ function setupSenderDataChannel() {
         const offset = parseInt(e.data.split(':')[1], 10);
         document.getElementById('send-status-label').textContent = "Uploading file…";
         try {
-          await streamFileToDataChannel(offset);
+          await sendWebRTCFile(offset);
         } catch (err) {
           console.error("WebRTC streaming failed:", err);
         }
