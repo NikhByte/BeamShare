@@ -78,6 +78,7 @@ func WithPollInterval(d time.Duration) StreamOption {
 type StreamSender struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	doneCh chan struct{}
 }
 
 // NewStreamSender creates a new thread-safe StreamSender instance.
@@ -85,13 +86,18 @@ func NewStreamSender() *StreamSender {
 	return &StreamSender{}
 }
 
-// Stop cancels any active stream context.
+// Stop cancels any active stream context and waits for the worker goroutine to exit.
 func (s *StreamSender) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
+	}
+	done := s.doneCh
+	s.mu.Unlock()
+
+	if done != nil {
+		<-done
 	}
 }
 
@@ -112,12 +118,23 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	if s.cancel != nil {
 		s.cancel()
 	}
+	prevDone := s.doneCh
 	ctx, cancel := context.WithCancel(parentCtx)
+	doneCh := make(chan struct{})
 	s.cancel = cancel
+	s.doneCh = doneCh
 	s.mu.Unlock()
 
 	go func() {
+		defer close(doneCh)
 		defer cancel()
+
+		if prevDone != nil {
+			<-prevDone
+		}
+		if ctx.Err() != nil {
+			return
+		}
 
 		if dc == nil {
 			if options.OnError != nil {
@@ -142,6 +159,10 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				}
 				return
 			}
+		}
+
+		if ctx.Err() != nil {
+			return
 		}
 
 		// Send META header
@@ -176,6 +197,9 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 
 			n, readErr := file.Read(readBuf)
 			if n > 0 {
+				if ctx.Err() != nil {
+					return
+				}
 				// Per-chunk buffer isolation: allocate independent chunk slice for every read
 				chunk := make([]byte, n)
 				copy(chunk, readBuf[:n])
@@ -204,17 +228,19 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 			}
 		}
 
+		_ = file.Close()
+
 		// Flush buffer and send EOF
-		if err := FlushWithInterval(ctx, dc, options.PollInterval); err != nil {
+		if err := flushWithBeforeEOF(ctx, dc, options.PollInterval, func() {
+			if options.OnComplete != nil {
+				sentInSession := totalSent - offset
+				options.OnComplete(sentInSession, time.Since(start))
+			}
+		}); err != nil {
 			if options.OnError != nil && ctx.Err() == nil {
 				options.OnError(err)
 			}
 			return
-		}
-
-		if options.OnComplete != nil {
-			sentInSession := totalSent - offset
-			options.OnComplete(sentInSession, time.Since(start))
 		}
 	}()
 }
@@ -277,11 +303,26 @@ func Flush(ctx context.Context, dc DataChannel) error {
 
 // FlushWithInterval is Flush with custom ticker poll interval.
 func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Duration) error {
+	return flushWithBeforeEOF(ctx, dc, pollInterval, nil)
+}
+
+func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.Duration, beforeEOF func()) error {
 	if dc == nil {
 		return nil
 	}
-	if dc.BufferedAmount() == 0 {
+	sendEOF := func() error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if beforeEOF != nil {
+			beforeEOF()
+		}
 		return dc.SendText("EOF")
+	}
+	if dc.BufferedAmount() == 0 {
+		return sendEOF()
 	}
 
 	lowChan := make(chan struct{}, 1)
@@ -294,7 +335,7 @@ func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Du
 	})
 
 	if dc.BufferedAmount() == 0 {
-		return dc.SendText("EOF")
+		return sendEOF()
 	}
 
 	if pollInterval <= 0 {
@@ -309,11 +350,11 @@ func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Du
 			return ctx.Err()
 		case <-lowChan:
 			if dc.BufferedAmount() == 0 {
-				return dc.SendText("EOF")
+				return sendEOF()
 			}
 		case <-ticker.C:
 			if dc.BufferedAmount() == 0 {
-				return dc.SendText("EOF")
+				return sendEOF()
 			}
 		}
 	}

@@ -10,9 +10,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -137,13 +139,53 @@ func New(filePath string, bufferSize int) (*Server, error) {
 	return s, nil
 }
 
-// ServeHTTP wraps the ServeMux with session token authentication on API endpoints.
+func isLocalHost(host string) bool {
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || strings.HasSuffix(strings.ToLower(host), ".local") {
+		return true
+	}
+	if host == GetLocalIP() {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return true
+		}
+	}
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, addr := range addrs {
+				var ifIP net.IP
+				switch v := addr.(type) {
+				case *net.IPNet:
+					ifIP = v.IP
+				case *net.IPAddr:
+					ifIP = v.IP
+				}
+				if ifIP != nil && ifIP.String() == host {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
 		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
 		return
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// Handler returns the HTTP handler wrapped with session token authentication middleware.
+func (s *Server) Handler() http.Handler {
+	return s
 }
 
 // WriteLive broadcasts new input to all connected SSE clients.
@@ -186,6 +228,11 @@ func (s *Server) GetLiveBacklog() []byte {
 	return nil
 }
 
+// BaseURL returns the http://lan-ip:port URL without query parameters.
+func (s *Server) BaseURL() string {
+	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
+}
+
 // Token returns the cryptographic session token generated for this server session.
 func (s *Server) Token() string {
 	return s.SessionToken()
@@ -205,6 +252,11 @@ func (s *Server) SetSessionToken(token string) {
 	s.sessionToken = token
 }
 
+// SetToken sets a custom session token string.
+func (s *Server) SetToken(token string) {
+	s.SetSessionToken(token)
+}
+
 // SetTrustedOrigins explicitly sets trusted web origins for CORS.
 func (s *Server) SetTrustedOrigins(origins []string) {
 	s.mu.Lock()
@@ -213,20 +265,19 @@ func (s *Server) SetTrustedOrigins(origins []string) {
 }
 
 func (s *Server) validateRequestAuth(r *http.Request) bool {
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		token = r.URL.Query().Get("s")
+	q := r.URL.Query()
+	candidates := []string{
+		q.Get("token"),
+		q.Get("s"),
+		q.Get("t"),
+		r.Header.Get("X-Beam-Token"),
 	}
-	if token == "" {
-		authHeader := r.Header.Get("Authorization")
-		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-			token = strings.TrimSpace(authHeader[7:])
-		} else if authHeader != "" {
-			token = strings.TrimSpace(authHeader)
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
+		} else {
+			candidates = append(candidates, strings.TrimSpace(authHeader))
 		}
-	}
-	if token == "" {
-		token = r.Header.Get("X-Beam-Token")
 	}
 
 	s.mu.RLock()
@@ -234,9 +285,11 @@ func (s *Server) validateRequestAuth(r *http.Request) bool {
 	trustedOrigins := append([]string(nil), s.trustedOrigins...)
 	s.mu.RUnlock()
 
-	if token != "" && expectedToken != "" {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(expectedToken)) == 1 {
-			return true
+	if expectedToken != "" {
+		for _, candidate := range candidates {
+			if len(candidate) == len(expectedToken) && subtle.ConstantTimeCompare([]byte(candidate), []byte(expectedToken)) == 1 {
+				return true
+			}
 		}
 	}
 
@@ -265,6 +318,7 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 		}
 
 		if !s.validateRequestAuth(r) {
+			// Unauthenticated responses must NOT contain wildcard CORS or PNA headers.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -287,7 +341,7 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			if reqHeaders != "" {
 				w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 			} else {
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, Authorization, X-Beam-Token")
+				w.Header().Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Beam-Token, Authorization")
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -336,7 +390,17 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Write([]byte(assets.IndexHTML()))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+
+	page := assets.IndexHTML()
+	if u, err := url.Parse("http://" + r.Host); err == nil && isLocalHost(u.Hostname()) {
+		if tok := s.Token(); tok != "" {
+			metaTag := fmt.Sprintf(`<meta name="beam-token" content="%s" />`, html.EscapeString(tok))
+			page = strings.Replace(page, "</head>", "  "+metaTag+"\n</head>", 1)
+		}
+	}
+	w.Write([]byte(page))
 }
 
 func (s *Server) handleServiceWorker(w http.ResponseWriter, r *http.Request) {

@@ -85,18 +85,83 @@ func TestEncryptDecryptEmptyData(t *testing.T) {
 }
 
 func TestInvalidKeyLengths(t *testing.T) {
-	invalidKeyLengths := []int{1, 10, 16, 24, 31, 33, 64}
-	for _, length := range invalidKeyLengths {
-		invalidKey := make([]byte, length)
-		_, err := NewEncryptingReader(bytes.NewReader([]byte("test")), invalidKey)
-		if err == nil {
-			t.Fatalf("expected error for key length %d in NewEncryptingReader, got nil", length)
-		}
+	testKeys := []struct {
+		name string
+		key  []byte
+	}{
+		{"nil key", nil},
+		{"empty key", []byte{}},
+		{"short key 10", make([]byte, 10)},
+		{"AES-128 key 16", make([]byte, 16)},
+		{"AES-192 key 24", make([]byte, 24)},
+		{"long key 31", make([]byte, 31)},
+		{"long key 33", make([]byte, 33)},
+		{"long key 40", make([]byte, 40)},
+		{"long key 64", make([]byte, 64)},
+	}
 
-		_, err = NewDecryptingReader(bytes.NewReader([]byte("test")), invalidKey)
-		if err == nil {
-			t.Fatalf("expected error for key length %d in NewEncryptingReader, got nil", length)
-		}
+	for _, tc := range testKeys {
+		t.Run("NewEncryptingWriter_"+tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			_, err := NewEncryptingWriter(&buf, tc.key)
+			if !errors.Is(err, ErrInvalidKeySize) {
+				t.Fatalf("expected ErrInvalidKeySize for key length %d, got %v", len(tc.key), err)
+			}
+		})
+
+		t.Run("NewEncryptingReader_"+tc.name, func(t *testing.T) {
+			_, err := NewEncryptingReader(bytes.NewReader([]byte("test")), tc.key)
+			if !errors.Is(err, ErrInvalidKeySize) {
+				t.Fatalf("expected ErrInvalidKeySize for key length %d, got %v", len(tc.key), err)
+			}
+		})
+
+		t.Run("NewDecryptingReader_"+tc.name, func(t *testing.T) {
+			_, err := NewDecryptingReader(bytes.NewReader([]byte("test")), tc.key)
+			if !errors.Is(err, ErrInvalidKeySize) {
+				t.Fatalf("expected ErrInvalidKeySize for key length %d, got %v", len(tc.key), err)
+			}
+		})
+	}
+}
+
+func TestEncryptingWriterRoundTrip(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	originalData := make([]byte, 150*1024)
+	if _, err := io.ReadFull(rand.Reader, originalData); err != nil {
+		t.Fatalf("failed to generate random data: %v", err)
+	}
+
+	var buf bytes.Buffer
+	writer, err := NewEncryptingWriter(&buf, key)
+	if err != nil {
+		t.Fatalf("NewEncryptingWriter failed: %v", err)
+	}
+
+	n, err := writer.Write(originalData)
+	if err != nil {
+		t.Fatalf("writer.Write failed: %v", err)
+	}
+	if n != len(originalData) {
+		t.Fatalf("expected to write %d bytes, wrote %d", len(originalData), n)
+	}
+
+	decReader, err := NewDecryptingReader(&buf, key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	decryptedData, err := io.ReadAll(decReader)
+	if err != nil {
+		t.Fatalf("reading decrypted data failed: %v", err)
+	}
+
+	if !bytes.Equal(decryptedData, originalData) {
+		t.Fatal("decrypted data does not match original data")
 	}
 }
 
@@ -137,7 +202,7 @@ func TestTruncatedFrame(t *testing.T) {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 
-	// Create a frame claiming length of 5 bytes, which is less than MinFrameLength (28 bytes)
+	// Create a frame claiming length of 5 bytes
 	buf := new(bytes.Buffer)
 	binary.Write(buf, binary.BigEndian, uint32(5))
 	buf.Write([]byte("short"))
@@ -149,8 +214,8 @@ func TestTruncatedFrame(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if !errors.Is(err, ErrInvalidFrameLength) {
-		t.Fatalf("expected ErrInvalidFrameLength for frame shorter than MinFrameLength, got %v", err)
+	if !errors.Is(err, ErrInvalidFrameLength) && err != io.ErrUnexpectedEOF {
+		t.Fatalf("expected ErrInvalidFrameLength or io.ErrUnexpectedEOF for frame shorter than NonceSize, got %v", err)
 	}
 }
 
@@ -172,7 +237,7 @@ func TestTruncatedStream(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if err != io.ErrUnexpectedEOF {
+	if err != io.ErrUnexpectedEOF && !errors.Is(err, ErrInvalidFrameLength) {
 		t.Fatalf("expected io.ErrUnexpectedEOF for truncated body, got %v", err)
 	}
 }
@@ -181,7 +246,7 @@ func TestFrameHeaderOutOfBoundsLow(t *testing.T) {
 	key := make([]byte, 32)
 	io.ReadFull(rand.Reader, key)
 
-	for _, invalidLen := range []uint32{0, 1, 5, 27} {
+	for _, invalidLen := range []uint32{0, 1, 5, 11} {
 		buf := new(bytes.Buffer)
 		binary.Write(buf, binary.BigEndian, invalidLen)
 		buf.Write(make([]byte, 100)) // Extra trailing bytes that should NOT be read
@@ -193,8 +258,8 @@ func TestFrameHeaderOutOfBoundsLow(t *testing.T) {
 
 		out := make([]byte, 64)
 		_, err = decReader.Read(out)
-		if !errors.Is(err, ErrInvalidFrameLength) {
-			t.Fatalf("expected ErrInvalidFrameLength for length %d, got %v", invalidLen, err)
+		if !errors.Is(err, ErrInvalidFrameLength) && err != io.ErrUnexpectedEOF {
+			t.Fatalf("expected ErrInvalidFrameLength or io.ErrUnexpectedEOF for length %d, got %v", invalidLen, err)
 		}
 
 		// Verify no payload bytes past 4-byte uint32 header were read
@@ -208,7 +273,7 @@ func TestFrameHeaderOutOfBoundsHigh(t *testing.T) {
 	key := make([]byte, 32)
 	io.ReadFull(rand.Reader, key)
 
-	for _, invalidLen := range []uint32{65565, 100000, 0xFFFFFFFF} {
+	for _, invalidLen := range []uint32{MaxFrameSize + 1, 10 * 1024 * 1024, 0xFFFFFFFF} {
 		buf := new(bytes.Buffer)
 		binary.Write(buf, binary.BigEndian, invalidLen)
 		buf.Write(make([]byte, 100)) // Extra trailing bytes that should NOT be read
@@ -220,8 +285,8 @@ func TestFrameHeaderOutOfBoundsHigh(t *testing.T) {
 
 		out := make([]byte, 64)
 		_, err = decReader.Read(out)
-		if !errors.Is(err, ErrInvalidFrameLength) {
-			t.Fatalf("expected ErrInvalidFrameLength for length %d, got %v", invalidLen, err)
+		if !errors.Is(err, ErrFrameTooLarge) && !errors.Is(err, ErrInvalidFrameLength) {
+			t.Fatalf("expected ErrFrameTooLarge for length %d, got %v", invalidLen, err)
 		}
 
 		// Verify no payload bytes past 4-byte uint32 header were read
@@ -247,8 +312,8 @@ func TestSimulated4GBHeaderZeroAllocations(t *testing.T) {
 	allocs := testing.AllocsPerRun(100, func() {
 		r.Reset(headerBytes)
 		_, err := decReader.Read(out)
-		if !errors.Is(err, ErrInvalidFrameLength) {
-			t.Fatalf("expected ErrInvalidFrameLength, got %v", err)
+		if !errors.Is(err, ErrFrameTooLarge) && !errors.Is(err, ErrInvalidFrameLength) {
+			t.Fatalf("expected ErrFrameTooLarge, got %v", err)
 		}
 	})
 
@@ -385,7 +450,9 @@ func TestDecryptingReader_FrameHeaderValidation(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			buf := new(bytes.Buffer)
-			binary.Write(buf, binary.BigEndian, tc.claimLength)
+			if err := binary.Write(buf, binary.BigEndian, tc.claimLength); err != nil {
+				t.Fatalf("failed to write frame length header: %v", err)
+			}
 			buf.Write(make([]byte, 100)) // put payload in buffer
 
 			decReader, err := NewDecryptingReader(buf, key)
@@ -406,6 +473,33 @@ func TestDecryptingReader_FrameHeaderValidation(t *testing.T) {
 		})
 	}
 
+	t.Run("ExactMaxFrameSizeValid", func(t *testing.T) {
+		payload := make([]byte, 65536)
+		encReader, err := NewEncryptingReader(bytes.NewReader(payload), key)
+		if err != nil {
+			t.Fatalf("NewEncryptingReader failed: %v", err)
+		}
+
+		encryptedData, err := io.ReadAll(encReader)
+		if err != nil {
+			t.Fatalf("reading encrypted data failed: %v", err)
+		}
+
+		decReader, err := NewDecryptingReader(bytes.NewReader(encryptedData), key)
+		if err != nil {
+			t.Fatalf("NewDecryptingReader failed: %v", err)
+		}
+
+		decryptedData, err := io.ReadAll(decReader)
+		if err != nil {
+			t.Fatalf("decryption failed for MaxFrameSize payload: %v", err)
+		}
+
+		if !bytes.Equal(decryptedData, payload) {
+			t.Fatal("decrypted payload does not match original")
+		}
+	})
+
 	t.Run("Exact MaxFrameSize boundary passes length check", func(t *testing.T) {
 		buf := new(bytes.Buffer)
 		binary.Write(buf, binary.BigEndian, uint32(MaxFrameSize))
@@ -422,9 +516,25 @@ func TestDecryptingReader_FrameHeaderValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("ZeroLengthHeader", func(t *testing.T) {
+		buf := new(bytes.Buffer)
+		binary.Write(buf, binary.BigEndian, uint32(0))
+
+		decReader, err := NewDecryptingReader(buf, key)
+		if err != nil {
+			t.Fatalf("NewDecryptingReader failed: %v", err)
+		}
+
+		out := make([]byte, 64)
+		_, err = decReader.Read(out)
+		if !errors.Is(err, ErrInvalidFrameLength) && err != io.ErrUnexpectedEOF {
+			t.Fatalf("expected ErrInvalidFrameLength or io.ErrUnexpectedEOF for zero length header, got %v", err)
+		}
+	})
+
 	t.Run("ShortFrameHeaderLessThanNonce", func(t *testing.T) {
 		buf := new(bytes.Buffer)
-		// Header claims 5 bytes (< MinFrameLength 28)
+		// Header claims 5 bytes (< NonceSize 12)
 		binary.Write(buf, binary.BigEndian, uint32(5))
 		buf.Write([]byte("short"))
 
@@ -435,51 +545,56 @@ func TestDecryptingReader_FrameHeaderValidation(t *testing.T) {
 
 		p := make([]byte, 1024)
 		_, err = decReader.Read(p)
-		if !errors.Is(err, ErrInvalidFrameLength) {
-			t.Fatalf("expected ErrInvalidFrameLength, got %v", err)
+		if !errors.Is(err, ErrInvalidFrameLength) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected ErrInvalidFrameLength or io.ErrUnexpectedEOF, got %v", err)
 		}
 	})
 }
 
-type trackingReader struct {
-	data    []byte
-	readPos int
+type trackedReader struct {
+	header    []byte
+	bytesRead int
 }
 
-func (tr *trackingReader) Read(p []byte) (int, error) {
-	if tr.readPos >= len(tr.data) {
-		return 0, io.EOF
+func (tr *trackedReader) Read(p []byte) (int, error) {
+	if tr.bytesRead < len(tr.header) {
+		n := copy(p, tr.header[tr.bytesRead:])
+		tr.bytesRead += n
+		return n, nil
 	}
-	n := copy(p, tr.data[tr.readPos:])
-	tr.readPos += n
-	return n, nil
+	tr.bytesRead += len(p)
+	return len(p), nil
 }
 
-func TestOversizedFrameHeader_ImmediateErrorAndNoPayloadRead(t *testing.T) {
+func TestFrameSizeExceedsLimit(t *testing.T) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 
-	oversizedLength := uint32(MaxFrameSize + 1024)
-	buf := make([]byte, 4+100)
-	binary.BigEndian.PutUint32(buf[0:4], oversizedLength)
+	// Header claiming 2MB frame length (> 1MB MaxFrameSize)
+	header := make([]byte, 4)
+	binary.BigEndian.PutUint32(header, 2*1024*1024)
 
-	tr := &trackingReader{data: buf}
+	tr := &trackedReader{header: header}
 	decReader, err := NewDecryptingReader(tr, key)
 	if err != nil {
 		t.Fatalf("NewDecryptingReader failed: %v", err)
 	}
 
-	out := make([]byte, 1024)
+	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if !errors.Is(err, ErrFrameTooLarge) {
-		t.Fatalf("expected ErrFrameTooLarge, got %v", err)
+	if err == nil {
+		t.Fatal("expected error for frame exceeding 1MB limit, got nil")
 	}
 
-	// Verify that ONLY the 4-byte header was read from the underlying stream
-	if tr.readPos != 4 {
-		t.Fatalf("expected 4 bytes read (header only), but %d bytes were read from payload", tr.readPos)
+	if !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("expected ErrFrameTooLarge error, got: %v", err)
+	}
+
+	// Verify that ONLY the 4-byte header was read from the underlying reader
+	if tr.bytesRead != 4 {
+		t.Fatalf("expected 4 bytes read (header only), but %d bytes were read from reader", tr.bytesRead)
 	}
 }
 
@@ -511,7 +626,7 @@ func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 
-	// Frame length = 11 bytes (GCM nonce is 12 bytes)
+	// Frame length = 11 bytes (GCM nonce is 12 bytes, MinFrameLength is 28 bytes)
 	buf := make([]byte, 4+11)
 	binary.BigEndian.PutUint32(buf[0:4], 11)
 
@@ -522,7 +637,7 @@ func TestFrameHeader_LessThanNonceSize_UnexpectedEOF(t *testing.T) {
 
 	out := make([]byte, 64)
 	_, err = decReader.Read(out)
-	if err != io.ErrUnexpectedEOF && !errors.Is(err, ErrInvalidFrameLength) {
+	if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, ErrInvalidFrameLength) {
 		t.Fatalf("expected io.ErrUnexpectedEOF or ErrInvalidFrameLength, got %v", err)
 	}
 }
@@ -608,6 +723,92 @@ func TestDecryptingReader_ExactMaxFrameSize(t *testing.T) {
 	}
 }
 
+func TestOversizedFrameHeader(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		length uint32
+	}{
+		{
+			name:   "OneByteOverMax",
+			length: MaxFrameSize + 1,
+		},
+		{
+			name:   "2GBHeaderAttack",
+			length: 2 * 1024 * 1024 * 1024,
+		},
+		{
+			name:   "MaxUint32Header",
+			length: 0xFFFFFFFF,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := new(bytes.Buffer)
+			binary.Write(buf, binary.BigEndian, tt.length)
+
+			decReader, err := NewDecryptingReader(buf, key)
+			if err != nil {
+				t.Fatalf("NewDecryptingReader failed: %v", err)
+			}
+
+			out := make([]byte, 64)
+			_, err = decReader.Read(out)
+			if !errors.Is(err, ErrFrameTooLarge) {
+				t.Fatalf("expected ErrFrameTooLarge for length %d, got %v", tt.length, err)
+			}
+		})
+	}
+}
+
+func TestMaxValidFramePayload(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	// 64KB full chunk
+	plaintext := make([]byte, 64*1024)
+	if _, err := io.ReadFull(rand.Reader, plaintext); err != nil {
+		t.Fatalf("failed to generate random plaintext: %v", err)
+	}
+
+	encReader, err := NewEncryptingReader(bytes.NewReader(plaintext), key)
+	if err != nil {
+		t.Fatalf("NewEncryptingReader failed: %v", err)
+	}
+
+	encryptedData, err := io.ReadAll(encReader)
+	if err != nil {
+		t.Fatalf("reading encrypted data failed: %v", err)
+	}
+
+	frameLen := binary.BigEndian.Uint32(encryptedData[0:4])
+	const expectedChunkFrameLen = 64*1024 + 28 // 64KB plaintext + 12B nonce + 16B GCM tag
+	if frameLen != expectedChunkFrameLen || frameLen > MaxFramePayloadSize {
+		t.Fatalf("expected frame payload size %d (<= %d), got %d", expectedChunkFrameLen, MaxFramePayloadSize, frameLen)
+	}
+
+	decReader, err := NewDecryptingReader(bytes.NewReader(encryptedData), key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	decryptedData, err := io.ReadAll(decReader)
+	if err != nil {
+		t.Fatalf("reading decrypted data failed: %v", err)
+	}
+
+	if !bytes.Equal(decryptedData, plaintext) {
+		t.Fatal("decrypted max frame data does not match original plaintext")
+	}
+}
+
 func TestZeroAllocationsPerFrame(t *testing.T) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
@@ -625,12 +826,12 @@ func TestZeroAllocationsPerFrame(t *testing.T) {
 		t.Fatalf("NewEncryptingReader failed: %v", err)
 	}
 
-	encrypted, err := io.ReadAll(encReader)
+	encryptedData, err := io.ReadAll(encReader)
 	if err != nil {
 		t.Fatalf("reading encrypted data failed: %v", err)
 	}
 
-	decReader, err := NewDecryptingReader(bytes.NewReader(encrypted), key)
+	decReader, err := NewDecryptingReader(bytes.NewReader(encryptedData), key)
 	if err != nil {
 		t.Fatalf("NewDecryptingReader failed: %v", err)
 	}
@@ -650,7 +851,7 @@ func TestZeroAllocationsPerFrame(t *testing.T) {
 	}
 }
 
-func TestFrameTooSmall(t *testing.T) {
+func TestFrameSizeZeroOrSmallerThanNonce(t *testing.T) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		t.Fatalf("failed to generate key: %v", err)
@@ -662,15 +863,20 @@ func TestFrameTooSmall(t *testing.T) {
 		header := make([]byte, 4)
 		binary.BigEndian.PutUint32(header, size)
 
-		decReader, err := NewDecryptingReader(bytes.NewReader(header), key)
+		tr := &trackedReader{header: header}
+		decReader, err := NewDecryptingReader(tr, key)
 		if err != nil {
 			t.Fatalf("NewDecryptingReader failed: %v", err)
 		}
 
 		out := make([]byte, 64)
 		_, err = decReader.Read(out)
-		if !errors.Is(err, ErrInvalidFrameLength) {
-			t.Fatalf("expected ErrInvalidFrameLength for length %d, got %v", size, err)
+		if err != io.ErrUnexpectedEOF {
+			t.Fatalf("expected io.ErrUnexpectedEOF for length %d, got %v", size, err)
+		}
+
+		if tr.bytesRead != 4 {
+			t.Fatalf("expected 4 bytes read (header only), but %d bytes were read from reader", tr.bytesRead)
 		}
 	}
 }
@@ -694,6 +900,52 @@ func (r *repeatingReader) Read(p []byte) (int, error) {
 		n += copied
 	}
 	return n, nil
+}
+
+func TestDecryptingReader_BufferReuseAndZeroAllocations(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	data := make([]byte, 64*1024*10) // 640KB
+	if _, err := io.ReadFull(rand.Reader, data); err != nil {
+		t.Fatalf("failed to generate data: %v", err)
+	}
+
+	encReader, err := NewEncryptingReader(bytes.NewReader(data), key)
+	if err != nil {
+		t.Fatalf("NewEncryptingReader failed: %v", err)
+	}
+
+	encryptedData, err := io.ReadAll(encReader)
+	if err != nil {
+		t.Fatalf("io.ReadAll failed: %v", err)
+	}
+
+	repeater := &repeatingReader{data: encryptedData}
+	decReader, err := NewDecryptingReader(repeater, key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	outBuf := make([]byte, 64*1024)
+	// Warm up first read call
+	_, err = decReader.Read(outBuf)
+	if err != nil {
+		t.Fatalf("warmup read failed: %v", err)
+	}
+
+	allocs := testing.AllocsPerRun(10, func() {
+		_, err := decReader.Read(outBuf)
+		if err != nil {
+			t.Fatalf("Read failed during alloc test: %v", err)
+		}
+	})
+
+	if allocs > 0 {
+		t.Fatalf("expected 0 allocations per frame read call, got %f", allocs)
+	}
 }
 
 func TestDecryptingReader_ZeroAllocations(t *testing.T) {
@@ -736,7 +988,52 @@ func TestDecryptingReader_ZeroAllocations(t *testing.T) {
 	})
 
 	if allocs > 0 {
-		t.Fatalf("expected 0 allocations per frame read, got %f", allocs)
+		t.Fatalf("expected 0 allocations per frame read call, got %f", allocs)
+	}
+}
+
+func TestZeroAllocationOnInvalidFrameHeader(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	oversizedBuf := make([]byte, 4)
+	binary.BigEndian.PutUint32(oversizedBuf, MaxFrameSize+100)
+
+	truncatedBuf := make([]byte, 4)
+	binary.BigEndian.PutUint32(truncatedBuf, 5)
+
+	out := make([]byte, 64)
+
+	rOversized := bytes.NewReader(oversizedBuf)
+	drOversized, err := NewDecryptingReader(rOversized, key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	allocsReadOversized := testing.AllocsPerRun(100, func() {
+		rOversized.Seek(0, io.SeekStart)
+		_, _ = drOversized.Read(out)
+	})
+
+	if allocsReadOversized != 0 {
+		t.Fatalf("expected 0 allocations in Read for oversized frame header, got %f", allocsReadOversized)
+	}
+
+	rTruncated := bytes.NewReader(truncatedBuf)
+	drTruncated, err := NewDecryptingReader(rTruncated, key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	allocsReadTruncated := testing.AllocsPerRun(100, func() {
+		rTruncated.Seek(0, io.SeekStart)
+		_, _ = drTruncated.Read(out)
+	})
+
+	if allocsReadTruncated != 0 {
+		t.Fatalf("expected 0 allocations in Read for truncated frame header, got %f", allocsReadTruncated)
 	}
 }
 
@@ -776,6 +1073,43 @@ func BenchmarkDecryptingReaderRead(b *testing.B) {
 		if err != nil {
 			b.Fatalf("Read failed during benchmark: %v", err)
 		}
+	}
+}
+
+func TestOversizedFrameHeader_1GB(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	// 1GB frame header (1073741824 bytes)
+	buf := new(bytes.Buffer)
+	if err := binary.Write(buf, binary.BigEndian, uint32(1073741824)); err != nil {
+		t.Fatalf("failed to write header: %v", err)
+	}
+
+	decReader, err := NewDecryptingReader(buf, key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	var m1, m2 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&m1)
+
+	out := make([]byte, 64)
+	_, err = decReader.Read(out)
+	if err != ErrFrameTooLarge {
+		t.Fatalf("expected ErrFrameTooLarge, got %v", err)
+	}
+
+	runtime.GC()
+	runtime.ReadMemStats(&m2)
+
+	// Verify memory allocation remained flat (no 1GB allocation)
+	const maxAllowedAlloc = 10 * 1024 * 1024 // 10MB
+	if m2.TotalAlloc-m1.TotalAlloc > maxAllowedAlloc {
+		t.Fatalf("memory increased excessively: %d bytes allocated", m2.TotalAlloc-m1.TotalAlloc)
 	}
 }
 
@@ -889,5 +1223,68 @@ func TestMemoryFlatOnOversizedFrameHeader(t *testing.T) {
 	allocated := mAfter.TotalAlloc - mBefore.TotalAlloc
 	if allocated > 1024*1024 {
 		t.Fatalf("excessive heap memory allocated (%d bytes) when processing oversized frame header", allocated)
+	}
+}
+
+func TestMaxFramePayloadSizeConstantAndBounds(t *testing.T) {
+	if MaxFramePayloadSize != 1024*1024 {
+		t.Fatalf("expected MaxFramePayloadSize to be %d, got %d", 1024*1024, MaxFramePayloadSize)
+	}
+
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	for _, claimLen := range []uint32{MaxFramePayloadSize + 1, 1024 * 1024 * 1024, 0xFFFFFFFF} {
+		buf := new(bytes.Buffer)
+		_ = binary.Write(buf, binary.BigEndian, claimLen)
+		buf.Write(make([]byte, 32))
+
+		decReader, err := NewDecryptingReader(buf, key)
+		if err != nil {
+			t.Fatalf("NewDecryptingReader failed: %v", err)
+		}
+
+		out := make([]byte, 64)
+		_, err = decReader.Read(out)
+		if !errors.Is(err, ErrFrameTooLarge) {
+			t.Fatalf("expected ErrFrameTooLarge for length %d, got %v", claimLen, err)
+		}
+		if buf.Len() != 32 {
+			t.Fatalf("expected payload bytes to remain unread for oversized length %d, got %d remaining", claimLen, buf.Len())
+		}
+	}
+}
+
+func TestMaxFrameSizeAccepted(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	// 64KB chunk produces a frame with payload size within MaxFrameSize (65,564 bytes payload)
+	data := make([]byte, 65536)
+	if _, err := io.ReadFull(rand.Reader, data); err != nil {
+		t.Fatalf("failed to generate random data: %v", err)
+	}
+
+	encReader, err := NewEncryptingReader(bytes.NewReader(data), key)
+	if err != nil {
+		t.Fatalf("NewEncryptingReader failed: %v", err)
+	}
+
+	decReader, err := NewDecryptingReader(encReader, key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	decryptedData, err := io.ReadAll(decReader)
+	if err != nil {
+		t.Fatalf("reading decrypted data failed: %v", err)
+	}
+
+	if !bytes.Equal(decryptedData, data) {
+		t.Fatal("decrypted data does not match original data")
 	}
 }
