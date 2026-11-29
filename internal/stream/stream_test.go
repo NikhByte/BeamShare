@@ -89,9 +89,19 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		},
 	}
 
-	// Trigger first stream, then immediately override with duplicate OFFSET frame
+	// Hold initial stream in backpressure after META so cancellation deterministically
+	// interrupts an active in-flight worker before it emits chunks
+	dc.SetBufferedAmount(1500 * 1024)
 	mgr.StartStream(context.Background(), dc, opts1)
+	require.Eventually(t, func() bool {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.sentTexts) >= 1
+	}, 2*time.Second, 2*time.Millisecond)
+
+	// Override with duplicate OFFSET frame and release backpressure
 	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
 
 	// Wait for transfer to finish
 	require.Eventually(t, func() bool {
@@ -251,15 +261,10 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	done := make(chan struct{})
 
-	firstChunkSent := make(chan struct{})
-	var once sync.Once
 	// Hook into Send to track when buffer clears and EOF is sent
 	dc.sendHook = func(data []byte) {
 		// Simulation: when chunks are sent, simulate buffered data in DataChannel
 		dc.bufferedAmount = 500 * 1024
-		once.Do(func() {
-			close(firstChunkSent)
-		})
 	}
 
 	opts := StreamOptions{
@@ -275,13 +280,14 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	mgr.StartStream(context.Background(), dc, opts)
 
-	select {
-	case <-firstChunkSent:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for first chunk to be sent")
-	}
+	// Wait until the chunk has been sent and bufferedAmount is 500KB
+	require.Eventually(t, func() bool {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.sentChunks) == 1 && dc.bufferedAmount == 500*1024
+	}, 2*time.Second, 2*time.Millisecond)
 
-	// Wait 50ms while bufferedAmount is 500KB
+	// Wait 50ms while bufferedAmount remains 500KB
 	time.Sleep(50 * time.Millisecond)
 
 	dc.mu.Lock()
