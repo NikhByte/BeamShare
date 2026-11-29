@@ -230,16 +230,16 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 		_ = file.Close()
 
 		// Flush buffer and send EOF
-		if err := FlushWithInterval(ctx, dc, options.PollInterval); err != nil {
+		if err := flushWithBeforeEOF(ctx, dc, options.PollInterval, func() {
+			if options.OnComplete != nil {
+				sentInSession := totalSent - offset
+				options.OnComplete(sentInSession, time.Since(start))
+			}
+		}); err != nil {
 			if options.OnError != nil && ctx.Err() == nil {
 				options.OnError(err)
 			}
 			return
-		}
-
-		if options.OnComplete != nil {
-			sentInSession := totalSent - offset
-			options.OnComplete(sentInSession, time.Since(start))
 		}
 	}()
 }
@@ -302,11 +302,26 @@ func Flush(ctx context.Context, dc DataChannel) error {
 
 // FlushWithInterval is Flush with custom ticker poll interval.
 func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Duration) error {
+	return flushWithBeforeEOF(ctx, dc, pollInterval, nil)
+}
+
+func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.Duration, beforeEOF func()) error {
 	if dc == nil {
 		return nil
 	}
-	if dc.BufferedAmount() == 0 {
+	sendEOF := func() error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if beforeEOF != nil {
+			beforeEOF()
+		}
 		return dc.SendText("EOF")
+	}
+	if dc.BufferedAmount() == 0 {
+		return sendEOF()
 	}
 
 	lowChan := make(chan struct{}, 1)
@@ -319,7 +334,7 @@ func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Du
 	})
 
 	if dc.BufferedAmount() == 0 {
-		return dc.SendText("EOF")
+		return sendEOF()
 	}
 
 	if pollInterval <= 0 {
@@ -334,11 +349,11 @@ func FlushWithInterval(ctx context.Context, dc DataChannel, pollInterval time.Du
 			return ctx.Err()
 		case <-lowChan:
 			if dc.BufferedAmount() == 0 {
-				return dc.SendText("EOF")
+				return sendEOF()
 			}
 		case <-ticker.C:
 			if dc.BufferedAmount() == 0 {
-				return dc.SendText("EOF")
+				return sendEOF()
 			}
 		}
 	}

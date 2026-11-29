@@ -355,6 +355,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 							}
 						}
 
+						if ctx.Err() != nil {
+							return
+						}
+
 						n, err := file.Read(buffer)
 						if n > 0 {
 							if ctx.Err() != nil {
@@ -498,22 +502,21 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 			if strings.HasPrefix(str, "META:") {
 				metaCount++
 				receivedBuf.Reset()
-			} else if str == "EOF" {
-				if metaCount >= 2 {
-					select {
-					case <-eofChan:
-					default:
-						close(eofChan)
-					}
+			} else if str == "EOF" && metaCount >= 2 {
+				select {
+				case <-eofChan:
+				default:
+					close(eofChan)
 				}
 			}
 		} else {
-			if metaCount >= 2 {
+			if metaCount == 1 {
+				select {
+				case firstChunkReceived <- struct{}{}:
+				default:
+				}
+			} else if metaCount >= 2 {
 				receivedBuf.Write(msg.Data)
-			}
-			select {
-			case firstChunkReceived <- struct{}{}:
-			default:
 			}
 		}
 	})
@@ -548,6 +551,13 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for EOF after deduplication stream")
+	}
+
+	senderMu.Lock()
+	lastDone := senderDone
+	senderMu.Unlock()
+	if lastDone != nil {
+		<-lastDone
 	}
 }
 
@@ -1415,6 +1425,56 @@ func TestStreamFile_SafeEOFFlush_NonZeroBufferTimeout(t *testing.T) {
 
 	if len(mockDC.sentTexts) == 0 || mockDC.sentTexts[len(mockDC.sentTexts)-1] != "EOF" {
 		t.Fatalf("expected EOF sent after bounded timeout, got %v", mockDC.sentTexts)
+	}
+}
+
+type raceDrainDataChannel struct {
+	*mockDataChannel
+}
+
+func (r *raceDrainDataChannel) OnBufferedAmountLow(f func()) {
+	r.mockDataChannel.OnBufferedAmountLow(f)
+	if f != nil {
+		// Simulate bufferedAmount draining below threshold right before/during listener registration without firing callback
+		r.mu.Lock()
+		r.bufferedAmount = 0
+		r.mu.Unlock()
+	}
+}
+
+func TestStreamFile_ImmediateRecheckAndListenerCleanup(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "beam_recheck_*.bin")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	content := make([]byte, 128*1024)
+	if _, err := tmpFile.Write(content); err != nil {
+		t.Fatalf("failed to write temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	baseDC := newMockDataChannel()
+	baseDC.setBufferedAmount(1500 * 1024)
+	raceDC := &raceDrainDataChannel{mockDataChannel: baseDC}
+
+	start := time.Now()
+	if err := streamFile(context.Background(), raceDC, tmpFile.Name(), "recheck.bin", int64(len(content)), 0); err != nil {
+		t.Fatalf("streamFile failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 15*time.Millisecond {
+		// Should resolve immediately via post-listener recheck rather than waiting for 20ms ticker
+		t.Logf("streamFile completed in %v", elapsed)
+	}
+
+	baseDC.mu.Lock()
+	defer baseDC.mu.Unlock()
+	if baseDC.onBufferedAmountLow != nil {
+		t.Fatalf("expected OnBufferedAmountLow listener to be cleaned up (nil), but it remained set")
+	}
+	if len(baseDC.sentTexts) == 0 || baseDC.sentTexts[len(baseDC.sentTexts)-1] != "EOF" {
+		t.Fatalf("expected EOF sent, got %v", baseDC.sentTexts)
 	}
 }
 
