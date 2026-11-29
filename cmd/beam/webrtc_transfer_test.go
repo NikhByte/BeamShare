@@ -33,21 +33,21 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	require.NoError(t, err)
 
 	var (
-		mu          sync.Mutex
-		txCands     []webrtc.ICECandidateInit
-		rxCands     []webrtc.ICECandidateInit
-		rxRemoteSet bool
-		txRemoteSet bool
+		mu                 sync.Mutex
+		senderCandidates   []webrtc.ICECandidateInit
+		receiverCandidates []webrtc.ICECandidateInit
+		senderRemoteSet    bool
+		receiverRemoteSet  bool
 	)
 
 	senderPC.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c != nil {
 			cand := c.ToJSON()
 			mu.Lock()
-			if rxRemoteSet {
+			if receiverRemoteSet {
 				_ = receiverPC.AddICECandidate(cand)
 			} else {
-				txCands = append(txCands, cand)
+				senderCandidates = append(senderCandidates, cand)
 			}
 			mu.Unlock()
 		}
@@ -57,10 +57,10 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 		if c != nil {
 			cand := c.ToJSON()
 			mu.Lock()
-			if txRemoteSet {
+			if senderRemoteSet {
 				_ = senderPC.AddICECandidate(cand)
 			} else {
-				rxCands = append(rxCands, cand)
+				receiverCandidates = append(receiverCandidates, cand)
 			}
 			mu.Unlock()
 		}
@@ -97,11 +97,11 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	require.NoError(t, receiverPC.SetRemoteDescription(offer))
 
 	mu.Lock()
-	rxRemoteSet = true
-	for _, cand := range txCands {
+	receiverRemoteSet = true
+	for _, cand := range senderCandidates {
 		_ = receiverPC.AddICECandidate(cand)
 	}
-	txCands = nil
+	senderCandidates = nil
 	mu.Unlock()
 
 	answer, err := receiverPC.CreateAnswer(nil)
@@ -110,11 +110,11 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	require.NoError(t, senderPC.SetRemoteDescription(answer))
 
 	mu.Lock()
-	txRemoteSet = true
-	for _, cand := range rxCands {
+	senderRemoteSet = true
+	for _, cand := range receiverCandidates {
 		_ = senderPC.AddICECandidate(cand)
 	}
-	rxCands = nil
+	receiverCandidates = nil
 	mu.Unlock()
 
 	var receiverDC *webrtc.DataChannel
