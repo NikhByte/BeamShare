@@ -1485,6 +1485,97 @@ func TestSessionTokenAuthentication(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 	})
+
+	endpoints := []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{"Meta", http.MethodGet, "/api/meta"},
+		{"Download", http.MethodGet, "/api/download"},
+		{"Upload", http.MethodPost, "/api/upload"},
+		{"LiveStream", http.MethodGet, "/api/live/stream"},
+		{"QR", http.MethodGet, "/api/qr?url=http://example.com"},
+	}
+
+	for _, ep := range endpoints {
+		t.Run("Unauthenticated_"+ep.name, func(t *testing.T) {
+			req, err := http.NewRequest(ep.method, ts.URL+ep.path, nil)
+			require.NoError(t, err)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run("Unauthenticated_Preflight_"+ep.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path, nil)
+			require.NoError(t, err)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run("Authenticated_Query_"+ep.name, func(t *testing.T) {
+			sep := "?"
+			if strings.Contains(ep.path, "?") {
+				sep = "&"
+			}
+			req, err := http.NewRequest(ep.method, ts.URL+ep.path+sep+"s="+srv.SessionToken(), nil)
+			require.NoError(t, err)
+			req.Header.Set("Origin", "http://localhost:3000")
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run("Authenticated_Header_"+ep.name, func(t *testing.T) {
+			req, err := http.NewRequest(ep.method, ts.URL+ep.path, nil)
+			require.NoError(t, err)
+			req.Header.Set("X-Beam-Token", srv.SessionToken())
+			req.Header.Set("Origin", "http://localhost:3000")
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+
+		t.Run("Authenticated_Preflight_"+ep.name, func(t *testing.T) {
+			sep := "?"
+			if strings.Contains(ep.path, "?") {
+				sep = "&"
+			}
+			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path+sep+"s="+srv.SessionToken(), nil)
+			require.NoError(t, err)
+			req.Header.Set("Origin", "http://localhost:3000")
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+		})
+	}
 }
 
 func TestConcurrentSharedFieldsDataRace(t *testing.T) {
