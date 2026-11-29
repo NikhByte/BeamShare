@@ -185,6 +185,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Handler returns the HTTP handler wrapped with session token authentication middleware.
 func (s *Server) Handler() http.Handler {
+	if s.srv != nil && s.srv.Handler != nil {
+		return s.srv.Handler
+	}
 	return s
 }
 
@@ -273,7 +276,10 @@ func (s *Server) validateRequestAuth(r *http.Request) bool {
 		q.Get("s"),
 	}
 	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
-		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+		fields := strings.Fields(authHeader)
+		if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
+			candidates = append(candidates, fields[1])
+		} else if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
 			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
 		} else {
 			candidates = append(candidates, strings.TrimSpace(authHeader))
@@ -322,16 +328,19 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error": "unauthorized: missing or invalid session token",
+				"error":   "unauthorized: missing or invalid session token",
+				"message": "valid session token required",
 			})
 			return
 		}
 
-		// Authenticated request: reflect requesting Origin without wildcard or PNA headers
+		// Authenticated request: reflect valid requesting Origin without wildcard or PNA headers
 		origin := r.Header.Get("Origin")
-		if origin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
+		if origin != "" && origin != "*" {
+			if u, err := url.Parse(origin); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+			}
 		}
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
 
