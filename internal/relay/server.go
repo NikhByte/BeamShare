@@ -266,66 +266,37 @@ func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWr
 	}
 }
 
-func (s *Session) closeDataPipesLocked(err error) {
-	if s.DataPipeW != nil {
+func closePipePairWithErr(r **io.PipeReader, w **io.PipeWriter, err error) {
+	wWasNotNil := *w != nil
+	if *w != nil {
 		if err != nil {
-			s.DataPipeW.CloseWithError(err)
+			(*w).CloseWithError(err)
 		} else {
-			s.DataPipeW.Close()
+			(*w).Close()
 		}
-		s.DataPipeW = nil
+		*w = nil
 	}
-	if s.DataPipeR != nil {
-		if err != nil {
-			s.DataPipeR.CloseWithError(err)
-		} else {
-			s.DataPipeR.Close()
-		}
-		s.DataPipeR = nil
-	}
-}
-
-func (s *Session) closeUploadPipesLocked(err error) {
-	if s.UploadPipeW != nil {
-		if err != nil {
-			s.UploadPipeW.CloseWithError(err)
-		} else {
-			s.UploadPipeW.Close()
-		}
-		s.UploadPipeW = nil
-	}
-	if s.UploadPipeR != nil {
-		if err != nil {
-			s.UploadPipeR.CloseWithError(err)
-		} else {
-			s.UploadPipeR.Close()
-		}
-		s.UploadPipeR = nil
-	}
-}
-
-func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
-	closePipeWriter := func(w **io.PipeWriter) {
-		if *w != nil {
-			if err != nil {
-				(*w).CloseWithError(err)
-			} else {
-				(*w).Close()
-			}
-			*w = nil
-		}
-	}
-	closePipeReader := func(r **io.PipeReader) {
-		if *r != nil {
+	if *r != nil {
+		if !wWasNotNil {
 			if err != nil {
 				(*r).CloseWithError(err)
 			} else {
 				(*r).Close()
 			}
-			*r = nil
 		}
+		*r = nil
 	}
+}
 
+func (s *Session) closeDataPipesLocked(err error) {
+	closePipePairWithErr(&s.DataPipeR, &s.DataPipeW, err)
+}
+
+func (s *Session) closeUploadPipesLocked(err error) {
+	closePipePairWithErr(&s.UploadPipeR, &s.UploadPipeW, err)
+}
+
+func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
 	if pr == nil && pw == nil {
 		s.closeDataPipesLocked(err)
 		s.closeUploadPipesLocked(err)
@@ -349,11 +320,11 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 			s.closeUploadPipesLocked(err)
 		} else {
 			if pw != nil && s.UploadPipeW == pw {
-				closePipeWriter(&s.UploadPipeW)
+				s.UploadPipeW.Close()
+				s.UploadPipeW = nil
 			}
 			if pr != nil && s.UploadPipeR == pr {
-				closePipeReader(&s.UploadPipeR)
-				closePipeWriter(&s.UploadPipeW)
+				s.closeUploadPipesLocked(nil)
 			}
 		}
 	}
@@ -1710,6 +1681,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			var timedOut atomic.Bool
 			errTimeout := fmt.Errorf("upload write timeout: inactive for %v", uploadTimeout)
 			rc := http.NewResponseController(w)
+			pipeBody, _ := r.Body.(*io.PipeReader)
 
 			timer := time.NewTimer(uploadTimeout)
 			defer timer.Stop()
@@ -1733,6 +1705,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 						sess.CloseUploadPipesIfMatch(pr, pw, errTimeout)
 						pw.CloseWithError(errTimeout)
 						pr.CloseWithError(errTimeout)
+						if pipeBody != nil {
+							pipeBody.CloseWithError(errTimeout)
+						}
 						bufMu.Lock()
 						stopped = true
 						bufCond.Broadcast()
@@ -1748,6 +1723,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 							sess.CloseUploadPipesIfMatch(pr, pw, errCtx)
 							pw.CloseWithError(errCtx)
 							pr.CloseWithError(errCtx)
+							if pipeBody != nil {
+								pipeBody.CloseWithError(r.Context().Err())
+							}
 							bufMu.Lock()
 							stopped = true
 							bufCond.Broadcast()
@@ -1767,6 +1745,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 							sess.CloseUploadPipesIfMatch(pr, pw, errSess)
 							pw.CloseWithError(errSess)
 							pr.CloseWithError(errSess)
+							if pipeBody != nil {
+								pipeBody.CloseWithError(errSess)
+							}
 							bufMu.Lock()
 							stopped = true
 							bufCond.Broadcast()
@@ -1863,6 +1844,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 			if uploadErr != nil {
 				_ = rc.SetReadDeadline(time.Now())
+				if pipeBody != nil {
+					pipeBody.CloseWithError(uploadErr)
+				}
 			}
 			<-readerDone
 
