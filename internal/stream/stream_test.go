@@ -89,9 +89,12 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		},
 	}
 
-	// Trigger first stream, then immediately override with duplicate OFFSET frame
+	// Hold initial buffer above HighWater so first stream remains in-flight when overridden,
+	// then immediately override with duplicate OFFSET frame and release backpressure.
+	dc.SetBufferedAmount(2 * 1024 * 1024)
 	mgr.StartStream(context.Background(), dc, opts1)
 	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
 
 	// Wait for transfer to finish
 	require.Eventually(t, func() bool {
@@ -246,8 +249,8 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	dc := &mockDataChannel{}
 	mgr := NewManager()
 
-	var eofSentTime time.Time
-	var bufferClearedTime time.Time
+	var bufferCleared atomic.Bool
+	var completedAfterClear atomic.Bool
 
 	done := make(chan struct{})
 
@@ -264,11 +267,17 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 		ChunkSize:    64 * 1024,
 		PollInterval: 5 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
+			completedAfterClear.Store(bufferCleared.Load())
 			close(done)
 		},
 	}
 
 	mgr.StartStream(context.Background(), dc, opts)
+
+	// Wait until chunk send sets simulated bufferedAmount > 0
+	require.Eventually(t, func() bool {
+		return dc.BufferedAmount() > 0
+	}, 3*time.Second, 5*time.Millisecond)
 
 	// Wait 50ms while bufferedAmount is 500KB
 	time.Sleep(50 * time.Millisecond)
@@ -284,17 +293,16 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	dc.mu.Unlock()
 
 	// Set bufferedAmount to 0
-	bufferClearedTime = time.Now()
+	bufferCleared.Store(true)
 	dc.SetBufferedAmount(0)
 
 	select {
 	case <-done:
-		eofSentTime = time.Now()
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for stream completion after EOF flush")
 	}
 
-	assert.True(t, eofSentTime.After(bufferClearedTime) || eofSentTime.Equal(bufferClearedTime))
+	assert.True(t, completedAfterClear.Load())
 
 	dc.mu.Lock()
 	require.Contains(t, dc.sentTexts, "EOF")
