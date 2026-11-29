@@ -506,17 +506,17 @@ function getSessionToken() {
   if (activeBackend && activeBackend.includes('?')) {
     try {
       const bParams = new URLSearchParams(activeBackend.split('?')[1]);
-      const bTok = bParams.get('token') || bParams.get('s');
+      const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
       if (bTok) return bTok;
     } catch (e) {}
   }
-  let token = params.get('token') || params.get('s');
+  let token = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || '';
   if (!token) {
     const rawLocal = params.get('local') || '';
     if (rawLocal && rawLocal.includes('?')) {
       try {
         const localParams = new URLSearchParams(rawLocal.split('?')[1]);
-        token = localParams.get('token') || localParams.get('s');
+        token = localParams.get('token') || localParams.get('t') || localParams.get('s') || '';
       } catch (e) {}
     }
   }
@@ -557,8 +557,8 @@ function apiPath(path, customBackend) {
     if (rawBackend.includes('?')) {
       const bQuery = rawBackend.split('?')[1];
       const bParams = new URLSearchParams(bQuery);
-      if (bParams.get('token')) {
-        token = bParams.get('token');
+      if (bParams.get('token') || bParams.get('t')) {
+        token = bParams.get('token') || bParams.get('t');
         paramName = 'token';
       } else if (bParams.get('s')) {
         token = bParams.get('s');
@@ -568,8 +568,8 @@ function apiPath(path, customBackend) {
   }
 
   if (!token) {
-    if (params.get('token')) {
-      token = params.get('token');
+    if (params.get('token') || params.get('t') || window.GAZE_TOKEN) {
+      token = params.get('token') || params.get('t') || window.GAZE_TOKEN;
       paramName = 'token';
     } else if (params.get('s')) {
       token = params.get('s');
@@ -595,6 +595,12 @@ function apiPath(path, customBackend) {
       ? fullPath + '&' + paramName + '=' + encodeURIComponent(token)
       : fullPath + '?' + paramName + '=' + encodeURIComponent(token);
   }
+  const extraToken = params.get('token') || params.get('t') || window.GAZE_TOKEN || '';
+  if (paramName === 's' && extraToken && extraToken !== token && !fullPath.includes('token=')) {
+    const sep = fullPath.includes('?') ? '&' : '?';
+    fullPath = fullPath + sep + 'token=' + encodeURIComponent(extraToken);
+  }
+
   if (cleanBackend) {
     return cleanBackend + fullPath;
   }
@@ -2614,9 +2620,10 @@ async function bootstrap() {
   const params = new URLSearchParams(window.location.search);
   const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer');
   let localURL = params.get('local');
-  const sessionID = params.get('s');
+  const backendParam = params.get('backend') || params.get('b');
+  const sessionID = params.get('s') || getSessionToken();
 
-  if (!localURL && !sessionID) {
+  if (!localURL && !sessionID && !backendParam) {
     if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || /^(\d{1,3}\.){3}\d{1,3}$/.test(window.location.hostname)) {
       localURL = window.location.origin;
     }
@@ -2629,13 +2636,13 @@ async function bootstrap() {
   if (retryBtn) retryBtn.classList.remove('hidden');
 
   const tabHeader = document.getElementById('tab-header');
-  if (localURL || sessionID) {
+  if (localURL || sessionID || backendParam) {
     if (tabHeader) tabHeader.classList.add('hidden');
   } else {
     if (tabHeader) tabHeader.classList.remove('hidden');
   }
 
-  if (!localURL && !sessionID) {
+  if (!localURL && !sessionID && !backendParam) {
     setState('receive-home');
     setMode('ready', 'Gaze is ready');
     return;
@@ -3432,6 +3439,8 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
         try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
+        try { dc.removeEventListener('close', onCloseOrError); } catch (e) {}
+        try { dc.removeEventListener('error', onCloseOrError); } catch (e) {}
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3444,8 +3453,15 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
       resolve();
     };
 
+    const onCloseOrError = () => {
+      cleanup();
+      reject(new Error("Data channel is no longer open"));
+    };
+
     try {
       dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+      dc.addEventListener('close', onCloseOrError);
+      dc.addEventListener('error', onCloseOrError);
     } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
@@ -4672,6 +4688,7 @@ if (typeof module !== 'undefined' && module.exports) {
     VirtualLogViewer,
     startHTTPSSE,
     getBackendURL,
+    getSessionToken,
     apiPath,
     formatBytes,
     mimeLabel,
