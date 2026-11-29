@@ -158,7 +158,10 @@ func (c *p2pFileStreamController) Start(parentCtx context.Context, fn func(ctx c
 		defer close(done)
 		defer cancel()
 		if prevDone != nil {
-			<-prevDone
+			select {
+			case <-prevDone:
+			case <-time.After(5 * time.Second):
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -586,6 +589,10 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 		}
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	// Send META header
 	metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
 	if errSend := dc.SendText(metaHeader); errSend != nil {
@@ -622,7 +629,7 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 			return nil
 		}
 
-		ticker := time.NewTicker(20 * time.Millisecond)
+		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {
@@ -648,7 +655,7 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 		}
 	}
 
-	readBuf := make([]byte, 64*1024) // 64KB chunk size
+	readBuf := make([]byte, 32*1024) // 32KB chunk size (under 65,535-byte SCTP threshold)
 	totalSent := offset
 	start := time.Now()
 
