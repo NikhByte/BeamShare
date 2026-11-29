@@ -66,7 +66,9 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(filePath, fileData, 0644))
 
 	dc := &mockDataChannel{}
+	dc.SetBufferedAmount(1500 * 1024)
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	var completedCount int32
 	opts1 := StreamOptions{
@@ -92,6 +94,7 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 	// Trigger first stream, then immediately override with duplicate OFFSET frame
 	mgr.StartStream(context.Background(), dc, opts1)
 	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
 
 	// Wait for transfer to finish
 	require.Eventually(t, func() bool {
@@ -138,6 +141,7 @@ func TestStreamManager_ImmutableChunkAllocation(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	done := make(chan struct{})
 	opts := StreamOptions{
@@ -197,6 +201,7 @@ func TestStreamManager_PollingBackpressure(t *testing.T) {
 	dc.SetBufferedAmount(1500 * 1024)
 
 	mgr := NewManager()
+	defer mgr.Stop()
 	done := make(chan struct{})
 
 	opts := StreamOptions{
@@ -245,6 +250,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 
 	dc := &mockDataChannel{}
 	mgr := NewManager()
+	defer mgr.Stop()
 
 	var eofSentTime time.Time
 	var bufferClearedTime time.Time

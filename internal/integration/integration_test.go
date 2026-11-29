@@ -73,6 +73,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, "ok", uploadResp["status"])
+	defer os.Remove("received_source.dat")
 
 	// Download file
 	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+srv.Token(), nil)
@@ -989,4 +990,8 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for single-flight transfer completion")
 	}
+
+	require.Eventually(t, func() bool {
+		return !isStreaming.Load()
+	}, 2*time.Second, 10*time.Millisecond)
 }
