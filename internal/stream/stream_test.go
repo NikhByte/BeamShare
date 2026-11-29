@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,9 @@ type mockDataChannel struct {
 func (m *mockDataChannel) SendText(text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if strings.HasPrefix(text, "META:") {
+		m.sentChunks = nil
+	}
 	m.sentTexts = append(m.sentTexts, text)
 	return nil
 }
@@ -89,9 +93,13 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		},
 	}
 
+	// Hold backpressure across initial stream launch so it remains mid-flight when overridden
+	dc.SetBufferedAmount(2 * 1024 * 1024)
+
 	// Trigger first stream, then immediately override with duplicate OFFSET frame
 	mgr.StartStream(context.Background(), dc, opts1)
 	mgr.StartStream(context.Background(), dc, opts2)
+	dc.SetBufferedAmount(0)
 
 	// Wait for transfer to finish
 	require.Eventually(t, func() bool {

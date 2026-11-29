@@ -76,8 +76,9 @@ func WithPollInterval(d time.Duration) StreamOption {
 
 // StreamSender manages WebRTC file streaming lifecycle and state thread-safely.
 type StreamSender struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	mu         sync.Mutex
+	cancel     context.CancelFunc
+	workerDone chan struct{}
 }
 
 // NewStreamSender creates a new thread-safe StreamSender instance.
@@ -112,12 +113,25 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	if s.cancel != nil {
 		s.cancel()
 	}
+	prevDone := s.workerDone
 	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
 	s.cancel = cancel
+	s.workerDone = done
 	s.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		defer cancel()
+
+		if prevDone != nil {
+			<-prevDone
+		}
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
 
 		if dc == nil {
 			if options.OnError != nil {
@@ -176,6 +190,12 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 
 			n, readErr := file.Read(readBuf)
 			if n > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+
 				// Per-chunk buffer isolation: allocate independent chunk slice for every read
 				chunk := make([]byte, n)
 				copy(chunk, readBuf[:n])
