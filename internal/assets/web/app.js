@@ -570,48 +570,77 @@ function getBackendURL() {
       backend = 'https://beamshare.onrender.com';
     }
   }
-  if (backend.includes('?')) {
-    backend = backend.split('?')[0];
-  }
-  if (backend && backend.endsWith('/')) {
-    backend = backend.slice(0, -1);
+  if (backend) {
+    const qIdx = backend.indexOf('?');
+    if (qIdx !== -1) backend = backend.substring(0, qIdx);
+    const hIdx = backend.indexOf('#');
+    if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    if (backend.endsWith('/')) {
+      backend = backend.slice(0, -1);
+    }
   }
   return backend;
 }
 
-function getSessionToken() {
+function getSessionToken(customBackend) {
   const params = new URLSearchParams(window.location.search);
+  if (customBackend && customBackend.includes('?')) {
+    let raw = customBackend;
+    const hIdx = raw.indexOf('#');
+    if (hIdx !== -1) raw = raw.substring(0, hIdx);
+    const bParams = new URLSearchParams(raw.split('?')[1]);
+    const bTok = bParams.get('token') || bParams.get('t');
+    if (bTok) return bTok;
+  }
+
   let token = params.get('token') || params.get('t');
   if (token) return token;
 
-  let backend = params.get('backend') || params.get('b') || params.get('local') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-  if (backend && backend.includes('?')) {
-    const q = backend.split('?')[1];
-    const bParams = new URLSearchParams(q);
-    token = bParams.get('token') || bParams.get('t');
+  let backend = customBackend || params.get('backend') || params.get('b') || params.get('local') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  if (backend) {
+    const hIdx = backend.indexOf('#');
+    if (hIdx !== -1) backend = backend.substring(0, hIdx);
+    if (backend.includes('?')) {
+      const q = backend.split('?')[1];
+      const bParams = new URLSearchParams(q);
+      token = bParams.get('token') || bParams.get('t');
+    }
   }
   return token || '';
 }
 
-function apiPath(path) {
-  let backend = getBackendURL();
+function apiPath(path, customBackend) {
   const params = new URLSearchParams(window.location.search);
-  let s = params.get('s');
-  let token = getSessionToken();
+  let rawBackend = customBackend || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let backend = customBackend || getBackendURL();
+  let s = customBackend ? '' : (params.get('s') || '');
+  let token = getSessionToken(customBackend);
+
+  if (rawBackend) {
+    const hIdx = rawBackend.indexOf('#');
+    if (hIdx !== -1) rawBackend = rawBackend.substring(0, hIdx);
+    if (rawBackend.includes('?')) {
+      const bQuery = rawBackend.split('?')[1];
+      const bParams = new URLSearchParams(bQuery);
+      if (!s) s = bParams.get('s') || '';
+      if (!token) token = bParams.get('token') || bParams.get('t') || '';
+    }
+  }
+
+  if (!s) {
+    s = params.get('s') || '';
+  }
+
   let cleanBackend = backend;
-
-  let rawBackend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-  if (rawBackend && rawBackend.includes('?')) {
-    const bParams = new URLSearchParams(rawBackend.split('?')[1]);
-    if (!s) s = bParams.get('s') || '';
-    if (!token) token = bParams.get('token') || bParams.get('t') || '';
-  }
-
-  if (cleanBackend && cleanBackend.includes('?')) {
-    cleanBackend = cleanBackend.split('?')[0];
-  }
-  if (cleanBackend && cleanBackend.endsWith('/')) {
-    cleanBackend = cleanBackend.slice(0, -1);
+  if (cleanBackend) {
+    const hIdx = cleanBackend.indexOf('#');
+    if (hIdx !== -1) cleanBackend = cleanBackend.substring(0, hIdx);
+    if (cleanBackend.includes('?')) {
+      cleanBackend = cleanBackend.split('?')[0];
+    }
+    if (cleanBackend.endsWith('/')) {
+      cleanBackend = cleanBackend.slice(0, -1);
+    }
   }
 
   let fullPath = path;
@@ -2673,23 +2702,7 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      let localMetaURL;
-      try {
-        const u = new URL(localURL);
-        const tok = u.searchParams.get('token') || u.searchParams.get('t') || u.searchParams.get('s') || params.get('token') || params.get('t') || params.get('s');
-        u.pathname = '/api/meta';
-        if (tok && !u.searchParams.has('token') && !u.searchParams.has('s')) {
-          u.searchParams.set('token', tok);
-        }
-        localMetaURL = u.toString();
-      } catch (e) {
-        localMetaURL = localURL.includes('?') ? localURL.replace('?', '/api/meta?') : `${localURL.replace(/\/$/, '')}/api/meta`;
-        const tok = params.get('token') || params.get('t') || params.get('s');
-        if (tok && !localMetaURL.includes('token=') && !localMetaURL.includes('s=')) {
-          localMetaURL += (localMetaURL.includes('?') ? '&' : '?') + `token=${encodeURIComponent(tok)}`;
-        }
-      }
-      const res = await fetch(localMetaURL, { signal: controller.signal });
+      const res = await fetch(apiPath('/api/meta', localURL), { signal: controller.signal });
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2886,6 +2899,12 @@ async function startHTTPDownload() {
     const reader = res.body.getReader();
     let received = initialOffset;
     let encBuffer = new Uint8Array(0);
+    let decryptionKey = null;
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (e) {
+      console.warn("Failed to import decryption key", e);
+    }
 
     while (true) {
       const { done, value } = await reader.read();
@@ -3393,7 +3412,7 @@ async function startWebRTC() {
         }
       });
 
-      encBuffer = new Uint8Array(0);
+      let msgEncBuffer = new Uint8Array(0);
       let decryptChain = Promise.resolve();
 
       dc.onmessage = (e) => {
@@ -3431,17 +3450,17 @@ async function startWebRTC() {
             }
 
             const value = new Uint8Array(e.data);
-            let newBuffer = new Uint8Array(encBuffer.length + value.length);
-            newBuffer.set(encBuffer, 0);
-            newBuffer.set(value, encBuffer.length);
-            encBuffer = newBuffer;
+            let newBuffer = new Uint8Array(msgEncBuffer.length + value.length);
+            newBuffer.set(msgEncBuffer, 0);
+            newBuffer.set(value, msgEncBuffer.length);
+            msgEncBuffer = newBuffer;
 
-            while (encBuffer.length >= 4) {
-              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
+            while (msgEncBuffer.length >= 4) {
+              const dv = new DataView(msgEncBuffer.buffer, msgEncBuffer.byteOffset, msgEncBuffer.byteLength);
               const frameLen = dv.getUint32(0, false);
-              if (encBuffer.length >= 4 + frameLen) {
-                const frame = encBuffer.slice(4, 4 + frameLen);
-                encBuffer = encBuffer.slice(4 + frameLen);
+              if (msgEncBuffer.length >= 4 + frameLen) {
+                const frame = msgEncBuffer.slice(4, 4 + frameLen);
+                msgEncBuffer = msgEncBuffer.slice(4 + frameLen);
 
                 const nonce = new Uint8Array(frame.subarray(0, 12));
                 const ciphertext = new Uint8Array(frame.subarray(12));
@@ -3573,11 +3592,10 @@ async function startWebRTC() {
  * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
+function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
   return new Promise((resolve, reject) => {
-    if (!dc) return resolve();
-    if (dc.readyState !== 'open') {
-      return reject(new Error("Data channel is no longer open"));
+    if (!dc || dc.readyState !== 'open') {
+      return reject(new Error("Data channel is closed or closing"));
     }
 
     try {
@@ -3615,9 +3633,9 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 25) {
     }
 
     intervalId = setInterval(() => {
-      if (dc.readyState !== 'open') {
+      if (!dc || dc.readyState !== 'open') {
         cleanup();
-        reject(new Error("Data channel is no longer open"));
+        reject(new Error("Data channel is closed or closing"));
         return;
       }
       if (dc.bufferedAmount <= targetThreshold) {
@@ -4396,8 +4414,8 @@ if (typeof window !== 'undefined') {
 }
 
 // ── Client-side QR Code Generator ─────────────────────────────────────────────
-const GF256_EXP = new Uint8Array(512);
-const GF256_LOG = new Uint8Array(256);
+var GF256_EXP = typeof GF256_EXP !== 'undefined' ? GF256_EXP : new Uint8Array(512);
+var GF256_LOG = typeof GF256_LOG !== 'undefined' ? GF256_LOG : new Uint8Array(256);
 (function initGF256() {
   let x = 1;
   for (let i = 0; i < 255; i++) {
@@ -4827,9 +4845,7 @@ if (typeof module !== 'undefined' && module.exports) {
     waitForInitialICECandidate,
     uploadFileP2P,
     sendWebRTCFile,
-    generateQRCodeSVG,
-    generateQRCodeDataURL,
-    generateClientQRCodeDataURL,
+
     SequentialChunkQueue,
     WebRTCStreamDecrypter,
     decompressOffer,
