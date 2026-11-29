@@ -522,25 +522,55 @@ function getBackendURL() {
 }
 
 function apiPath(path, customBackend) {
-  let backend = customBackend || getBackendURL();
-  if (backend) {
-    const qIdx = backend.indexOf('?');
-    if (qIdx !== -1) backend = backend.substring(0, qIdx);
-    const hIdx = backend.indexOf('#');
-    if (hIdx !== -1) backend = backend.substring(0, hIdx);
-    if (backend.endsWith('/')) backend = backend.slice(0, -1);
-  }
   const params = new URLSearchParams(window.location.search);
-  const token = params.get('token');
-  const s = params.get('s');
-  let fullPath = path;
-  if (token) {
-    fullPath = path.includes('?') ? path + '&token=' + encodeURIComponent(token) : path + '?token=' + encodeURIComponent(token);
-  } else if (s) {
-    fullPath = path.includes('?') ? path + '&s=' + encodeURIComponent(s) : path + '?s=' + encodeURIComponent(s);
+  let rawBackend = customBackend || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
+  let backend = customBackend || getBackendURL();
+  let token = null;
+  let paramName = 's';
+
+  if (rawBackend) {
+    const hIdx = rawBackend.indexOf('#');
+    if (hIdx !== -1) rawBackend = rawBackend.substring(0, hIdx);
+    if (rawBackend.includes('?')) {
+      const bQuery = rawBackend.split('?')[1];
+      const bParams = new URLSearchParams(bQuery);
+      if (bParams.get('s')) {
+        token = bParams.get('s');
+        paramName = 's';
+      } else if (bParams.get('token')) {
+        token = bParams.get('token');
+        paramName = 'token';
+      }
+    }
   }
-  if (backend) {
-    return backend + fullPath;
+
+  if (!token) {
+    if (params.get('s')) {
+      token = params.get('s');
+      paramName = 's';
+    } else if (params.get('token')) {
+      token = params.get('token');
+      paramName = 'token';
+    }
+  }
+
+  let cleanBackend = backend;
+  if (cleanBackend) {
+    const hIdx = cleanBackend.indexOf('#');
+    if (hIdx !== -1) cleanBackend = cleanBackend.substring(0, hIdx);
+    if (cleanBackend.includes('?')) {
+      cleanBackend = cleanBackend.split('?')[0];
+    }
+    if (cleanBackend.endsWith('/')) {
+      cleanBackend = cleanBackend.slice(0, -1);
+    }
+  }
+  let fullPath = path;
+  if (token && !fullPath.includes('s=') && !fullPath.includes('token=')) {
+    fullPath = path.includes('?') ? path + '&' + paramName + '=' + encodeURIComponent(token) : path + '?' + paramName + '=' + encodeURIComponent(token);
+  }
+  if (cleanBackend) {
+    return cleanBackend + fullPath;
   }
   return fullPath;
 }
@@ -566,7 +596,6 @@ function apiPath(path, customBackend) {
 
 // ── Local QR Code Generator & Renderer ─────────────────────────────────────
 "use strict";
-// var qrcodegen;
 (function (qrcodegen) {
  class QrCode {
  constructor(
@@ -1271,65 +1300,6 @@ const CIRCUMFERENCE   = 2 * Math.PI * 42; // SVG progress ring
 
 // ── State ──────────────────────────────────────────────────────────────────────
 let currentFile      = null;
-
-/**
- * Waits for a WebRTC DataChannel's bufferedAmount to drop to or below targetThreshold.
- * Combines bufferedamountlow listener, post-registration level check, and 250ms timeout fallback.
- *
- * @param {RTCDataChannel} dc
- * @param {number} targetThreshold - Target bufferedAmount in bytes
- * @param {number} timeoutMs - Timeout fallback in milliseconds (default: 250)
- * @returns {Promise<void>}
- */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, timeoutMs = 250) {
-  if (!dc) return Promise.resolve();
-  try {
-    dc.bufferedAmountLowThreshold = targetThreshold;
-  } catch (e) {}
-
-  if (dc.bufferedAmount <= targetThreshold) {
-    return Promise.resolve();
-  }
-
-  return new Promise((resolve) => {
-    let timer = null;
-    let resolved = false;
-
-    const cleanupAndResolve = () => {
-      if (resolved) return;
-      resolved = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      try {
-        dc.removeEventListener('bufferedamountlow', listener);
-      } catch (e) {}
-      resolve();
-    };
-
-    const listener = () => {
-      cleanupAndResolve();
-    };
-
-    try {
-      dc.addEventListener('bufferedamountlow', listener);
-    } catch (e) {
-      cleanupAndResolve();
-      return;
-    }
-
-    // Immediate post-registration check in case threshold was crossed during callback setup
-    if (dc.bufferedAmount <= targetThreshold) {
-      cleanupAndResolve();
-      return;
-    }
-
-    timer = setTimeout(() => {
-      cleanupAndResolve();
-    }, timeoutMs);
-  });
-}
 let transferMode     = 'http';   // 'webrtc' | 'http'
 let startTime        = 0;
 let receivedBytes    = 0;
@@ -2750,6 +2720,15 @@ async function parseDecryptionKeyFromHash(hash) {
 async function startHTTPDownload() {
   if (!currentFile) return;
 
+  let decryptionKey = null;
+  if (typeof window !== 'undefined' && window.location && window.location.hash) {
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (err) {
+      console.warn("Failed to parse decryption key from hash:", err);
+    }
+  }
+
   const proceed = await checkRamWarning(currentFile.size);
   if (!proceed) {
     return;
@@ -3535,7 +3514,9 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
       return reject(new Error("Data channel is closed or closing"));
     }
 
-    dc.bufferedAmountLowThreshold = targetThreshold;
+    try {
+      dc.bufferedAmountLowThreshold = targetThreshold;
+    } catch (e) {}
 
     if (dc.bufferedAmount <= targetThreshold) {
       return resolve();
@@ -3545,7 +3526,7 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
 
     const cleanup = () => {
       if (dc && typeof dc.removeEventListener === 'function') {
-        dc.removeEventListener('bufferedamountlow', onBufferedAmountLow);
+        try { dc.removeEventListener('bufferedamountlow', onBufferedAmountLow); } catch (e) {}
       }
       if (intervalId !== null) {
         clearInterval(intervalId);
@@ -3558,16 +3539,15 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
       resolve();
     };
 
-    // Attach bufferedamountlow listener
-    dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    try {
+      dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+    } catch (e) {}
 
-    // Immediately re-evaluate bufferedAmount after attaching listener
     if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
       return resolve();
     }
 
-    // Polling fallback to check for buffer drain or closed channel
     intervalId = setInterval(() => {
       if (!dc || dc.readyState !== 'open') {
         cleanup();
