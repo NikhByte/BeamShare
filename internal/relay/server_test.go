@@ -232,7 +232,7 @@ func TestServer_SessionEnumerationRateLimited(t *testing.T) {
 }
 
 func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.T) {
-	srv := NewServerWithConfig(100*time.Millisecond, 20*time.Millisecond)
+	srv := NewServerWithConfig(400*time.Millisecond, 50*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
@@ -493,17 +493,21 @@ func TestServer_ReassignUploadPipesClosesPreviousPipes(t *testing.T) {
 }
 
 func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
-	srv := NewServerWithConfig(100*time.Millisecond, 20*time.Millisecond)
+	srv := NewServerWithConfig(250*time.Millisecond, 20*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
+
+	httpClient := newTestHTTPClient()
+	defer httpClient.CloseIdleConnections()
 
 	sess := srv.createSession()
 	sessID := sess.ID
 
 	// Create a pipe for streaming multipart body in background upload
 	pr, pw := io.Pipe()
+	defer pw.Close()
 	mw := multipart.NewWriter(pw)
 
 	uploadErrCh := make(chan error, 1)
@@ -515,7 +519,7 @@ func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
 			return
 		}
 		req.Header.Set("Content-Type", mw.FormDataContentType())
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			uploadErrCh <- err
 			return
@@ -561,7 +565,7 @@ func TestServer_UploadPipeCleanupOnSessionExpiration(t *testing.T) {
 			pullErrCh <- err
 			return
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			pullErrCh <- err
 			return

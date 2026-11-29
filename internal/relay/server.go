@@ -1330,7 +1330,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			_, uploadErr = io.Copy(pw, part)
 			if uploadErr != nil {
 				pw.CloseWithError(uploadErr)
+				rc := http.NewResponseController(w)
+				_ = rc.SetReadDeadline(time.Now())
+				w.Header().Set("Connection", "close")
 				http.Error(w, fmt.Sprintf("upload failed: %v", uploadErr), http.StatusInternalServerError)
+				_ = rc.Flush()
 				return
 			}
 			pw.Close()
