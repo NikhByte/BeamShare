@@ -1123,23 +1123,22 @@ func downloadFile(code string, keyOverride ...string) error {
 	if backend == "" {
 		backend = u.Scheme + "://" + u.Host
 	}
-	var backendToken string
-	var backendSession string
+	var backendToken, backendS string
 	if idx := strings.Index(backend, "?"); idx != -1 {
 		if bVals, err := url.ParseQuery(backend[idx+1:]); err == nil {
 			backendToken = bVals.Get("token")
 			if backendToken == "" {
 				backendToken = bVals.Get("t")
 			}
-			backendSession = bVals.Get("s")
+			backendS = bVals.Get("s")
 		}
 		backend = backend[:idx]
 	}
 	backend = strings.TrimRight(backend, "/")
 
 	s := u.Query().Get("s")
-	if s == "" && backendSession != "" {
-		s = backendSession
+	if s == "" && backendS != "" {
+		s = backendS
 	}
 	tok := u.Query().Get("token")
 	if tok == "" {
@@ -1147,6 +1146,10 @@ func downloadFile(code string, keyOverride ...string) error {
 	}
 	if tok == "" && backendToken != "" {
 		tok = backendToken
+	}
+	bearerToken := tok
+	if bearerToken == "" {
+		bearerToken = s
 	}
 	k := extractKeyFromURL(u)
 	if k == "" {
@@ -1188,9 +1191,16 @@ func downloadFile(code string, keyOverride ...string) error {
 	authQuery := buildAuthQuery()
 
 	metaURL := backend + "/api/meta" + authQuery
+	reqMeta, err := http.NewRequest(http.MethodGet, metaURL, nil)
+	if err != nil {
+		return fmt.Errorf("create meta request: %w", err)
+	}
+	if bearerToken != "" {
+		reqMeta.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
 
 	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
-	respMeta, err := http.Get(metaURL)
+	respMeta, err := http.DefaultClient.Do(reqMeta)
 	if err != nil {
 		return fmt.Errorf("failed to fetch metadata: %w", err)
 	}
@@ -1207,9 +1217,16 @@ func downloadFile(code string, keyOverride ...string) error {
 	ui.PrintFileMeta(meta.Name, meta.Size)
 
 	downloadURL := backend + "/api/download" + authQuery
+	reqDL, err := http.NewRequest(http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return fmt.Errorf("create download request: %w", err)
+	}
+	if bearerToken != "" {
+		reqDL.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
 
 	fmt.Printf("  %s\n", dimStr("Starting download..."))
-	respDL, err := http.Get(downloadURL)
+	respDL, err := http.DefaultClient.Do(reqDL)
 	if err != nil {
 		return fmt.Errorf("failed to start download: %w", err)
 	}

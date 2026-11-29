@@ -1,25 +1,5 @@
-function getSessionToken() {
-  const params = new URLSearchParams(window.location.search);
-  let token = params.get('token');
-  if (!token) {
-    const backend = params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL || '';
-    if (backend && (backend.includes('token=') || backend.includes('s='))) {
-      try {
-        const u = new URL(backend);
-        token = u.searchParams.get('token') || u.searchParams.get('s');
-      } catch (e) {}
-    }
-  }
-  if (!token) {
-    const local = params.get('local');
-    if (local && (local.includes('token=') || local.includes('s='))) {
-      try {
-        const u = new URL(local);
-        token = u.searchParams.get('token') || u.searchParams.get('s');
-      } catch (e) {}
-    }
-  }
-  return token || '';
+function getToken() {
+  return getSessionToken();
 }
 
 // ── Client-side QR Code Generator Engine (Zero Network Dependencies) ──────
@@ -529,7 +509,8 @@ function getSessionToken() {
   const activeBackend = window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || '';
   if (activeBackend && activeBackend.includes('?')) {
     try {
-      const bParams = new URLSearchParams(activeBackend.split('?')[1]);
+      const cleanBackend = activeBackend.split('#')[0];
+      const bParams = new URLSearchParams(cleanBackend.split('?')[1]);
       const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
       if (bTok) return bTok;
     } catch (e) {}
@@ -539,7 +520,8 @@ function getSessionToken() {
     const rawLocal = params.get('local') || '';
     if (rawLocal && rawLocal.includes('?')) {
       try {
-        const localParams = new URLSearchParams(rawLocal.split('?')[1]);
+        const cleanLocal = rawLocal.split('#')[0];
+        const localParams = new URLSearchParams(cleanLocal.split('?')[1]);
         token = localParams.get('token') || localParams.get('t') || localParams.get('s') || '';
       } catch (e) {}
     }
@@ -2232,7 +2214,7 @@ async function getSWPipe(fileMeta) {
       return null;
     }
 
-    const swUrl = `/sw-download-pipe/${Math.random().toString(36).substring(2)}`;
+    const swUrl = apiPath(`/sw-download-pipe/${Math.random().toString(36).substring(2)}`);
     const channel = new MessageChannel();
     const port = channel.port1;
 
@@ -2788,7 +2770,7 @@ async function startHTTPDownload() {
   totalBytes    = currentFile.size;
 
   // Try to use FileSystem API for streaming to disk if supported
-  const useDiskStream = typeof window.showSaveFilePicker === 'function';
+  const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
   const opfsSupported = !!(navigator.storage && navigator.storage.getDirectory);
   const swSupported = 'serviceWorker' in navigator;
   useIndexedDB = !useDiskStream && !opfsSupported && !swSupported;
@@ -3191,7 +3173,7 @@ async function startWebRTC() {
     };
   } else {
     // ── Direct-to-Disk File transfer over WebRTC data channel ──────────────────
-    const useDiskStream = typeof window.showSaveFilePicker === 'function';
+    const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
     const opfsSupported = !!(navigator.storage && navigator.storage.getDirectory);
     const swSupported = 'serviceWorker' in navigator;
     useIndexedDB = !useDiskStream && !opfsSupported && !swSupported;
@@ -3436,8 +3418,11 @@ async function startWebRTC() {
  */
 function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
   return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState !== 'open') {
+    if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
       return reject(new Error("Data channel is closed or closing"));
+    }
+    if (dc.readyState !== 'open') {
+      return reject(new Error("Data channel is no longer open"));
     }
 
     try {
@@ -3469,14 +3454,16 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
 
     const onCloseOrError = () => {
       cleanup();
-      reject(new Error("Data channel is no longer open"));
+      reject(new Error("Data channel is closed or closing"));
     };
 
-    try {
-      dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
-      dc.addEventListener('close', onCloseOrError);
-      dc.addEventListener('error', onCloseOrError);
-    } catch (e) {}
+    if (dc && typeof dc.addEventListener === 'function') {
+      try {
+        dc.addEventListener('bufferedamountlow', onBufferedAmountLow);
+        dc.addEventListener('close', onCloseOrError);
+        dc.addEventListener('error', onCloseOrError);
+      } catch (e) {}
+    }
 
     if (dc.bufferedAmount <= targetThreshold) {
       cleanup();
@@ -3484,9 +3471,14 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, pollMs = 250) {
     }
 
     intervalId = setInterval(() => {
-      if (!dc || dc.readyState !== 'open') {
+      if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
         cleanup();
         reject(new Error("Data channel is closed or closing"));
+        return;
+      }
+      if (dc.readyState !== 'open') {
+        cleanup();
+        reject(new Error("Data channel is no longer open"));
         return;
       }
       if (dc.bufferedAmount <= targetThreshold) {
@@ -3632,14 +3624,18 @@ function renderFileCard(meta) {
 
 function triggerSave(blob, name) {
   const url = URL.createObjectURL(blob);
-  const a   = Object.assign(document.createElement('a'), { href: url, download: name });
+  triggerSaveURL(url, name);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function triggerSaveURL(url, name) {
+  const a = Object.assign(document.createElement('a'), { href: url, download: name, target: '_blank', rel: 'noopener' });
   document.body.appendChild(a);
   a.click();
   setTimeout(() => {
     if (a.parentNode) {
       a.parentNode.removeChild(a);
     }
-    URL.revokeObjectURL(url);
   }, 5000);
 }
 
@@ -3649,7 +3645,9 @@ function appendTerminalText(text) {
 }
 
 function showDone(name, size, mode) {
-  localStorage.removeItem('beam_resume');
+  if (typeof localStorage !== 'undefined') {
+    try { localStorage.removeItem('beam_resume'); } catch (_) {}
+  }
   document.getElementById('done-sub').textContent = `${name} · ${formatBytes(size)}`;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
   const speed   = formatBytes(size / (elapsed || 1)) + '/s';
@@ -4140,7 +4138,7 @@ async function receiveFileFromHTTP(backend, filename) {
   const url = `${backend}/relay/pull?session=${senderSessionID}`;
   
   try {
-    const useDiskStream = typeof window.showSaveFilePicker === 'function';
+    const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
     let writableStream = null;
     let fileHandle = null;
     
@@ -4687,8 +4685,8 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     init,
-    waitForBufferedAmountLow,
     waitForDataChannelBuffer,
+    waitForBufferedAmountLow,
     waitForInitialICECandidate,
     uploadFileP2P,
     sendWebRTCFile,
@@ -4703,6 +4701,7 @@ if (typeof module !== 'undefined' && module.exports) {
     startHTTPSSE,
     getBackendURL,
     getSessionToken,
+    getToken,
     apiPath,
     formatBytes,
     mimeLabel,
@@ -4721,7 +4720,6 @@ if (typeof module !== 'undefined' && module.exports) {
     extractKeyFragment,
     parseDecryptionKeyFromHash,
     parseSessionInput,
-    getIceServers,
-    init
+    getIceServers
   };
 }
