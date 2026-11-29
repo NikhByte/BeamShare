@@ -80,6 +80,12 @@ func (m *mockDataChannel) OnBufferedAmountLow(f func()) {
 	m.mu.Unlock()
 }
 
+func (m *mockDataChannel) hasBufferedLowHandler() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.onBufferedLowHandler != nil
+}
+
 func (m *mockDataChannel) getSentText() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -398,4 +404,45 @@ func TestFlush_CompletionAndTicker(t *testing.T) {
 			t.Fatalf("Flush failed to unblock on context cancellation")
 		}
 	})
+}
+
+// TestWaitBufferedAmountAndFlush_ListenerCleanup verifies OnBufferedAmountLow is cleared on return or cancellation.
+func TestWaitBufferedAmountAndFlush_ListenerCleanup(t *testing.T) {
+	dc := newMockDataChannel()
+	dc.setBufferedAmount(2 * HighWaterMark)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- WaitBufferedAmountWithInterval(ctx, dc, LowWaterMark, 10*time.Millisecond)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	dc.setBufferedAmount(LowWaterMark)
+
+	if err := <-done; err != nil {
+		t.Fatalf("WaitBufferedAmountWithInterval returned unexpected error: %v", err)
+	}
+	if dc.hasBufferedLowHandler() {
+		t.Errorf("expected OnBufferedAmountLow handler to be cleared after WaitBufferedAmountWithInterval returned")
+	}
+
+	dc.setBufferedAmount(512)
+	cancelCtx, cancelFlush := context.WithCancel(context.Background())
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- FlushWithInterval(cancelCtx, dc, 10*time.Millisecond)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancelFlush()
+
+	if err := <-flushDone; err != context.Canceled {
+		t.Fatalf("expected context.Canceled from FlushWithInterval, got %v", err)
+	}
+	if dc.hasBufferedLowHandler() {
+		t.Errorf("expected OnBufferedAmountLow handler to be cleared after FlushWithInterval cancellation")
+	}
 }

@@ -123,9 +123,7 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	if s.cond == nil {
 		s.cond = sync.NewCond(&s.mu)
 	}
-	if s.cancel != nil {
-		s.cancel()
-	}
+	prevCancel := s.cancel
 	prevDone := s.activeDone
 	done := make(chan struct{})
 	s.activeDone = done
@@ -133,6 +131,10 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	s.cancel = cancel
 	s.activeWorkers++
 	s.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
 
 	go func(waitPrev <-chan struct{}, doneCh chan struct{}) {
 		defer func() {
@@ -296,6 +298,7 @@ func WaitBufferedAmountWithInterval(ctx context.Context, dc DataChannel, targetT
 		default:
 		}
 	})
+	defer dc.OnBufferedAmountLow(nil)
 
 	if dc.BufferedAmount() <= targetThreshold {
 		return nil
@@ -361,6 +364,7 @@ func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.D
 		default:
 		}
 	})
+	defer dc.OnBufferedAmountLow(nil)
 
 	if dc.BufferedAmount() == 0 {
 		return sendEOF()

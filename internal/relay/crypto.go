@@ -185,7 +185,7 @@ func (dr *DecryptingReader) Read(p []byte) (int, error) {
 	}
 	length := binary.BigEndian.Uint32(dr.header[:])
 	nonceSize := dr.gcm.NonceSize()
-	if int(length) < nonceSize {
+	if length < uint32(nonceSize) {
 		return 0, io.ErrUnexpectedEOF
 	}
 	if length > MaxFrameSize {
