@@ -64,7 +64,15 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	})
 
 	rxDCChan := make(chan *webrtc.DataChannel, 1)
+	receiverOpen := make(chan struct{})
+	var rxOpenOnce sync.Once
 	receiverPC.OnDataChannel(func(dc *webrtc.DataChannel) {
+		dc.OnOpen(func() {
+			rxOpenOnce.Do(func() { close(receiverOpen) })
+		})
+		if dc.ReadyState() == webrtc.DataChannelStateOpen {
+			rxOpenOnce.Do(func() { close(receiverOpen) })
+		}
 		rxDCChan <- dc
 	})
 
@@ -73,6 +81,12 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 		Ordered: &ordered,
 	})
 	require.NoError(t, err)
+
+	senderOpen := make(chan struct{})
+	var txOpenOnce sync.Once
+	senderDC.OnOpen(func() {
+		txOpenOnce.Do(func() { close(senderOpen) })
+	})
 
 	offer, err := senderPC.CreateOffer(nil)
 	require.NoError(t, err)
@@ -106,16 +120,6 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for receiver DataChannel")
 	}
-
-	senderOpen := make(chan struct{})
-	senderDC.OnOpen(func() {
-		close(senderOpen)
-	})
-
-	receiverOpen := make(chan struct{})
-	receiverDC.OnOpen(func() {
-		close(receiverOpen)
-	})
 
 	select {
 	case <-senderOpen:
@@ -308,7 +312,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	tempDir := t.TempDir()
 	testFile := filepath.Join(tempDir, "large_test.bin")
-	fileData := make([]byte, 500*1024) // 500KB test data
+	fileData := make([]byte, 2*1024*1024) // 2MB test data
 	for i := range fileData {
 		fileData[i] = byte(i % 256)
 	}

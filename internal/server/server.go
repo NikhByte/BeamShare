@@ -138,13 +138,18 @@ func New(filePath string, bufferSize int) (*Server, error) {
 	return s, nil
 }
 
-// ServeHTTP wraps the ServeMux with session token authentication on API endpoints and local-origin CORS validation.
+// ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints, and local-origin CORS validation.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
 		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
 		return
 	}
 	CorsMiddleware(s.mux).ServeHTTP(w, r)
+}
+
+// Handler returns the HTTP handler wrapped with session token authentication middleware.
+func (s *Server) Handler() http.Handler {
+	return s
 }
 
 // WriteLive broadcasts new input to all connected SSE clients.
@@ -190,9 +195,9 @@ func (s *Server) GetLiveBacklog() []byte {
 // Mux returns the underlying ServeMux.
 func (s *Server) Mux() *http.ServeMux { return s.mux }
 
-// Handler returns the HTTP handler wrapped with authentication and CORS middleware.
-func (s *Server) Handler() http.Handler {
-	return s
+// BaseURL returns the http://lan-ip:port URL without query parameters.
+func (s *Server) BaseURL() string {
+	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
 }
 
 // SessionToken returns the active session token.
@@ -202,7 +207,7 @@ func (s *Server) SessionToken() string {
 	return s.sessionToken
 }
 
-// Token returns the session token for this server instance (alias for SessionToken).
+// Token returns the cryptographic session token generated for this server session.
 func (s *Server) Token() string {
 	return s.SessionToken()
 }
