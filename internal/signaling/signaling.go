@@ -23,6 +23,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -160,20 +161,26 @@ func (s *Session) CreateOffer(ctx context.Context) (compressedOffer string, err 
 // CompressedOffer returns the zlib+base64 encoded SDP, ready for embedding in a QR.
 func (s *Session) CompressedOffer() string { return s.offerSDP }
 
+func isAllowedLocalOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" || strings.HasSuffix(strings.ToLower(host), ".local") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+	}
+	return false
+}
+
 // SetToken sets the ephemeral session token required for signaling route authentication.
 func (s *Session) SetToken(token string) {
 	s.mu.Lock()
 	s.token = token
 	s.mu.Unlock()
-}
-
-func isLoopback(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Session) validateToken(r *http.Request) bool {
@@ -204,37 +211,31 @@ func (s *Session) validateToken(r *http.Request) bool {
 	}
 
 	for _, reqToken := range candidates {
-		if reqToken != "" && subtle.ConstantTimeCompare([]byte(reqToken), []byte(tok)) == 1 {
+		if len(reqToken) == len(tok) && subtle.ConstantTimeCompare([]byte(reqToken), []byte(tok)) == 1 {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Session) checkCORSAndPNA(w http.ResponseWriter, r *http.Request, allowedMethods string) bool {
-	isValid := s.validateToken(r)
-	isLoop := isLoopback(r)
-
-	if r.Method == http.MethodOptions {
-		if isValid || isLoop {
-			if origin := r.Header.Get("Origin"); origin != "" {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
-			}
-			w.Header().Set("Access-Control-Allow-Methods", allowedMethods)
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
-			w.Header().Set("Access-Control-Allow-Private-Network", "true")
-		}
-		w.WriteHeader(http.StatusNoContent)
+func (s *Session) handleSignalCORS(w http.ResponseWriter, r *http.Request, allowedMethods string) bool {
+	if !s.validateToken(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return true
 	}
 
-	if isValid || isLoop {
-		if origin := r.Header.Get("Origin"); origin != "" {
+	if w.Header().Get("Access-Control-Allow-Origin") == "" {
+		if origin := r.Header.Get("Origin"); origin != "" && isAllowedLocalOrigin(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 		}
-		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+	}
+
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Methods", allowedMethods)
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
+		w.WriteHeader(http.StatusNoContent)
+		return true
 	}
 
 	return false
@@ -247,11 +248,7 @@ func (s *Session) checkCORSAndPNA(w http.ResponseWriter, r *http.Request, allowe
 func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 	// Offer endpoint — receiver fetches this after scanning the QR.
 	mux.HandleFunc("/api/signal/offer", func(w http.ResponseWriter, r *http.Request) {
-		if s.checkCORSAndPNA(w, r, "GET, OPTIONS") {
-			return
-		}
-		if !s.validateToken(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if s.handleSignalCORS(w, r, "GET, OPTIONS") {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -265,11 +262,7 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 
 	// Answer endpoint — receiver POSTs its SDP answer here.
 	mux.HandleFunc("/api/signal/answer", func(w http.ResponseWriter, r *http.Request) {
-		if s.checkCORSAndPNA(w, r, "POST, OPTIONS") {
-			return
-		}
-		if !s.validateToken(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if s.handleSignalCORS(w, r, "POST, OPTIONS") {
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -299,11 +292,7 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 
 	// ICE candidates endpoint — receiver polls this to add remote candidates.
 	mux.HandleFunc("/api/signal/candidates", func(w http.ResponseWriter, r *http.Request) {
-		if s.checkCORSAndPNA(w, r, "GET, OPTIONS") {
-			return
-		}
-		if !s.validateToken(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if s.handleSignalCORS(w, r, "GET, OPTIONS") {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

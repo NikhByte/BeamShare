@@ -73,6 +73,7 @@ func TestUploadDownloadLargeFile(t *testing.T) {
 		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+token, bodyReader)
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", writer.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
@@ -135,6 +136,7 @@ func TestUploadInterruptedFile(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), bodyReader)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
 	req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 	resp, err := http.DefaultClient.Do(req)
@@ -207,6 +209,7 @@ func TestUploadPathTraversalAndPermissions(t *testing.T) {
 			req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), bodyReader)
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", writer.FormDataContentType())
+			req.Header.Set("Authorization", "Bearer "+srv.Token())
 			req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 			resp, err := http.DefaultClient.Do(req)
@@ -309,6 +312,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=0-9")
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
@@ -328,6 +332,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=20-")
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
@@ -348,6 +353,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=-10")
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
@@ -367,6 +373,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=5000-6000")
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
 		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
@@ -478,14 +485,14 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 			}
 			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path+delim+"token="+token, nil)
 			require.NoError(t, err)
-			req.Header.Set("Origin", "http://example.com")
+			req.Header.Set("Origin", "http://localhost:3000")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.Equal(t, http.StatusNoContent, resp.StatusCode)
-			assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 		})
@@ -503,7 +510,7 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 				req, err = http.NewRequest(ep.method, ts.URL+ep.path, nil)
 				require.NoError(t, err)
 			}
-			req.Header.Set("Origin", "http://example.com")
+			req.Header.Set("Origin", "http://localhost:3000")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
@@ -533,14 +540,14 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 				req, err = http.NewRequest(ep.method, reqURL, nil)
 				require.NoError(t, err)
 			}
-			req.Header.Set("Origin", "http://example.com")
+			req.Header.Set("Origin", "http://localhost:3000")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
-			assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
@@ -559,14 +566,14 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 				require.NoError(t, err)
 			}
 			req.Header.Set("Authorization", "Bearer "+srv.Token())
-			req.Header.Set("Origin", "http://example.com")
+			req.Header.Set("Origin", "http://localhost:3000")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
-			assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
@@ -585,14 +592,14 @@ func TestSessionTokenAuthAndHeaderHardening(t *testing.T) {
 				require.NoError(t, err)
 			}
 			req.Header.Set("X-Beam-Token", srv.Token())
-			req.Header.Set("Origin", "http://example.com")
+			req.Header.Set("Origin", "http://localhost:3000")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
-			assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.NotEqual(t, "true", resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
@@ -697,18 +704,18 @@ func TestSessionTokenAuthAndCORS(t *testing.T) {
 		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 	})
 
-	// 3. Authenticated via ?s= query parameter
+	// 3. Authenticated via ?s= query parameter with valid local origin
 	t.Run("Authenticated GET /api/meta with ?s=", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?s="+token, nil)
 		require.NoError(t, err)
-		req.Header.Set("Origin", "https://trusted-client.com")
+		req.Header.Set("Origin", "http://localhost:3000")
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
-		assert.Equal(t, "https://trusted-client.com", resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 	})
 
@@ -1205,14 +1212,14 @@ func TestCORSAndPNA_PreflightAndOriginValidation(t *testing.T) {
 	t.Run("Preflight OPTIONS with token -> 204 No Content with hardened CORS headers", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/meta?token="+token, nil)
 		require.NoError(t, err)
-		req.Header.Set("Origin", "https://beam-share.vercel.app")
+		req.Header.Set("Origin", "http://localhost:3000")
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusNoContent, resp.StatusCode)
-		assert.Equal(t, "https://beam-share.vercel.app", resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 	})
 }
@@ -1316,7 +1323,7 @@ func TestConcurrentMetaDownloadUpdateSharedFile(t *testing.T) {
 	srv, err := New(filePath1, 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
 	token := srv.Token()
@@ -1475,14 +1482,14 @@ func TestSessionTokenAuthentication_BearerAndTokenParam(t *testing.T) {
 	t.Run("Origin Reflection without Wildcard", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+srv.AuthToken(), nil)
 		require.NoError(t, err)
-		req.Header.Set("Origin", "http://example.com")
+		req.Header.Set("Origin", "http://localhost:3000")
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
-		assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 		assert.Equal(t, "Origin", resp.Header.Get("Vary"))
 	})
 }
@@ -1686,7 +1693,7 @@ func TestConcurrentMetaAndDownloadDuringUpload(t *testing.T) {
 	srv, err := New(filePath, 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
 	token := srv.Token()
@@ -1754,6 +1761,58 @@ func TestConcurrentMetaAndDownloadDuringUpload(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	close(stop)
 	wg.Wait()
+}
+
+func TestCORSOriginValidation(t *testing.T) {
+	srv, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	validOrigins := []string{
+		"http://localhost:3000",
+		"http://127.0.0.1:8080",
+		"http://192.168.1.50:8080",
+		"http://10.0.0.5:3000",
+		"http://beam.local:8080",
+	}
+
+	for _, origin := range validOrigins {
+		t.Run("ValidOrigin_"+origin, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+srv.Token(), nil)
+			require.NoError(t, err)
+			req.Header.Set("Origin", origin)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, origin, resp.Header.Get("Access-Control-Allow-Origin"))
+		})
+	}
+
+	invalidOrigins := []string{
+		"http://evil.com",
+		"https://attacker.org",
+		"http://8.8.8.8:8080",
+	}
+
+	for _, origin := range invalidOrigins {
+		t.Run("InvalidOrigin_"+origin, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+srv.Token(), nil)
+			require.NoError(t, err)
+			req.Header.Set("Origin", origin)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.NotEqual(t, origin, resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+		})
+	}
 }
 
 func TestSessionToken_GenerationAndValidation(t *testing.T) {
@@ -1901,8 +1960,48 @@ func TestSessionTokenAuthentication(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
+
+	t.Run("No Token", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/download")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	})
+
+	t.Run("Invalid Token", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer invalid-token")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	})
+
+	t.Run("Valid Bearer Token", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	t.Run("Valid Query Token", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/download?token=" + srv.Token())
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
 
 	endpoints := []struct {
 		name   string
@@ -1950,14 +2049,14 @@ func TestSessionTokenAuthentication(t *testing.T) {
 			}
 			req, err := http.NewRequest(ep.method, ts.URL+ep.path+sep+"s="+srv.SessionToken(), nil)
 			require.NoError(t, err)
-			req.Header.Set("Origin", "https://beam-share.vercel.app")
+			req.Header.Set("Origin", "http://localhost:3000")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
-			assert.Equal(t, "https://beam-share.vercel.app", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
 
@@ -1965,14 +2064,14 @@ func TestSessionTokenAuthentication(t *testing.T) {
 			req, err := http.NewRequest(ep.method, ts.URL+ep.path, nil)
 			require.NoError(t, err)
 			req.Header.Set("X-Beam-Token", srv.SessionToken())
-			req.Header.Set("Origin", "https://beam-share.vercel.app")
+			req.Header.Set("Origin", "http://localhost:3000")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
-			assert.Equal(t, "https://beam-share.vercel.app", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
 
@@ -1983,14 +2082,14 @@ func TestSessionTokenAuthentication(t *testing.T) {
 			}
 			req, err := http.NewRequest(http.MethodOptions, ts.URL+ep.path+sep+"s="+srv.SessionToken(), nil)
 			require.NoError(t, err)
-			req.Header.Set("Origin", "https://beam-share.vercel.app")
+			req.Header.Set("Origin", "http://localhost:3000")
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
 			assert.Equal(t, http.StatusNoContent, resp.StatusCode)
-			assert.Equal(t, "https://beam-share.vercel.app", resp.Header.Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 		})
 	}
@@ -2225,7 +2324,7 @@ func TestCORS_DynamicOriginReflection(t *testing.T) {
 	defer ts.Close()
 
 	token := srv.Token()
-	testOrigin := "http://untrusted-external-site.com"
+	testOrigin := "http://localhost:3000"
 
 	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+token, nil)
 	require.NoError(t, err)
@@ -2249,7 +2348,7 @@ func TestSessionTokenAuth_DynamicCORS(t *testing.T) {
 	defer ts.Close()
 
 	token := srv.Token()
-	origin := "https://authorized-receiver.com"
+	origin := "http://localhost:3000"
 
 	t.Run("Header X-Beam-Token authentication and dynamic origin", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
@@ -2392,14 +2491,14 @@ func TestAuthMiddleware(t *testing.T) {
 	t.Run("Auth via ?token=", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+token, nil)
 		require.NoError(t, err)
-		req.Header.Set("Origin", "https://receiver.example.com")
+		req.Header.Set("Origin", "http://localhost:3000")
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
-		assert.Equal(t, "https://receiver.example.com", resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
 		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
 	})
 
