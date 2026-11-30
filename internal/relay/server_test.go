@@ -2820,7 +2820,7 @@ func TestServer_GoroutineLeakPrevention(t *testing.T) {
 }
 
 func TestServer_UploadAndPullPipeCleanupOnSessionExpiration(t *testing.T) {
-	srv := NewServerWithConfig(250*time.Millisecond, 20*time.Millisecond)
+	srv := NewServerWithConfig(10*time.Second, 20*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
@@ -2901,6 +2901,11 @@ func TestServer_UploadAndPullPipeCleanupOnSessionExpiration(t *testing.T) {
 		_, err = io.ReadAll(resp.Body)
 		pullErrCh <- err
 	}()
+
+	// Expire session shortly after pull starts so background sweeper tears down active upload/pull pipes
+	sess.mu.Lock()
+	sess.expiresAt = time.Now().Add(50 * time.Millisecond)
+	sess.mu.Unlock()
 
 	// Wait for session to expire via background sweeper
 	require.Eventually(t, func() bool {
