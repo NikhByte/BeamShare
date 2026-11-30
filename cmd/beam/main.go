@@ -643,7 +643,7 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 			return nil
 		}
 
-		ticker := time.NewTicker(10 * time.Millisecond)
+		ticker := time.NewTicker(5 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {
