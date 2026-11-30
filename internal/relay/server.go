@@ -682,6 +682,9 @@ func (s *Server) getSessionFromQuery(w http.ResponseWriter, r *http.Request, key
 		ip = host
 	}
 	if !s.checkFailedAttempts(ip) {
+		if r.Method == http.MethodPost {
+			abortUploadConnection(w, http.NewResponseController(w))
+		}
 		http.Error(w, "rate limit exceeded: too many failed session lookups", http.StatusTooManyRequests)
 		return nil
 	}
@@ -694,6 +697,9 @@ func (s *Server) getSessionFromQuery(w http.ResponseWriter, r *http.Request, key
 	sess := s.getSession(id)
 	if sess == nil {
 		s.recordFailedAttempt(ip)
+		if r.Method == http.MethodPost {
+			abortUploadConnection(w, http.NewResponseController(w))
+		}
 		http.Error(w, "not found", http.StatusNotFound)
 		return nil
 	}
@@ -1577,6 +1583,20 @@ func (aw *activityWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func abortUploadConnection(w http.ResponseWriter, rc *http.ResponseController) {
+	// Mark requestBodyLimitHit on net/http's response via a zero-limit MaxBytesReader
+	// so server.go runs closeWriteAndWait (TCP CloseWrite + RST-avoidance window)
+	// instead of immediately closing the socket with unread request data (which sends
+	// TCP RST and races with the client reading the HTTP error response).
+	mbr := http.MaxBytesReader(w, io.NopCloser(strings.NewReader("x")), 0)
+	var one [1]byte
+	_, _ = mbr.Read(one[:])
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Now())
+	}
+	w.Header().Set("Connection", "close")
+}
+
 type bodyErrTracker struct {
 	io.ReadCloser
 	sawBodyErr atomic.Bool
@@ -1641,8 +1661,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			sess.mu.Lock()
 			if sess.closed {
 				sess.mu.Unlock()
-				part.Close()
+				rc := http.NewResponseController(w)
+				abortUploadConnection(w, rc)
 				http.Error(w, "upload failed: session expired", http.StatusInternalServerError)
+				_ = rc.Flush()
 				return
 			}
 			if sess.ctx == nil {
@@ -1879,7 +1901,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
 				pw.CloseWithError(uploadErr)
 				uploadCompleted = true
-				w.Header().Set("Connection", "close")
+				// Do not call part.Close() here: (*multipart.Part).Close drains the remaining
+				// request stream via io.Copy(io.Discard, part), which deadlocks against stalled
+				// or still-streaming upload clients when a session expires or cancels mid-upload.
+				abortUploadConnection(w, rc)
 				status := http.StatusInternalServerError
 				msg := fmt.Sprintf("upload failed: %v\n", uploadErr)
 				if timedOut.Load() || strings.Contains(uploadErr.Error(), "upload write timeout") {
@@ -1894,6 +1919,17 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				_ = rc.Flush()
 				_ = rc.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 				_, _ = io.Copy(io.Discard, r.Body)
+				_ = rc.SetReadDeadline(time.Now())
+				return
+			}
+
+			if r.Context().Err() != nil {
+				uploadErr = fmt.Errorf("upload context cancelled: %w", r.Context().Err())
+				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
+				uploadCompleted = true
+				abortUploadConnection(w, rc)
+				http.Error(w, r.Context().Err().Error(), http.StatusInternalServerError)
+				_ = rc.Flush()
 				return
 			}
 

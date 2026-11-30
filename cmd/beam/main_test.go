@@ -224,10 +224,6 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 	var txDCReadyOnce sync.Once
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
-		txDCReadyOnce.Do(func() {
-			close(txDCReady)
-		})
-
 		sendText := func(ctx context.Context, s string) error {
 			dcSendMu.Lock()
 			defer dcSendMu.Unlock()
@@ -320,6 +316,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					streamFileP2P(ctx, syncedDC, filePath, filepath.Base(filePath), fileSize, reqOffset)
 				}(ctx, cancel, reqOffset)
 			}
+		})
+
+		txDCReadyOnce.Do(func() {
+			close(txDCReady)
 		})
 	}
 

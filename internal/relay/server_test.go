@@ -2019,6 +2019,7 @@ func TestServer_HandleUpload_SessionExpirationMidTransfer(t *testing.T) {
 		}
 	}()
 
+	// Expire session as soon as upload pipe is active mid-transfer so sweeper evicts it
 	go func() {
 		for i := 0; i < 400; i++ {
 			if sess.IsUploadPipeReady() {
@@ -2159,8 +2160,8 @@ func TestServer_HandlePull_ClientDisconnectContextCleanup(t *testing.T) {
 			pullErrCh <- err
 			return
 		}
-		defer resp.Body.Close()
 		_, errRead := io.ReadAll(resp.Body)
+		resp.Body.Close()
 		pullErrCh <- errRead
 	}()
 
@@ -2369,11 +2370,7 @@ func TestServer_SessionExpirationUnblocksBlockedUpload(t *testing.T) {
 	sess.mu.Unlock()
 
 	srv.SweepExpiredSessions()
-
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		reqW.CloseWithError(fmt.Errorf("client cleanup"))
-	}()
+	defer reqW.CloseWithError(fmt.Errorf("client cleanup"))
 
 	select {
 	case resp := <-respChan:
