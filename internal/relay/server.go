@@ -37,6 +37,7 @@ type Session struct {
 	UploadReq   chan string
 	UploadPipeR *io.PipeReader
 	UploadPipeW *io.PipeWriter
+	uploadCancel func()
 
 	DataPipeR *io.PipeReader
 	DataPipeW *io.PipeWriter
@@ -219,6 +220,10 @@ func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWr
 	}
 
 	if pr == nil && pw == nil {
+		if s.uploadCancel != nil {
+			s.uploadCancel()
+			s.uploadCancel = nil
+		}
 		closeUploadPair()
 		return
 	}
@@ -229,8 +234,13 @@ func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWr
 
 	if matched {
 		if err != nil {
+			if s.uploadCancel != nil {
+				s.uploadCancel()
+				s.uploadCancel = nil
+			}
 			closeUploadPair()
 		} else {
+			s.uploadCancel = nil
 			if pw != nil && s.UploadPipeW == pw && pr == nil {
 				s.UploadPipeW.Close()
 				s.UploadPipeW = nil
@@ -282,6 +292,10 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 	}
 
 	if pr == nil && pw == nil {
+		if s.uploadCancel != nil {
+			s.uploadCancel()
+			s.uploadCancel = nil
+		}
 		closePipePair(&s.DataPipeR, &s.DataPipeW)
 		s.closeUploadPipesIfMatchLocked(nil, nil, err)
 		return
@@ -301,8 +315,13 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 
 	if matchUpload {
 		if err != nil {
+			if s.uploadCancel != nil {
+				s.uploadCancel()
+				s.uploadCancel = nil
+			}
 			closePipePair(&s.UploadPipeR, &s.UploadPipeW)
 		} else {
+			s.uploadCancel = nil
 			if pw != nil && s.UploadPipeW == pw {
 				s.UploadPipeW.Close()
 				s.UploadPipeW = nil
@@ -1657,6 +1676,29 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 		if part.FormName() == "file" {
 			cleanBase := SanitizeFilename(part.FileName())
+			rc := http.NewResponseController(w)
+
+			stopReader := make(chan struct{})
+			var stopReaderOnce sync.Once
+			closeStopReader := func() {
+				stopReaderOnce.Do(func() {
+					close(stopReader)
+				})
+			}
+			defer closeStopReader()
+
+			var closeBodyOnce sync.Once
+			abortRequestRead := func(abortErr error) {
+				closeStopReader()
+				errDeadline := rc.SetReadDeadline(time.Now())
+				if pipeBody, ok := origBody.(*io.PipeReader); ok {
+					pipeBody.CloseWithError(abortErr)
+				} else if errDeadline != nil && origBody != nil {
+					closeBodyOnce.Do(func() {
+						_ = origBody.Close()
+					})
+				}
+			}
 
 			sess.mu.Lock()
 			if sess.closed {
@@ -1679,6 +1721,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			pr, pw := io.Pipe()
 			sess.UploadPipeR = pr
 			sess.UploadPipeW = pw
+			sess.uploadCancel = func() {
+				abortRequestRead(fmt.Errorf("upload cancelled"))
+			}
 
 			// Notify sender under lock to avoid race with session close
 			if !sess.closed && sess.UploadReq != nil {
@@ -1692,6 +1737,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			var uploadErr error
 			uploadCompleted := false
 			defer func() {
+				sess.mu.Lock()
+				if sess.UploadPipeR == pr || sess.UploadPipeW == pw {
+					sess.uploadCancel = nil
+				}
+				sess.mu.Unlock()
 				if !uploadCompleted {
 					errToClose := uploadErr
 					if errToClose == nil {
@@ -1706,33 +1756,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 
-			stopReader := make(chan struct{})
-			var stopReaderOnce sync.Once
-			closeStopReader := func() {
-				stopReaderOnce.Do(func() {
-					close(stopReader)
-				})
-			}
-			defer closeStopReader()
-
 			activity := make(chan struct{}, 1)
 			aw := &activityWriter{w: pw, activity: activity}
 
 			var timedOut atomic.Bool
 			errTimeout := fmt.Errorf("upload write timeout: inactive for %v", uploadTimeout)
-			rc := http.NewResponseController(w)
-			var closeBodyOnce sync.Once
-			abortRequestRead := func(abortErr error) {
-				closeStopReader()
-				errDeadline := rc.SetReadDeadline(time.Now())
-				if pipeBody, ok := origBody.(*io.PipeReader); ok {
-					pipeBody.CloseWithError(abortErr)
-				} else if errDeadline != nil && origBody != nil {
-					closeBodyOnce.Do(func() {
-						_ = origBody.Close()
-					})
-				}
-			}
 
 			var timerC <-chan time.Time
 			var timer *time.Timer
@@ -1906,7 +1934,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				// or still-streaming upload clients when a session expires or cancels mid-upload.
 				abortUploadConnection(w, rc)
 				status := http.StatusInternalServerError
-				msg := fmt.Sprintf("upload failed: %v\n", uploadErr)
+				msg := fmt.Sprintf("upload error: %v\n", uploadErr)
 				if timedOut.Load() || strings.Contains(uploadErr.Error(), "upload write timeout") {
 					status = http.StatusGatewayTimeout
 					msg = fmt.Sprintf("upload transfer failed: %v\n", uploadErr)
