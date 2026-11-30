@@ -186,7 +186,10 @@ func (s *Session) NotifyUpload(filename string) bool {
 }
 
 func (s *Session) ClosePipes(err error) {
-	s.ClosePipesIfMatch(nil, nil, err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closePipesIfMatchLocked(nil, nil, err)
+	s.closeUploadPipesIfMatchLocked(nil, nil, err)
 }
 
 func (s *Session) ClosePipesIfMatch(pr *io.PipeReader, pw *io.PipeWriter, err error) {
@@ -1639,8 +1642,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				sessDone = sessCtx.Done()
 			}
 
-			// Notify sender safely under lock
-			if sess.UploadReq != nil {
+			// Notify sender under lock to avoid race with session close
+			if !sess.closed && sess.UploadReq != nil {
 				select {
 				case sess.UploadReq <- filename:
 				default:
@@ -1718,6 +1721,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 						case <-done:
 							return
 						default:
+							if errDeadline := rc.SetReadDeadline(time.Now()); errDeadline != nil && r.Body != nil {
+								_ = r.Body.Close()
+							}
 							errCtx := fmt.Errorf("upload client context cancelled: %w", r.Context().Err())
 							_ = rc.SetReadDeadline(time.Now())
 							sess.CloseUploadPipesIfMatch(pr, pw, errCtx)
@@ -1855,12 +1861,14 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				pw.CloseWithError(uploadErr)
 				pr.CloseWithError(uploadErr)
 				uploadCompleted = true
+				_ = rc.SetReadDeadline(time.Now())
 				w.Header().Set("Connection", "close")
 				if timedOut.Load() || strings.Contains(uploadErr.Error(), "upload write timeout") {
 					http.Error(w, fmt.Sprintf("upload transfer failed: %v", uploadErr), http.StatusGatewayTimeout)
 				} else {
 					http.Error(w, fmt.Sprintf("upload failed: %v", uploadErr), http.StatusInternalServerError)
 				}
+				_ = rc.Flush()
 				return
 			}
 
