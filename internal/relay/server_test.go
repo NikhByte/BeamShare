@@ -70,14 +70,21 @@ func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 		require.NoError(t, err)
 		req.Header.Set("Range", rng)
 
-		go func(r *http.Request) {
+		headersReceived := make(chan struct{})
+		go func(r *http.Request, ready chan struct{}) {
 			resp, errDo := httpClient.Do(r)
+			close(ready)
 			if errDo == nil {
 				resp.Body.Close()
 			}
-		}(req)
+		}(req, headersReceived)
 
-		// Wait until this request reaches EnqueueDownload before launching the next one
+		// Wait for response headers (flushed right after EnqueueDownload) and pendingDownload state to guarantee sequential arrival order
+		select {
+		case <-headersReceived:
+		case <-testCtx.Done():
+			t.Fatalf("timed out waiting for download request %s headers", rng)
+		}
 		require.Eventually(t, func() bool {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
