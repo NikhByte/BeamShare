@@ -56,6 +56,9 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	senderDC.OnOpen(func() {
 		txOpenOnce.Do(func() { close(senderOpen) })
 	})
+	if senderDC.ReadyState() == webrtc.DataChannelStateOpen {
+		txOpenOnce.Do(func() { close(senderOpen) })
+	}
 
 	offer, err := senderPC.CreateOffer(nil)
 	require.NoError(t, err)
@@ -188,9 +191,9 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 			senderWg.Add(1)
 			senderMu.Unlock()
 
-			go func(ctx context.Context, reqOffset int64) {
+			go func(ctx context.Context, cancelFn context.CancelFunc, reqOffset int64) {
 				defer func() {
-					cancel()
+					cancelFn()
 					close(done)
 					senderWg.Done()
 				}()
@@ -298,7 +301,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 
 				_ = sendText(ctx, "EOF")
-			}(transferCtx, reqOffset)
+			}(transferCtx, cancel, reqOffset)
 		}
 	})
 

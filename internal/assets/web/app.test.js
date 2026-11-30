@@ -174,7 +174,6 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.fetch = global.fetch;
 
     // Load qrcode.min.js and app.js
-    delete require.cache[require.resolve('./qrcode.min.js')];
     const qrcodeLib1 = require('./qrcode.min.js');
     global.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
     window.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
@@ -869,9 +868,10 @@ describe('Gaze Web Sender Test Suite', () => {
     }
     window.RTCPeerConnection = RTCPeerConnection;
     global.RTCPeerConnection = RTCPeerConnection;
+    window.crypto = webcrypto;
+    global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
 
-    delete require.cache[require.resolve('./qrcode.min.js')];
     const qrcodeLib2 = require('./qrcode.min.js');
     global.generateQRCodeSVGDataURL = qrcodeLib2.generateQRCodeSVGDataURL;
     window.generateQRCodeSVGDataURL = qrcodeLib2.generateQRCodeSVGDataURL;
