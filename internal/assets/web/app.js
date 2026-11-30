@@ -2846,7 +2846,18 @@ async function fetchMetaAndShowReady() {
       }
     }
     if (lastFetchErr) throw lastFetchErr;
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      const qs = new URLSearchParams(window.location.search);
+      const hasSessionOrBackend = !!(qs.get('s') || qs.get('session') || qs.get('b') || qs.get('backend'));
+      if (res.status === 404 && !hasSessionOrBackend) {
+        const tabHeader = document.getElementById('tab-header');
+        if (tabHeader) tabHeader.classList.remove('hidden');
+        setState('receive-home');
+        setMode('ready', 'Gaze is ready');
+        return;
+      }
+      throw new Error(`HTTP ${res.status}`);
+    }
     currentFile = await res.json();
 
     if (currentFile.size === -1) {
