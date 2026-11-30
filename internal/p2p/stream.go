@@ -89,13 +89,14 @@ func NewStreamSender() *StreamSender {
 // Stop cancels any active stream context and waits for the worker goroutine to exit.
 func (s *StreamSender) Stop() {
 	s.mu.Lock()
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
-	}
+	cancel := s.cancel
 	done := s.doneCh
+	s.cancel = nil
 	s.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	if done != nil {
 		<-done
 	}
@@ -130,7 +131,6 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	go func() {
 		defer close(doneCh)
 		defer cancel()
-
 		if prevDone != nil {
 			<-prevDone
 		}
@@ -197,6 +197,10 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				}
 			}
 
+			if ctx.Err() != nil {
+				return
+			}
+
 			n, readErr := file.Read(readBuf)
 			if n > 0 {
 				if ctx.Err() != nil {
@@ -258,6 +262,12 @@ func WaitBufferedAmountWithInterval(ctx context.Context, dc DataChannel, targetT
 	if dc == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dc.BufferedAmount() <= targetThreshold {
 		return nil
 	}
@@ -287,10 +297,16 @@ func WaitBufferedAmountWithInterval(ctx context.Context, dc DataChannel, targetT
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-lowChan:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() <= targetThreshold {
 				return nil
 			}
 		case <-ticker.C:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() <= targetThreshold {
 				return nil
 			}
@@ -313,11 +329,15 @@ func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.D
 	if dc == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sendEOF := func() error {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if beforeEOF != nil {
 			beforeEOF()
@@ -338,6 +358,9 @@ func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.D
 	})
 	defer dc.OnBufferedAmountLow(nil)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dc.BufferedAmount() == 0 {
 		return sendEOF()
 	}
@@ -353,10 +376,16 @@ func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.D
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-lowChan:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() == 0 {
 				return sendEOF()
 			}
 		case <-ticker.C:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() == 0 {
 				return sendEOF()
 			}
