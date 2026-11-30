@@ -62,6 +62,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), body)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
 	req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 	resp, err := http.DefaultClient.Do(req)
@@ -80,6 +81,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	// Download file
 	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+srv.Token(), nil)
 	require.NoError(t, err)
+	downloadReq.Header.Set("Authorization", "Bearer "+srv.Token())
 	downloadReq.Header.Set("X-Beam-Token", srv.AuthToken())
 
 	downloadResp, err := http.DefaultClient.Do(downloadReq)
