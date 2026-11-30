@@ -398,6 +398,10 @@ function renderQRCode(arg1, arg2, options = {}) {
   let text = null;
   let targetElement = null;
 
+  if (arguments.length === 1 && typeof arg1 === 'string') {
+    return generateClientQRCodeDataURL(arg1);
+  }
+
   if (arg1 && typeof arg1 === 'object') {
     targetElement = arg1;
     text = arg2;
@@ -1734,7 +1738,7 @@ function checkResumeState() {
       }
     }
   } catch (e) {}
-  localStorage.removeItem('beam_resume');
+  if (typeof localStorage !== 'undefined' && typeof localStorage.removeItem === 'function') { localStorage.removeItem('beam_resume'); }
   initialOffset = 0;
   lastSavedOffset = 0;
 }
@@ -2282,7 +2286,7 @@ async function getSWPipe(fileMeta) {
     const swReady = navigator.serviceWorker.ready;
     const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('SW ready timeout')), 10000));
     const reg = await Promise.race([swReady, timeout]);
-    if (!reg) return null;
+    if (!reg || !reg.active) return null;
 
     if (!navigator.serviceWorker.controller) {
       await new Promise((resolve) => {
@@ -3065,7 +3069,11 @@ async function startHTTPSSE() {
   const useDiskStream = typeof window.showSaveFilePicker === 'function';
   useIndexedDB = !useDiskStream;
   if (useIndexedDB) {
-    await clearIDB();
+    try {
+      await clearIDB();
+    } catch (e) {
+      console.warn('clearIDB failed:', e);
+    }
     setState('livepipe');
   }
 
@@ -3550,19 +3558,7 @@ async function startWebRTC() {
  * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pollMs = 250) {
-  let threshold = targetThreshold;
-  let effectivePollMs = 250;
-
-  if (typeof lowWatermark === 'number' && lowWatermark > 1000 && lowWatermark < targetThreshold) {
-    threshold = lowWatermark;
-    if (typeof pollMs === 'number' && pollMs > 0 && pollMs <= 1000) {
-      effectivePollMs = pollMs;
-    }
-  } else if (typeof lowWatermark === 'number' && lowWatermark > 0 && lowWatermark <= 1000) {
-    effectivePollMs = lowWatermark;
-  }
-
+function waitForDataChannelBuffer(dc, targetThreshold = 1024 * 1024, lowThreshold = 512 * 1024, pollMs = 250) {
   if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
     return Promise.reject(new Error("Data channel is closed or closing"));
   }
@@ -3570,11 +3566,12 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pol
     return Promise.reject(new Error("Data channel is no longer open"));
   }
 
+  const threshold = lowThreshold !== undefined && lowThreshold !== null ? lowThreshold : targetThreshold;
   try {
     dc.bufferedAmountLowThreshold = threshold;
   } catch (e) {}
 
-  if (dc.bufferedAmount <= threshold) {
+  if (dc.bufferedAmount <= targetThreshold) {
     return Promise.resolve();
   }
 
@@ -3646,76 +3643,24 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pol
         cleanup();
         resolve();
       }
-    }, effectivePollMs);
+    }, pollMs);
   });
 }
 
-function waitForDataChannelBuffer(dc, targetAmount = 1024 * 1024, lowThreshold = 512 * 1024, pollMs = 250) {
-  return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState !== 'open') {
-      return reject(new Error("Data channel is closed or closing"));
+function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pollMs = 250) {
+  let threshold = targetThreshold;
+  let effectivePollMs = 250;
+
+  if (typeof lowWatermark === 'number' && lowWatermark > 1000 && lowWatermark < targetThreshold) {
+    threshold = lowWatermark;
+    if (typeof pollMs === 'number' && pollMs > 0 && pollMs <= 1000) {
+      effectivePollMs = pollMs;
     }
+  } else if (typeof lowWatermark === 'number' && lowWatermark > 0 && lowWatermark <= 1000) {
+    effectivePollMs = lowWatermark;
+  }
 
-    const threshold = lowThreshold !== undefined && lowThreshold !== null ? lowThreshold : targetAmount;
-    dc.bufferedAmountLowThreshold = threshold;
-
-    if (dc.bufferedAmount <= targetAmount) {
-      return resolve();
-    }
-
-    let timer = null;
-    let resolved = false;
-
-    const cleanup = () => {
-      if (resolved) return;
-      resolved = true;
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
-      }
-      try {
-        dc.removeEventListener('bufferedamountlow', onLow);
-        dc.removeEventListener('close', onClose);
-        dc.removeEventListener('error', onClose);
-      } catch (e) {}
-    };
-
-    const onLow = () => {
-      cleanup();
-      resolve();
-    };
-
-    const onClose = () => {
-      cleanup();
-      reject(new Error("Data channel is closed or closing"));
-    };
-
-    try {
-      dc.addEventListener('bufferedamountlow', onLow);
-      dc.addEventListener('close', onClose);
-      dc.addEventListener('error', onClose);
-    } catch (e) {
-      cleanup();
-      return resolve();
-    }
-
-    // Immediate post-listener re-check
-    if (dc.bufferedAmount <= threshold) {
-      cleanup();
-      return resolve();
-    }
-
-    // Periodic fallback timer
-    timer = setInterval(() => {
-      if (!dc || dc.readyState !== 'open') {
-        onClose();
-        return;
-      }
-      if (dc.bufferedAmount <= threshold) {
-        onLow();
-      }
-    }, pollMs);
-  });
+  return waitForDataChannelBuffer(dc, threshold, threshold, effectivePollMs);
 }
 
 // ── Phone-to-Laptop Upload Handler ───────────────────────────────────────────
@@ -3871,7 +3816,7 @@ function appendTerminalText(text) {
 }
 
 function showDone(name, size, mode) {
-  if (typeof localStorage !== 'undefined' && localStorage && localStorage.removeItem) {
+  if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.removeItem === 'function') {
     try { localStorage.removeItem('beam_resume'); } catch (_) {}
   }
   const doneSub = document.getElementById('done-sub');
