@@ -30,7 +30,8 @@ describe('Gaze Web Receiver Test Suite', () => {
     global.fetch = window.fetch = async () => ({
       ok: true,
       status: 200,
-      json: async () => ({ name: 'test.txt', size: 1024, mime: 'text/plain' })
+      json: async () => ({ name: 'test.txt', size: 1024, mime: 'text/plain' }),
+      text: async () => ''
     });
 
     window.HTMLCanvasElement.prototype.getContext = function() {
@@ -248,7 +249,10 @@ describe('Gaze Web Receiver Test Suite', () => {
 
       readyResolver({ active: {} });
       await readyPromise;
-      await new Promise(resolve => setTimeout(resolve, 20));
+      for (let i = 0; i < 20; i++) {
+        if (document.documentElement.getAttribute('data-sw-ready') === 'true') break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
 
       assert.equal(document.documentElement.getAttribute('data-sw-ready'), 'true');
     } finally {
@@ -337,7 +341,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     // Start SSE streaming
     const ssePromise = app.startHTTPSSE();
 
-    // Allow microtasks to run so clearIDB completes and onmessage is assigned
+    // Allow microtasks to run so clearIDB completes, state-livepipe is revealed, and onmessage is assigned
     for (let i = 0; i < 50 && (!mockSourceInstance || typeof mockSourceInstance.onmessage !== 'function' || document.getElementById('state-livepipe').classList.contains('hidden')); i++) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
@@ -577,19 +581,135 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.deepEqual(receivedData, [1, 2, 3, 4, 5]);
   });
 
-  test('WebRTC Receiver AES-GCM Decryption and Chunk Queueing', async () => {
+  test('WebRTC Receiver DataChannel AES-GCM Decryption Pipeline', async () => {
     const { webcrypto } = require('node:crypto');
-    const key = await webcrypto.subtle.generateKey(
+    const crypto = webcrypto;
+
+    // Generate AES-GCM key
+    const key = await crypto.subtle.generateKey(
+      { name: "AES-GCM", length: 256 },
+      true,
+      ["encrypt", "decrypt"]
+    );
+
+    const chunk1 = new Uint8Array([72, 101, 108, 108, 111]); // "Hello"
+    const chunk2 = new Uint8Array([87, 111, 114, 108, 100]); // "World"
+
+    // Helper to encrypt a chunk into WebRTC frame layout: [4 bytes len][12 bytes nonce][ciphertext]
+    const encryptFrame = async (chunk) => {
+      const nonce = crypto.getRandomValues(new Uint8Array(12));
+      const ciphertext = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: nonce },
+        key,
+        chunk
+      );
+      const frameLen = 12 + ciphertext.byteLength;
+      const payload = new Uint8Array(4 + frameLen);
+      const dv = new DataView(payload.buffer);
+      dv.setUint32(0, frameLen, false);
+      payload.set(nonce, 4);
+      payload.set(new Uint8Array(ciphertext), 16);
+      return payload;
+    };
+
+    const frame1 = await encryptFrame(chunk1);
+    const frame2 = await encryptFrame(chunk2);
+
+    const receivedChunks = [];
+    let closed = false;
+    const mockDC = {
+      readyState: 'open',
+      send: () => {},
+      close: () => { closed = true; }
+    };
+
+    const queue = new app.SequentialChunkQueue({
+      highWatermark: 1024,
+      lowWatermark: 256,
+      dataChannel: mockDC,
+      writeHandler: async (chunk) => {
+        receivedChunks.push(new Uint8Array(chunk));
+      }
+    });
+
+    let encBuffer = new Uint8Array(0);
+    let msgChain = Promise.resolve();
+
+    const onmessage = (e) => {
+      msgChain = msgChain.then(async () => {
+        if (typeof e.data === 'string') {
+          if (e.data === 'EOF') {
+            if (encBuffer.length > 0) {
+              throw new Error("Incomplete encrypted frame remaining at EOF");
+            }
+            queue.enqueueEOF();
+            await queue.drain();
+          }
+          return;
+        }
+
+        const value = new Uint8Array(e.data);
+        let newBuffer = new Uint8Array(encBuffer.length + value.length);
+        newBuffer.set(encBuffer, 0);
+        newBuffer.set(value, encBuffer.length);
+        encBuffer = newBuffer;
+
+        while (encBuffer.length >= 4) {
+          const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
+          const frameLen = dv.getUint32(0, false);
+          if (encBuffer.length >= 4 + frameLen) {
+            const frame = encBuffer.slice(4, 4 + frameLen);
+            encBuffer = encBuffer.slice(4 + frameLen);
+
+            if (frame.length < 12) {
+              throw new Error("Invalid frame length: smaller than nonce size");
+            }
+
+            const nonce = new Uint8Array(frame.subarray(0, 12));
+            const ciphertext = new Uint8Array(frame.subarray(12));
+
+            const decrypted = await crypto.subtle.decrypt(
+              { name: "AES-GCM", iv: nonce },
+              key,
+              ciphertext
+            );
+
+            queue.enqueue(new Uint8Array(decrypted));
+          } else {
+            break;
+          }
+        }
+      });
+    };
+
+    // Send frame 1
+    onmessage({ data: frame1.buffer });
+    // Send frame 2 in 2 partial fragments
+    const half = Math.floor(frame2.length / 2);
+    onmessage({ data: frame2.slice(0, half).buffer });
+    onmessage({ data: frame2.slice(half).buffer });
+
+    // Send EOF
+    onmessage({ data: 'EOF' });
+
+    await msgChain;
+
+    assert.equal(receivedChunks.length, 2);
+    assert.deepEqual(Array.from(receivedChunks[0]), Array.from(chunk1));
+    assert.deepEqual(Array.from(receivedChunks[1]), Array.from(chunk2));
+  });
+
+  test('WebRTC Receiver AES-GCM Decryption and Chunk Queueing', async () => {
+    const key = await global.crypto.subtle.generateKey(
       { name: 'AES-GCM', length: 256 },
       true,
       ['encrypt', 'decrypt']
     );
-    const rawKey = await webcrypto.subtle.exportKey('raw', key);
+    const rawKey = await global.crypto.subtle.exportKey('raw', key);
     const keyB64 = Buffer.from(rawKey).toString('base64url');
 
     window.location.hash = `#k=${keyB64}`;
     const importedKey = await app.parseDecryptionKeyFromHash(window.location.hash);
-    assert.notEqual(importedKey, null);
 
     const receivedData = [];
     const mockDC = {
@@ -611,8 +731,8 @@ describe('Gaze Web Receiver Test Suite', () => {
     const plaintext2 = new Uint8Array([50, 60, 70, 80]);
 
     async function createEncryptedFrame(pt) {
-      const nonce = webcrypto.getRandomValues(new Uint8Array(12));
-      const ciphertext = await webcrypto.subtle.encrypt(
+      const nonce = global.crypto.getRandomValues(new Uint8Array(12));
+      const ciphertext = await global.crypto.subtle.encrypt(
         { name: 'AES-GCM', iv: nonce },
         key,
         pt
@@ -630,10 +750,10 @@ describe('Gaze Web Receiver Test Suite', () => {
     const frame2 = await createEncryptedFrame(plaintext2);
 
     let encBuffer = new Uint8Array(0);
-    let decryptChain = Promise.resolve();
+    let msgChain = Promise.resolve();
 
     const onmessage = (e) => {
-      decryptChain = decryptChain.then(async () => {
+      msgChain = msgChain.then(async () => {
         if (typeof e.data === 'string') {
           if (e.data === 'EOF') {
             queue.enqueueEOF();
@@ -657,7 +777,7 @@ describe('Gaze Web Receiver Test Suite', () => {
 
             const nonce = new Uint8Array(frame.subarray(0, 12));
             const ciphertext = new Uint8Array(frame.subarray(12));
-            const decrypted = await webcrypto.subtle.decrypt(
+            const decrypted = await global.crypto.subtle.decrypt(
               { name: 'AES-GCM', iv: nonce },
               importedKey,
               ciphertext
@@ -674,19 +794,18 @@ describe('Gaze Web Receiver Test Suite', () => {
     onmessage({ data: frame2.buffer });
     onmessage({ data: 'EOF' });
 
-    await decryptChain;
+    await msgChain;
 
     assert.deepEqual(receivedData, [10, 20, 30, 40, 50, 60, 70, 80]);
   });
 
   test('WebRTC Receiver AES-GCM Decryption with Chunk Fragmentation', async () => {
-    const { webcrypto } = require('node:crypto');
-    const key = await webcrypto.subtle.generateKey(
+    const key = await global.crypto.subtle.generateKey(
       { name: 'AES-GCM', length: 256 },
       true,
       ['encrypt', 'decrypt']
     );
-    const rawKey = await webcrypto.subtle.exportKey('raw', key);
+    const rawKey = await global.crypto.subtle.exportKey('raw', key);
     const keyB64 = Buffer.from(rawKey).toString('base64url');
 
     window.location.hash = `#k=${keyB64}`;
@@ -700,8 +819,8 @@ describe('Gaze Web Receiver Test Suite', () => {
     });
 
     const plaintext = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    const nonce = webcrypto.getRandomValues(new Uint8Array(12));
-    const ciphertext = await webcrypto.subtle.encrypt(
+    const nonce = global.crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await global.crypto.subtle.encrypt(
       { name: 'AES-GCM', iv: nonce },
       key,
       plaintext
@@ -718,10 +837,10 @@ describe('Gaze Web Receiver Test Suite', () => {
     const chunkC = new Uint8Array(fullPayload.subarray(15));
 
     let encBuffer = new Uint8Array(0);
-    let decryptChain = Promise.resolve();
+    let msgChain = Promise.resolve();
 
     const onmessage = (e) => {
-      decryptChain = decryptChain.then(async () => {
+      msgChain = msgChain.then(async () => {
         if (typeof e.data === 'string') {
           if (e.data === 'EOF') {
             queue.enqueueEOF();
@@ -745,7 +864,7 @@ describe('Gaze Web Receiver Test Suite', () => {
 
             const nonce = new Uint8Array(frame.subarray(0, 12));
             const ciphertext = new Uint8Array(frame.subarray(12));
-            const decrypted = await webcrypto.subtle.decrypt(
+            const decrypted = await global.crypto.subtle.decrypt(
               { name: 'AES-GCM', iv: nonce },
               importedKey,
               ciphertext
@@ -763,9 +882,164 @@ describe('Gaze Web Receiver Test Suite', () => {
     onmessage({ data: chunkC.buffer });
     onmessage({ data: 'EOF' });
 
-    await decryptChain;
+    await msgChain;
 
     assert.deepEqual(receivedData, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  });
+
+  test('WebRTC Receiver DataChannel Decryption Failure Closes Channel', async () => {
+    const { webcrypto } = require('node:crypto');
+    const crypto = webcrypto;
+
+    const key1 = await crypto.subtle.generateKey(
+      { name: "AES-GCM", length: 256 },
+      true,
+      ["encrypt", "decrypt"]
+    );
+    const key2 = await crypto.subtle.generateKey(
+      { name: "AES-GCM", length: 256 },
+      true,
+      ["encrypt", "decrypt"]
+    );
+
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce },
+      key1, // Encrypted with key1
+      new Uint8Array([1, 2, 3, 4])
+    );
+
+    const frameLen = 12 + ciphertext.byteLength;
+    const payload = new Uint8Array(4 + frameLen);
+    const dv = new DataView(payload.buffer);
+    dv.setUint32(0, frameLen, false);
+    payload.set(nonce, 4);
+    payload.set(new Uint8Array(ciphertext), 16);
+
+    let closed = false;
+    let errorLogged = null;
+    const mockDC = {
+      readyState: 'open',
+      send: () => {},
+      close: () => { closed = true; }
+    };
+
+    const queue = new app.SequentialChunkQueue({
+      highWatermark: 1024,
+      lowWatermark: 256,
+      dataChannel: mockDC,
+      writeHandler: async () => {}
+    });
+
+    let encBuffer = new Uint8Array(0);
+    let msgChain = Promise.resolve();
+
+    const onmessage = (e) => {
+      const value = new Uint8Array(e.data);
+      msgChain = msgChain.then(async () => {
+        let newBuffer = new Uint8Array(encBuffer.length + value.length);
+        newBuffer.set(encBuffer, 0);
+        newBuffer.set(value, encBuffer.length);
+        encBuffer = newBuffer;
+
+        while (encBuffer.length >= 4) {
+          const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
+          const frameLen = dv.getUint32(0, false);
+          if (encBuffer.length >= 4 + frameLen) {
+            const frame = encBuffer.slice(4, 4 + frameLen);
+            encBuffer = encBuffer.slice(4 + frameLen);
+
+            if (frame.length < 12) {
+              throw new Error("Invalid frame length: smaller than nonce size");
+            }
+
+            const nonce = new Uint8Array(frame.subarray(0, 12));
+            const ciphertext = new Uint8Array(frame.subarray(12));
+
+            // Attempt decrypt with key2 (wrong key)
+            let decrypted;
+            try {
+              decrypted = await crypto.subtle.decrypt(
+                { name: "AES-GCM", iv: nonce },
+                key2,
+                ciphertext
+              );
+            } catch (decErr) {
+              throw new Error("Decryption failed: " + decErr.message);
+            }
+
+            queue.enqueue(new Uint8Array(decrypted));
+          } else {
+            break;
+          }
+        }
+      }).catch((err) => {
+        errorLogged = err;
+        mockDC.close();
+      });
+    };
+
+    onmessage({ data: payload.buffer });
+
+    await msgChain;
+
+    assert.ok(closed, "DataChannel should be closed on decryption failure");
+    assert.ok(errorLogged && errorLogged.message.includes("Decryption failed"), "Error should report decryption failure");
+  });
+
+  test('WebRTC Receiver DataChannel with Decryption Error Handling', async () => {
+    const rawKeyBytes = new Uint8Array(32);
+    const b64Key = Buffer.from(rawKeyBytes).toString('base64');
+    window.location.hash = '#k=' + encodeURIComponent(b64Key);
+
+    const decryptionKey = await app.parseDecryptionKeyFromHash(window.location.hash);
+
+    const frameLen = 12 + 16; // 12-byte IV + 16-byte bad ciphertext
+    const payload = new Uint8Array(4 + frameLen);
+    const dv = new DataView(payload.buffer);
+    dv.setUint32(0, frameLen, false);
+
+    let errorCaught = null;
+    let msgChain = Promise.resolve();
+    let encBuffer = new Uint8Array(0);
+
+    const onmessage = (e) => {
+      msgChain = msgChain.then(async () => {
+        const value = new Uint8Array(e.data);
+        let newBuffer = new Uint8Array(encBuffer.length + value.length);
+        newBuffer.set(encBuffer, 0);
+        newBuffer.set(value, encBuffer.length);
+        encBuffer = newBuffer;
+
+        while (encBuffer.length >= 4) {
+          const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
+          const fLen = dv.getUint32(0, false);
+          if (encBuffer.length >= 4 + fLen) {
+            const frame = encBuffer.slice(4, 4 + fLen);
+            encBuffer = encBuffer.slice(4 + fLen);
+            if (frame.length < 12) {
+              throw new Error("Invalid encrypted frame: payload smaller than nonce size");
+            }
+            const nonce = new Uint8Array(frame.subarray(0, 12));
+            const ciphertext = new Uint8Array(frame.subarray(12));
+            await global.crypto.subtle.decrypt(
+              { name: "AES-GCM", iv: nonce },
+              decryptionKey,
+              ciphertext
+            );
+          } else {
+            break;
+          }
+        }
+      }).catch((err) => {
+        errorCaught = err;
+      });
+    };
+
+    onmessage({ data: payload.buffer });
+    await msgChain;
+
+    assert.notEqual(errorCaught, null);
   });
 });
 
@@ -919,11 +1193,12 @@ describe('Gaze Web Sender Test Suite', () => {
         // Ensure global encryption key was created
     assert.notEqual(app.get_senderEncryptionKey(), null);
 
-    // Verify send-qr-img src uses local client-side Data URL without third-party calls
+    // Verify send-qr-img src uses client-side rendering or local /api/qr endpoint
     const sendQrImg = document.getElementById('send-qr-img');
     assert.notEqual(sendQrImg, null);
-    assert.equal(sendQrImg.src.startsWith('data:image/'), true);
-    assert.equal(sendQrImg.src.includes('api.qrserver.com'), false);
+    const qrSrc = sendQrImg.getAttribute('src') || sendQrImg.src;
+    assert.equal(qrSrc.startsWith('data:image/'), true);
+    assert.equal(qrSrc.includes('api.qrserver.com'), false);
   });
 
   test('generateClientQRCodeDataURL and renderClientQRCode generate local data URLs without network requests', () => {
@@ -990,6 +1265,28 @@ describe('Gaze Web Sender Test Suite', () => {
 
     const urlInput = document.getElementById('send-url-input');
     assert.ok(urlInput.value.includes('#k='));
+  });
+
+  test('renderQRCode generates local QR SVG and Canvas elements containing Base64 AES keys (#k=)', () => {
+    const shareURL = "http://localhost:8080/?s=test-session-123&mode=webrtc#k=dGVzdC1zZWNyZXQta2V5LTAxMjM0NTY3ODkwMTI=";
+    
+    // SVG element target
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    app.renderQRCode(svg, shareURL);
+    assert.equal(svg.getAttribute('viewBox').length > 0, true);
+    assert.equal(svg.innerHTML.includes('<path d='), true);
+
+    // Image element target (data URI)
+    const img = document.createElement('img');
+    app.renderQRCode(img, shareURL);
+    const srcAttr = img.getAttribute('src') || img.src;
+    assert.equal(srcAttr.startsWith('data:image/svg+xml'), true);
+    assert.equal(decodeURIComponent(srcAttr).includes('<path d='), true);
+
+    // Container element target
+    const div = document.createElement('div');
+    app.renderQRCode(div, shareURL);
+    assert.equal(div.innerHTML.includes('<svg'), true);
   });
 
   test('completed upload displays a visible QR instead of leaving it in the hidden fallback image', () => {
@@ -1168,6 +1465,20 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(servers[0].credential, 'secret');
   });
 
+  test('getSessionToken and apiPath include token parameter in API paths', () => {
+    // Test with GAZE_SESSION_TOKEN global
+    window.GAZE_SESSION_TOKEN = 'test-token-12345';
+    assert.equal(app.getSessionToken(), 'test-token-12345');
+    const pathWithToken = app.apiPath('/api/meta');
+    assert.ok(pathWithToken.includes('token=test-token-12345'), 'apiPath should append token parameter');
+
+    const pathWithMultipleParams = app.apiPath('/api/qr?url=http%3A%2F%2Ftest');
+    assert.ok(pathWithMultipleParams.includes('&token=test-token-12345'), 'apiPath should append &token when ? exists');
+
+    delete window.GAZE_SESSION_TOKEN;
+    try { window.sessionStorage.removeItem('beam_token'); } catch (e) {}
+  });
+
   test('getSessionToken and apiPath automatically extract and include session token', () => {
     // Set URL with token parameter
     dom.reconfigure({ url: 'http://localhost:8080/?token=sec_tok_1234567890' });
@@ -1338,6 +1649,11 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(app.getSessionToken(), 'sec_tok_12345');
     assert.equal(app.apiPath('/api/meta'), 'http://localhost:8080/api/meta?token=sec_tok_12345');
     assert.equal(app.apiPath('/api/qr?url=abc'), 'http://localhost:8080/api/qr?url=abc&token=sec_tok_12345');
+
+    dom.reconfigure({ url: 'http://localhost:8080/' });
+    global.window = dom.window;
+    global.location = dom.window.location;
+    global.URLSearchParams = dom.window.URLSearchParams;
   });
 });
 

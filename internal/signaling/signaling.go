@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -65,6 +66,7 @@ type Session struct {
 	dc               *webrtc.DataChannel
 	offerSDP         string // compressed+b64 for QR encoding
 	rawOffer         string // full SDP text
+	token            string // ephemeral session token
 	answerReady      chan struct{}
 	candidates       []webrtc.ICECandidateInit
 	mu               sync.Mutex
@@ -174,27 +176,79 @@ func isAllowedLocalOrigin(origin string) bool {
 	return false
 }
 
+// SetToken sets the ephemeral session token required for signaling route authentication.
+func (s *Session) SetToken(token string) {
+	s.mu.Lock()
+	s.token = token
+	s.mu.Unlock()
+}
+
+func (s *Session) validateToken(r *http.Request) bool {
+	s.mu.Lock()
+	tok := s.token
+	s.mu.Unlock()
+
+	if tok == "" {
+		return true
+	}
+
+	var candidates []string
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		parts := strings.SplitN(auth, " ", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			candidates = append(candidates, strings.TrimSpace(parts[1]))
+		} else {
+			candidates = append(candidates, strings.TrimSpace(auth))
+		}
+	}
+	if xTok := r.Header.Get("X-Beam-Token"); xTok != "" {
+		candidates = append(candidates, strings.TrimSpace(xTok))
+	}
+	for _, key := range []string{"token", "t", "s"} {
+		if qTok := r.URL.Query().Get(key); qTok != "" {
+			candidates = append(candidates, qTok)
+		}
+	}
+
+	for _, reqToken := range candidates {
+		if len(reqToken) == len(tok) && subtle.ConstantTimeCompare([]byte(reqToken), []byte(tok)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) handleSignalCORS(w http.ResponseWriter, r *http.Request, allowedMethods string) bool {
+	if !s.validateToken(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return true
+	}
+
+	if w.Header().Get("Access-Control-Allow-Origin") == "" {
+		if origin := r.Header.Get("Origin"); origin != "" && isAllowedLocalOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
+	}
+
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Methods", allowedMethods)
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+
+	return false
+}
+
 // RegisterHandlers mounts the signaling API routes on the given mux:
 //   - GET  /api/signal/offer  → returns the compressed SDP offer
 //   - POST /api/signal/answer → accepts the receiver's SDP answer
 //   - GET  /api/signal/candidates → returns ICE candidates as JSON
 func (s *Session) RegisterHandlers(mux *http.ServeMux) {
-	setStrictCORS := func(w http.ResponseWriter, r *http.Request) {
-		if w.Header().Get("Access-Control-Allow-Origin") == "" {
-			if origin := r.Header.Get("Origin"); origin != "" && isAllowedLocalOrigin(origin) {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
-			}
-		}
-	}
-
 	// Offer endpoint — receiver fetches this after scanning the QR.
 	mux.HandleFunc("/api/signal/offer", func(w http.ResponseWriter, r *http.Request) {
-		setStrictCORS(w, r)
-		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
-			w.WriteHeader(http.StatusNoContent)
+		if s.handleSignalCORS(w, r, "GET, OPTIONS") {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -208,11 +262,7 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 
 	// Answer endpoint — receiver POSTs its SDP answer here.
 	mux.HandleFunc("/api/signal/answer", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodOptions {
-			setStrictCORS(w, r)
-			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
-			w.WriteHeader(http.StatusNoContent)
+		if s.handleSignalCORS(w, r, "POST, OPTIONS") {
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -231,7 +281,6 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		setStrictCORS(w, r)
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 
 		// Unblock WaitForAnswer.
@@ -243,11 +292,7 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 
 	// ICE candidates endpoint — receiver polls this to add remote candidates.
 	mux.HandleFunc("/api/signal/candidates", func(w http.ResponseWriter, r *http.Request) {
-		setStrictCORS(w, r)
-		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
-			w.WriteHeader(http.StatusNoContent)
+		if s.handleSignalCORS(w, r, "GET, OPTIONS") {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

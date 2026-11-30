@@ -326,17 +326,17 @@ func extractCandidateTokens(r *http.Request) []string {
 			candidates = append(candidates, v)
 		}
 	}
-	authHeader := r.Header.Get("Authorization")
-	if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-		if v := strings.TrimSpace(authHeader[7:]); v != "" {
-			candidates = append(candidates, v)
-		}
-	} else if authHeader != "" {
-		if v := strings.TrimSpace(authHeader); v != "" {
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		fields := strings.Fields(authHeader)
+		if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
+			candidates = append(candidates, fields[1])
+		} else if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
+		} else if v := strings.TrimSpace(authHeader); v != "" {
 			candidates = append(candidates, v)
 		}
 	}
-	if v := r.Header.Get("X-Beam-Token"); v != "" {
+	if v := strings.TrimSpace(r.Header.Get("X-Beam-Token")); v != "" {
 		candidates = append(candidates, v)
 	}
 	return candidates
@@ -420,7 +420,7 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			if reqHeaders != "" {
 				w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 			} else {
-				w.Header().Set("Access-Control-Allow-Headers", "Range, Content-Type, X-Beam-Token, Authorization")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, Authorization, X-Beam-Token, X-Offset")
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -431,9 +431,9 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// LocalURL returns the http://lan-ip:port URL for this session.
+// LocalURL returns the http://lan-ip:port/?token=<token> URL for this session.
 func (s *Server) LocalURL() string {
-	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
+	return s.LocalURLWithToken()
 }
 
 // LocalURLWithToken returns the http://lan-ip:port/?token=<token> URL for this session.
@@ -510,8 +510,9 @@ func (s *Server) fileSnapshot() fileSnapshot {
 }
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
 	snap := s.fileSnapshot()
+
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(FileMeta{
 		Name: snap.fileName,
 		Size: snap.fileSize,
@@ -522,10 +523,19 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
-	snap := s.fileSnapshot()
 	s.mu.Lock()
 	s.downloads++
 	count := s.downloads
+	snap := fileSnapshot{
+		filePath:   s.filePath,
+		fileName:   s.fileName,
+		fileSize:   s.fileSize,
+		isLivePipe: s.isLivePipe,
+	}
+	var liveData []byte
+	if snap.isLivePipe && s.liveBuf != nil {
+		liveData = s.liveBuf.Bytes()
+	}
 	s.mu.Unlock()
 
 	fmt.Printf("\r  Receiver connected (download #%d)…\n", count)
@@ -534,16 +544,9 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-Ranges", "bytes")
 
 	if snap.isLivePipe {
-		s.mu.RLock()
-		var data []byte
-		if s.liveBuf != nil {
-			data = s.liveBuf.Bytes()
-		}
-		s.mu.RUnlock()
-
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, snap.fileName))
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		http.ServeContent(w, r, snap.fileName, time.Time{}, bytes.NewReader(data))
+		http.ServeContent(w, r, snap.fileName, time.Time{}, bytes.NewReader(liveData))
 		return
 	}
 
@@ -871,6 +874,16 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 	if urlParam == "" {
 		http.Error(w, "missing url parameter", http.StatusBadRequest)
 		return
+	}
+
+	if parsedURL, err := url.Parse(urlParam); err == nil && parsedURL.Scheme != "" && parsedURL.Host != "" {
+		q := parsedURL.Query()
+		tok := s.SessionToken()
+		if tok != "" && q.Get("token") == "" && q.Get("s") == "" {
+			q.Set("token", tok)
+			parsedURL.RawQuery = q.Encode()
+			urlParam = parsedURL.String()
+		}
 	}
 
 	pngBytes, err := qrcode.Encode(urlParam, qrcode.Medium, 256)
