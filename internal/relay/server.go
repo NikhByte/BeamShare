@@ -320,8 +320,7 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 			} else {
 				pw.Close()
 			}
-		}
-		if pr != nil {
+		} else if pr != nil {
 			if err != nil {
 				pr.CloseWithError(err)
 			} else {
@@ -1571,6 +1570,19 @@ func (aw *activityWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type bodyErrTracker struct {
+	io.ReadCloser
+	sawBodyErr atomic.Bool
+}
+
+func (b *bodyErrTracker) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		b.sawBodyErr.Store(true)
+	}
+	return n, err
+}
+
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -1589,6 +1601,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	sess := s.getSessionFromQuery(w, r, "s")
 	if sess == nil {
 		return
+	}
+
+	origBody := r.Body
+	var bodyTracker *bodyErrTracker
+	if origBody != nil {
+		bodyTracker = &bodyErrTracker{ReadCloser: origBody}
+		r.Body = bodyTracker
 	}
 
 	reader, err := r.MultipartReader()
@@ -1658,9 +1677,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 
-			done := make(chan struct{})
-			defer close(done)
-
 			stopReader := make(chan struct{})
 			var stopReaderOnce sync.Once
 			closeStopReader := func() {
@@ -1680,36 +1696,50 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			abortRequestRead := func(abortErr error) {
 				closeStopReader()
 				errDeadline := rc.SetReadDeadline(time.Now())
-				if pipeBody, ok := r.Body.(*io.PipeReader); ok {
+				if pipeBody, ok := origBody.(*io.PipeReader); ok {
 					pipeBody.CloseWithError(abortErr)
-				} else if errDeadline != nil && r.Body != nil {
+				} else if errDeadline != nil && origBody != nil {
 					closeBodyOnce.Do(func() {
-						_ = r.Body.Close()
+						_ = origBody.Close()
 					})
 				}
 			}
 
-			timer := time.NewTimer(uploadTimeout)
-			defer timer.Stop()
+			var timerC <-chan time.Time
+			var timer *time.Timer
+			if uploadTimeout > 0 {
+				timer = time.NewTimer(uploadTimeout)
+				defer timer.Stop()
+				timerC = timer.C
+			}
+
+			done := make(chan struct{})
+			watcherDone := make(chan struct{})
+			defer func() {
+				close(done)
+				<-watcherDone
+			}()
 
 			go func() {
+				defer close(watcherDone)
 				for {
 					select {
 					case <-done:
 						return
 					case <-activity:
-						if !timer.Stop() {
-							select {
-							case <-timer.C:
-							default:
+						if timer != nil {
+							if !timer.Stop() {
+								select {
+								case <-timer.C:
+								default:
+								}
 							}
+							timer.Reset(uploadTimeout)
 						}
-						timer.Reset(uploadTimeout)
-					case <-timer.C:
+					case <-timerC:
 						timedOut.Store(true)
 						sess.CloseUploadPipesIfMatch(pr, pw, errTimeout)
 						pw.CloseWithError(errTimeout)
-						pr.CloseWithError(errTimeout)
 						abortRequestRead(errTimeout)
 						return
 					case <-r.Context().Done():
@@ -1720,7 +1750,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 							errCtx := fmt.Errorf("upload client context cancelled: %w", r.Context().Err())
 							sess.CloseUploadPipesIfMatch(pr, pw, errCtx)
 							pw.CloseWithError(errCtx)
-							pr.CloseWithError(errCtx)
 							abortRequestRead(r.Context().Err())
 							return
 						}
@@ -1729,10 +1758,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 						case <-done:
 							return
 						default:
-							errSess := fmt.Errorf("session context cancelled")
+							errSess := fmt.Errorf("session expired")
 							sess.CloseUploadPipesIfMatch(pr, pw, errSess)
 							pw.CloseWithError(errSess)
-							pr.CloseWithError(errSess)
 							abortRequestRead(errSess)
 							return
 						}
@@ -1745,15 +1773,15 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				data []byte
 				err  error
 			}
-			chunkCh := make(chan chunkResult, 10)
+			chunkCh := make(chan chunkResult, 16)
 
 			readerDone := make(chan struct{})
 			go func() {
 				defer close(readerDone)
 				defer close(chunkCh)
 				var readErr error
+				buf := make([]byte, 32*1024)
 				for {
-					buf := make([]byte, 32*1024)
 					n, err := part.Read(buf)
 					readErr = err
 					if n > 0 {
@@ -1768,6 +1796,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 					if err != nil {
+						if err != io.EOF {
+							if (bodyTracker != nil && bodyTracker.sawBodyErr.Load()) || r.Context().Err() != nil {
+								sess.CloseUploadPipesIfMatch(pr, pw, err)
+							}
+						}
 						select {
 						case chunkCh <- chunkResult{err: err}:
 						case <-stopReader:
@@ -1798,6 +1831,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			if timedOut.Load() {
 				uploadErr = errTimeout
 			}
+
 			select {
 			case <-r.Context().Done():
 				if uploadErr == nil {
@@ -1805,7 +1839,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				}
 			case <-sessDone:
 				if uploadErr == nil {
-					uploadErr = fmt.Errorf("session closed")
+					uploadErr = fmt.Errorf("session expired")
 				}
 			default:
 			}
@@ -1813,8 +1847,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			if uploadErr != nil {
 				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
 				pw.CloseWithError(uploadErr)
-				pr.CloseWithError(uploadErr)
 				abortRequestRead(uploadErr)
+			} else {
+				closeStopReader()
 			}
 			<-readerDone
 
@@ -1836,7 +1871,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			if uploadErr != nil {
 				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
 				pw.CloseWithError(uploadErr)
-				pr.CloseWithError(uploadErr)
 				uploadCompleted = true
 				w.Header().Set("Connection", "close")
 				status := http.StatusInternalServerError
