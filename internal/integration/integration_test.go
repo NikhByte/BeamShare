@@ -780,7 +780,6 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 
 	senderTxReady := make(chan struct{})
 	var isStreaming atomic.Bool
-	var senderWg sync.WaitGroup
 	var eofOnce sync.Once
 	var metaCount int32
 	var eofCount int32
@@ -795,6 +794,12 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 	filePath := filepath.Join(tempDir, "single_flight_test.bin")
 	err = os.WriteFile(filePath, testPayload, 0644)
 	require.NoError(t, err)
+
+	var senderWg sync.WaitGroup
+	defer func() {
+		senderSession.Close()
+		senderWg.Wait()
+	}()
 
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {

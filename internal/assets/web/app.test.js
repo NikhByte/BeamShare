@@ -239,11 +239,6 @@ describe('Gaze Web Receiver Test Suite', () => {
       } catch (e) {}
     }
 
-    const originalFetch = global.fetch;
-    const mockFetch = async () => new Promise(() => {});
-    global.fetch = mockFetch;
-    window.fetch = mockFetch;
-
     try {
       app.init();
 
@@ -255,15 +250,13 @@ describe('Gaze Web Receiver Test Suite', () => {
 
       assert.equal(document.documentElement.getAttribute('data-sw-ready'), 'true');
     } finally {
-      global.fetch = originalFetch;
-      window.fetch = originalFetch;
+      global.fetch = origFetch;
+      window.fetch = origWindowFetch;
       delete window.navigator.serviceWorker;
       if (typeof global.navigator !== 'undefined') {
         delete global.navigator.serviceWorker;
       }
     }
-    global.fetch = origFetch;
-    window.fetch = origWindowFetch;
   });
 
   test('Render File Metadata Card', () => {
@@ -323,6 +316,7 @@ describe('Gaze Web Receiver Test Suite', () => {
   });
 
   test('EventSource Live Stream Parsing & Handlers', async () => {
+    global.fetch = window.fetch = async () => ({ ok: false, status: 404 });
     let mockSourceInstance = null;
 
     class MockEventSource {
@@ -1141,6 +1135,18 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(app.parseSessionInput(null), null);
   });
 
+  test('Session Bearer token extraction and URL/header formatting', () => {
+    window.history.replaceState({}, '', 'http://localhost:8080/?token=testtoken123');
+    assert.equal(app.getSessionToken(), 'testtoken123');
+
+    const headers = app.getAuthHeaders({ 'Custom-Header': 'val' });
+    assert.equal(headers['Authorization'], 'Bearer testtoken123');
+    assert.equal(headers['Custom-Header'], 'val');
+
+    const fullPath = app.apiPath('/api/meta');
+    assert.ok(fullPath.includes('token=testtoken123'));
+  });
+
   test('getIceServers extracts TURN server and credentials from URL parameters during embedded offer handling', () => {
     // Mock location with turn query parameters
     dom.reconfigure({
@@ -1154,6 +1160,117 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.deepEqual(servers[0].urls, ['turn:turn.example.com:3478']);
     assert.equal(servers[0].username, 'alice');
     assert.equal(servers[0].credential, 'secret');
+  });
+
+  test('waitForBufferedAmountLow resolves immediately when bufferedAmount <= threshold', async () => {
+    let listenerAdded = false;
+    const mockDC = {
+      bufferedAmount: 100,
+      bufferedAmountLowThreshold: 0,
+      addEventListener: () => { listenerAdded = true; },
+      removeEventListener: () => {}
+    };
+
+    await app.waitForBufferedAmountLow(mockDC, 512 * 1024);
+    assert.equal(mockDC.bufferedAmountLowThreshold, 512 * 1024);
+    assert.equal(listenerAdded, false, 'Listener should not be attached if buffer is already <= threshold');
+  });
+
+  test('waitForBufferedAmountLow resolves via synchronous recheck when buffer drains during listener attachment', async () => {
+    const listeners = new Set();
+
+    const mockDC = {
+      bufferedAmount: 2 * 1024 * 1024, // starts above threshold
+      bufferedAmountLowThreshold: 0,
+      addEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.add(handler);
+          // Simulate buffer draining rapidly right when/after listener is attached
+          this.bufferedAmount = 256 * 1024;
+        }
+      },
+      removeEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.delete(handler);
+        }
+      }
+    };
+
+    let resolved = false;
+    const promise = app.waitForBufferedAmountLow(mockDC, 512 * 1024).then(() => {
+      resolved = true;
+    });
+
+    await promise;
+    assert.equal(resolved, true, 'Promise should resolve via synchronous recheck');
+    assert.equal(listeners.size, 0, 'Listener should be cleaned up after resolving');
+  });
+
+  test('waitForBufferedAmountLow resolves via event when buffer drains asynchronously', async () => {
+    const listeners = new Set();
+
+    const mockDC = {
+      bufferedAmount: 2 * 1024 * 1024,
+      bufferedAmountLowThreshold: 0,
+      addEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.add(handler);
+        }
+      },
+      removeEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.delete(handler);
+        }
+      }
+    };
+
+    let resolved = false;
+    const promise = app.waitForBufferedAmountLow(mockDC, 512 * 1024).then(() => {
+      resolved = true;
+    });
+
+    assert.equal(resolved, false, 'Promise should be pending while buffer > threshold');
+    assert.equal(listeners.size, 1);
+
+    // Simulate async buffer drain and event dispatch
+    mockDC.bufferedAmount = 100 * 1024;
+    for (const handler of Array.from(listeners)) {
+      handler();
+    }
+
+    await promise;
+    assert.equal(resolved, true, 'Promise should resolve when event fires');
+    assert.equal(listeners.size, 0, 'Listener should be cleaned up');
+  });
+
+  test('waitForBufferedAmountLow handles pre-EOF zero threshold and defaults threshold to 0', async () => {
+    const listeners = new Set();
+    const mockDC = {
+      bufferedAmount: 1024,
+      bufferedAmountLowThreshold: 512,
+      addEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.add(handler);
+          this.bufferedAmount = 0; // drains to zero during listener attachment
+        }
+      },
+      removeEventListener(type, handler) {
+        if (type === 'bufferedamountlow') {
+          listeners.delete(handler);
+        }
+      }
+    };
+
+    let resolved = false;
+    // Omit threshold argument to test default threshold = 0 for pre-EOF flush
+    const promise = app.waitForBufferedAmountLow(mockDC).then(() => {
+      resolved = true;
+    });
+
+    await promise;
+    assert.equal(mockDC.bufferedAmountLowThreshold, 0, 'Threshold should default to 0');
+    assert.equal(resolved, true, 'Promise should resolve instantly when buffer drains to 0');
+    assert.equal(listeners.size, 0, 'Listener should be cleaned up after resolving');
   });
 
   test('Client-side QR code generation renders SVG locally without external network requests', async () => {
@@ -1329,8 +1446,9 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     global.location = window.location;
     global.URLSearchParams = window.URLSearchParams;
     global.TextDecoder = require('util').TextDecoder;
-    global.FileReader = window.FileReader;
+    window.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
     global.localStorage = window.localStorage;
+    global.FileReader = window.FileReader;
 
     window.__BEAM_TEST_ENV__ = true;
 
