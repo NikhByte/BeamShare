@@ -1,68 +1,82 @@
-# Beamshare — Beam + Gaze
+# BeamShare
 
-> **Unstoppable P2P file transfer that works even on restricted college Wi-Fi.**
+BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping tool. It is built for developers and students who need to move files or stream terminal output between machines on restrictive networks (such as campus or corporate Wi-Fi) without installing a client on the receiving device.
 
----
+The sender runs a Go CLI (`beam`) that embeds a zero-install web receiver (`Gaze`). It establishes a direct WebRTC `RTCDataChannel` when possible, falls back to local HTTP streaming on the same LAN, or tunnels encrypted chunks through a standalone Go relay server (`relay`) when NAT traversal fails.
 
-## Architecture: Three-Legged System
+![Gaze Web Receiver UI](docs/media/gaze_ui.png)
 
-```
-┌─────────────────────────────────────────────────────────┐
-│  Tier A: beam CLI (Go)        → Sender                  │
-│  Tier B: Gaze Web UI (HTML)   → Receiver (Zero-install) │
-│  Tier C: Signaling (WS)       → Handshake Coordinator   │
-└─────────────────────────────────────────────────────────┘
-```
+## Install and Run
 
-## Development Phases
+### Prerequisites
+- Go 1.21+
+- Node.js 20+ (only required for running the web unit tests or Playwright E2E suite)
 
-| Phase | Status | Description |
-|:------|:-------|:------------|
-| **Phase 1** | Active | CLI Core — local HTTP server + static page embedding |
-| **Phase 2** | Pending | mDNS Discovery — `beam.local` broadcasting |
-| **Phase 3** | Pending | WebRTC Transfer — `RTCDataChannel` streaming |
-| **Phase 4** | Pending | Optical Signaling — QR code SDP handshake |
-| **Phase 5** | Pending | Live Pipe — `cat logs.txt | beam` stdin streaming |
-
-## Project Structure
-
-```
-Beamshare/
-├── cmd/
-│   └── beam/
-│       └── main.go           <- CLI entry point
-├── internal/
-│   ├── server/
-│   │   └── server.go         <- HTTP server logic
-│   ├── assets/
-│   │   └── assets.go         <- Embedded static files
-│   └── mdns/
-│       └── mdns.go           <- mDNS broadcaster (Phase 2)
-├── web/                      <- Gaze receiver UI
-│   ├── index.html
-│   ├── style.css
-│   └── app.js
-├── go.mod
-├── go.sum
-└── README.md
+### Build
+```bash
+git clone https://github.com/NikhByte/BeamShare.git
+cd BeamShare
+go build -o bin/beam ./cmd/beam
+go build -o bin/relay ./cmd/relay
 ```
 
-## Quick Start (Phase 1)
+### Usage
+```bash
+# Send a file (starts local server, prints QR code and session URL)
+./bin/beam send path/to/file.zip
+
+# Stream stdin live to a browser
+cat app.log | ./bin/beam
+
+# Run the standalone fallback relay server
+PORT=8080 ./bin/relay
+```
+
+## Security Layers
+
+Only security controls verified in the codebase are listed below:
+
+- **Ephemeral Session Token Authentication**: `beam` generates a 256-bit random session token (`crypto/rand`) at startup and requires it via `X-Beam-Token` header, `Authorization: Bearer <token>`, or `?token=` query parameter on `/api/*` endpoints. Unauthenticated requests return `401 Unauthorized`. (`internal/server/server.go`, `cmd/beam/main.go`)
+- **Strict CORS & Private Network Access (PNA) Isolation**: `internal/server/server.go` restricts `Access-Control-Allow-Origin` to exact local/LAN origins and handles PNA preflight headers.
+- **End-to-End AES-256-GCM Encryption**: Payloads sent over WebRTC or through the relay are encrypted with a 32-byte AES-GCM key. The key is passed in the URL hash fragment (`#k=...`), which browsers do not send to servers. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
+- **Bounded Frame Allocation**: `DecryptingReader` enforces a 128KB maximum frame size limit before allocating buffers to prevent OOM crashes from malformed frame headers. (`internal/relay/crypto.go`)
+- **Filename & Path Sanitization**: Untrusted upload filenames are stripped using `filepath.Base` and cleaned before writing to disk. (`internal/server/sanitize.go`, `internal/fileutil/fileutil.go`)
+- **Offline Client-Side QR Generation**: QR codes are rendered locally in SVG/Canvas (`internal/assets/web/qrcode.min.js`, `internal/assets/web/app.js`) with no third-party API calls.
+
+### Known Gaps
+- **Local HTTP Plaintext**: The local `beam` HTTP server uses plain `http://` on the LAN (standard for local ephemeral servers without a trusted TLS cert), so local network sniffing of unencrypted HTTP fallback downloads is possible if WebRTC is bypassed.
+- **Playwright E2E Local Browsers**: Cross-browser E2E tests pass in GitHub Actions CI, but require `npx playwright install` to run locally.
+
+## Edge Cases, Limits, and Stress Behaviour
+
+All numbers below were measured locally against `bin/beam` (raw output saved in [`docs/media/benchmark_raw.txt`](docs/media/benchmark_raw.txt)).
+
+### Measured Performance (Python `concurrent.futures` + `urllib.request`)
+- **Static UI (`GET /`, 200 requests, 20 concurrent workers)**:
+  - Throughput: **2,458.11 req/s**
+  - Average latency: **7.02 ms**
+  - Slowest (max) latency: **24.71 ms**
+- **Authenticated 1MB File Download (`GET /api/download`, 50 requests, 10 concurrent workers)**:
+  - Throughput: **2,518.81 req/s** (**2,518.81 MB/s**)
+  - Average latency: **3.49 ms**
+  - Slowest (max) latency: **5.76 ms**
+- **Memory Usage (`ps -o rss= -p <pid>`)**:
+  - Idle `bin/beam`: **20.93 MB** RSS
+  - After 50 concurrent 1MB downloads: **20.64 MB** RSS
+
+### Edge-Case Behaviour
+- **Empty file (`0 bytes`)**: `GET /api/download` returns `200 OK` with `Content-Length: 0`.
+- **Invalid or missing token**: `GET /api/download` returns `401 Unauthorized`.
+- **Unknown `/api/*` route**: Auth middleware rejects unauthenticated requests with `401 Unauthorized` before routing.
+- **Large files (multi-GB)**: Browser receiver uses Origin Private File System (OPFS) or Service Worker streaming (`internal/assets/web/sw.js`) instead of buffering the entire file in RAM.
+- **Relay WebRTC/HTTP stress under external WAN**: *not tested* (local loopback only).
+
+## Running Tests
 
 ```bash
-# Build
-cd Beamshare
-go build -o beam ./cmd/beam
+# Go unit & race-detector suite
+go test -race ./...
 
-# Run -- serves the Gaze receiver UI on a random local port
-./beam send myfile.pdf
+# Web UI & Service Worker unit tests (67 tests across 5 suites)
+npm test
 ```
-
-## Design Principles
-
-- **Privacy First:** STUN/TURN only for handshake. File data is Peer-to-Peer.
-- **Security:** Self-signed certs with fingerprint embedded in QR code.
-- **UX:** Beautiful QR code printed in terminal via UTF-8 blocks.
-- **Portability:** Single binary. No install on the receiver side.
-- **Zero Limits:** Direct-to-Disk chunked streaming bypasses browser memory and file size limits.
-
