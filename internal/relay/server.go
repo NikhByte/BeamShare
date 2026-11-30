@@ -55,6 +55,7 @@ type Session struct {
 	activePollers   atomic.Int32
 }
 
+// ActivePollers returns the number of active long-polling connections waiting on the session.
 func (s *Session) ActivePollers() int {
 	return int(s.activePollers.Load())
 }
@@ -209,27 +210,6 @@ func (s *Session) CloseUploadPipesIfMatch(pr *io.PipeReader, pw *io.PipeWriter, 
 }
 
 func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
-	closePipeWriter := func(w **io.PipeWriter) {
-		if *w != nil {
-			if err != nil {
-				(*w).CloseWithError(err)
-			} else {
-				(*w).Close()
-			}
-			*w = nil
-		}
-	}
-	closePipeReader := func(r **io.PipeReader) {
-		if *r != nil {
-			if err != nil {
-				(*r).CloseWithError(err)
-			} else {
-				(*r).Close()
-			}
-			*r = nil
-		}
-	}
-
 	if pr == nil && pw == nil {
 		s.closeUploadPipesLocked(err)
 		return
@@ -243,12 +223,11 @@ func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWr
 		if err != nil {
 			s.closeUploadPipesLocked(err)
 		} else {
-			if pw != nil && s.UploadPipeW == pw {
-				closePipeWriter(&s.UploadPipeW)
-			}
-			if pr != nil && s.UploadPipeR == pr {
-				closePipeReader(&s.UploadPipeR)
-				closePipeWriter(&s.UploadPipeW)
+			if pw != nil && s.UploadPipeW == pw && pr == nil {
+				s.UploadPipeW.Close()
+				s.UploadPipeW = nil
+			} else {
+				s.closeUploadPipesLocked(nil)
 			}
 		}
 	}
@@ -261,10 +240,12 @@ func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWr
 		}
 	}
 	if pr != nil && pr != uploadR {
-		if err != nil {
-			pr.CloseWithError(err)
-		} else {
-			pr.Close()
+		if pw == nil || pw == uploadW {
+			if err != nil {
+				pr.CloseWithError(err)
+			} else {
+				pr.Close()
+			}
 		}
 	}
 }
@@ -572,7 +553,11 @@ func (s *Server) SweepExpiredSessions() {
 		s.mu.Unlock()
 	}
 
-	s.SweepExpiredIPs()
+	s.SweepFailedAttempts()
+}
+
+func (s *Server) SweepFailedAttempts() {
+	s.SweepExpiredFailedAttempts()
 }
 
 func (s *Server) SweepExpiredIPs() {
@@ -753,7 +738,7 @@ func (s *Server) createSession() *Session {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 	w.Header().Set("Access-Control-Allow-Private-Network", "true")
 
 	if r.Method == http.MethodOptions {
@@ -1232,7 +1217,7 @@ func (s *Server) handleAnswer(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 		return
 	}
 
@@ -1580,7 +1565,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -1591,13 +1576,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	sess := s.getSession(r.URL.Query().Get("s"))
+	sess := s.getSessionFromQuery(w, r, "s")
 	if sess == nil {
-		sess = s.getSession(r.URL.Query().Get("session")) // try session param just in case
-		if sess == nil {
-			http.Error(w, "not found", 404)
-			return
-		}
+		return
 	}
 
 	reader, err := r.MultipartReader()
@@ -1619,7 +1600,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if part.FormName() == "file" {
-			filename := part.FileName()
+			fileName := part.FileName()
 
 			sess.mu.Lock()
 			if sess.closed {
@@ -1628,24 +1609,24 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "upload failed: session expired", http.StatusInternalServerError)
 				return
 			}
+			if sess.ctx == nil {
+				ctx, cancel := context.WithCancelCause(context.Background())
+				sess.ctx = ctx
+				sess.cancel = cancel
+			}
+			sessCtx := sess.ctx
+			sessDone := sessCtx.Done()
 			if sess.UploadPipeR != nil || sess.UploadPipeW != nil {
 				sess.closeUploadPipesIfMatchLocked(sess.UploadPipeR, sess.UploadPipeW, fmt.Errorf("replaced by new upload request"))
 			}
-
 			pr, pw := io.Pipe()
 			sess.UploadPipeR = pr
 			sess.UploadPipeW = pw
 
-			sessCtx := sess.ctx
-			var sessDone <-chan struct{}
-			if sessCtx != nil {
-				sessDone = sessCtx.Done()
-			}
-
 			// Notify sender under lock to avoid race with session close
 			if !sess.closed && sess.UploadReq != nil {
 				select {
-				case sess.UploadReq <- filename:
+				case sess.UploadReq <- fileName:
 				default:
 				}
 			}
@@ -1657,7 +1638,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				if !uploadCompleted {
 					errToClose := uploadErr
 					if errToClose == nil {
-						errToClose = r.Context().Err()
+						if err := r.Context().Err(); err != nil {
+							errToClose = fmt.Errorf("upload context cancelled: %w", err)
+						}
 					}
 					if errToClose == nil {
 						errToClose = io.ErrUnexpectedEOF
@@ -1678,13 +1661,37 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			done := make(chan struct{})
 			defer close(done)
 
+			stopReader := make(chan struct{})
+			var stopReaderOnce sync.Once
+			closeStopReader := func() {
+				stopReaderOnce.Do(func() {
+					close(stopReader)
+				})
+			}
+			defer closeStopReader()
+
 			activity := make(chan struct{}, 1)
 			aw := &activityWriter{w: pw, activity: activity}
 
 			var timedOut atomic.Bool
 			errTimeout := fmt.Errorf("upload write timeout: inactive for %v", uploadTimeout)
 			rc := http.NewResponseController(w)
-			pipeBody, _ := r.Body.(*io.PipeReader)
+			var closeBodyOnce sync.Once
+			abortRequestRead := func(abortErr error) {
+				closeStopReader()
+				errDeadline := rc.SetReadDeadline(time.Now())
+				if pipeBody, ok := r.Body.(*io.PipeReader); ok {
+					pipeBody.CloseWithError(abortErr)
+				} else if errDeadline != nil && r.Body != nil {
+					closeBodyOnce.Do(func() {
+						_ = r.Body.Close()
+					})
+				}
+				bufMu.Lock()
+				stopped = true
+				bufCond.Broadcast()
+				bufMu.Unlock()
+			}
 
 			timer := time.NewTimer(uploadTimeout)
 			defer timer.Stop()
@@ -1704,38 +1711,21 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 						timer.Reset(uploadTimeout)
 					case <-timer.C:
 						timedOut.Store(true)
-						_ = rc.SetReadDeadline(time.Now())
 						sess.CloseUploadPipesIfMatch(pr, pw, errTimeout)
 						pw.CloseWithError(errTimeout)
 						pr.CloseWithError(errTimeout)
-						if pipeBody != nil {
-							pipeBody.CloseWithError(errTimeout)
-						}
-						bufMu.Lock()
-						stopped = true
-						bufCond.Broadcast()
-						bufMu.Unlock()
+						abortRequestRead(errTimeout)
 						return
 					case <-r.Context().Done():
 						select {
 						case <-done:
 							return
 						default:
-							if errDeadline := rc.SetReadDeadline(time.Now()); errDeadline != nil && r.Body != nil {
-								_ = r.Body.Close()
-							}
 							errCtx := fmt.Errorf("upload client context cancelled: %w", r.Context().Err())
-							_ = rc.SetReadDeadline(time.Now())
 							sess.CloseUploadPipesIfMatch(pr, pw, errCtx)
 							pw.CloseWithError(errCtx)
 							pr.CloseWithError(errCtx)
-							if pipeBody != nil {
-								pipeBody.CloseWithError(r.Context().Err())
-							}
-							bufMu.Lock()
-							stopped = true
-							bufCond.Broadcast()
-							bufMu.Unlock()
+							abortRequestRead(r.Context().Err())
 							return
 						}
 					case <-sessDone:
@@ -1747,17 +1737,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 							if errSess == nil {
 								errSess = fmt.Errorf("session closed")
 							}
-							_ = rc.SetReadDeadline(time.Now())
 							sess.CloseUploadPipesIfMatch(pr, pw, errSess)
 							pw.CloseWithError(errSess)
 							pr.CloseWithError(errSess)
-							if pipeBody != nil {
-								pipeBody.CloseWithError(errSess)
-							}
-							bufMu.Lock()
-							stopped = true
-							bufCond.Broadcast()
-							bufMu.Unlock()
+							abortRequestRead(errSess)
 							return
 						}
 					}
@@ -1828,6 +1811,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			stopped = true
 			bufCond.Broadcast()
 			bufMu.Unlock()
+
 			if timedOut.Load() {
 				uploadErr = errTimeout
 			}
@@ -1836,23 +1820,21 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				if uploadErr == nil {
 					uploadErr = fmt.Errorf("upload context cancelled: %w", r.Context().Err())
 				}
-			default:
-			}
-			if uploadErr == nil && sessDone != nil {
-				select {
-				case <-sessDone:
+			case <-sessDone:
+				if uploadErr == nil {
 					uploadErr = context.Cause(sessCtx)
 					if uploadErr == nil {
 						uploadErr = fmt.Errorf("session closed")
 					}
-				default:
 				}
+			default:
 			}
+
 			if uploadErr != nil {
-				_ = rc.SetReadDeadline(time.Now())
-				if pipeBody != nil {
-					pipeBody.CloseWithError(uploadErr)
-				}
+				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
+				pw.CloseWithError(uploadErr)
+				pr.CloseWithError(uploadErr)
+				abortRequestRead(uploadErr)
 			}
 			<-readerDone
 
@@ -1861,14 +1843,22 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				pw.CloseWithError(uploadErr)
 				pr.CloseWithError(uploadErr)
 				uploadCompleted = true
-				_ = rc.SetReadDeadline(time.Now())
 				w.Header().Set("Connection", "close")
+				status := http.StatusInternalServerError
+				msg := fmt.Sprintf("upload failed: %v\n", uploadErr)
 				if timedOut.Load() || strings.Contains(uploadErr.Error(), "upload write timeout") {
-					http.Error(w, fmt.Sprintf("upload transfer failed: %v", uploadErr), http.StatusGatewayTimeout)
-				} else {
-					http.Error(w, fmt.Sprintf("upload failed: %v", uploadErr), http.StatusInternalServerError)
+					status = http.StatusGatewayTimeout
+					msg = fmt.Sprintf("upload transfer failed: %v\n", uploadErr)
 				}
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Content-Length", strconv.Itoa(len(msg)))
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, msg)
 				_ = rc.Flush()
+				if errDeadline := rc.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); errDeadline == nil {
+					_, _ = io.Copy(io.Discard, r.Body)
+				}
 				return
 			}
 
@@ -1881,9 +1871,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 
 			sess.CloseUploadPipesIfMatch(nil, pw, nil)
+			pw.Close()
 			uploadCompleted = true
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": filename})
+			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": fileName})
 			return
 		}
 		part.Close()
@@ -1892,18 +1883,18 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
-	sess := s.getSession(r.URL.Query().Get("session"))
+	sess := s.getSessionFromQuery(w, r, "session")
 	if sess == nil {
-		sess = s.getSession(r.URL.Query().Get("s"))
-		if sess == nil {
-			http.Error(w, "not found", 404)
-			return
-		}
+		return
 	}
 
 	sess.mu.Lock()
 	pr := sess.UploadPipeR
 	pw := sess.UploadPipeW
+	var sessDone <-chan struct{}
+	if sess.ctx != nil {
+		sessDone = sess.ctx.Done()
+	}
 	sess.mu.Unlock()
 
 	if pr == nil {
@@ -1925,7 +1916,6 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 
 	go func() {
-		sessDone := sess.contextDone()
 		select {
 		case <-done:
 			return
