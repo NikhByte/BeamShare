@@ -174,7 +174,6 @@ describe('Gaze Web Receiver Test Suite', () => {
     window.fetch = global.fetch;
 
     // Load qrcode.min.js and app.js
-    delete require.cache[require.resolve('./qrcode.min.js')];
     const qrcodeLib1 = require('./qrcode.min.js');
     global.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
     window.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
@@ -316,6 +315,7 @@ describe('Gaze Web Receiver Test Suite', () => {
   });
 
   test('EventSource Live Stream Parsing & Handlers', async () => {
+    global.fetch = window.fetch = async () => ({ ok: false, status: 404 });
     let mockSourceInstance = null;
 
     class MockEventSource {
@@ -868,9 +868,10 @@ describe('Gaze Web Sender Test Suite', () => {
     }
     window.RTCPeerConnection = RTCPeerConnection;
     global.RTCPeerConnection = RTCPeerConnection;
+    window.crypto = webcrypto;
+    global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
 
-    delete require.cache[require.resolve('./qrcode.min.js')];
     const qrcodeLib2 = require('./qrcode.min.js');
     global.generateQRCodeSVGDataURL = qrcodeLib2.generateQRCodeSVGDataURL;
     window.generateQRCodeSVGDataURL = qrcodeLib2.generateQRCodeSVGDataURL;
@@ -1175,6 +1176,34 @@ describe('Gaze Web Sender Test Suite', () => {
     try { window.sessionStorage.removeItem('beam_token'); } catch (e) {}
   });
 
+  test('getSessionToken and apiPath automatically extract and include session token', () => {
+    // Set URL with token parameter
+    dom.reconfigure({ url: 'http://localhost:8080/?token=sec_tok_1234567890' });
+    global.window = dom.window;
+    global.location = dom.window.location;
+    global.URLSearchParams = dom.window.URLSearchParams;
+
+    assert.equal(app.getSessionToken(), 'sec_tok_1234567890');
+    assert.equal(app.apiPath('/api/meta').includes('token=sec_tok_1234567890'), true);
+  });
+
+  test('authFetch attaches X-Beam-Token header', async () => {
+    dom.reconfigure({ url: 'http://localhost:8080/?token=test_token_abc' });
+    global.window = dom.window;
+    global.location = dom.window.location;
+    global.URLSearchParams = dom.window.URLSearchParams;
+
+    let fetchCalledWith = null;
+    global.fetch = async (url, options) => {
+      fetchCalledWith = { url, options };
+      return { ok: true, json: async () => ({}) };
+    };
+
+    await app.authFetch('http://localhost:8080/api/meta');
+    assert.notEqual(fetchCalledWith, null);
+    assert.equal(fetchCalledWith.options.headers.get('X-Beam-Token'), 'test_token_abc');
+  });
+
   test('waitForBufferedAmountLow resolves immediately when bufferedAmount <= threshold', async () => {
     let listenerAdded = false;
     const mockDC = {
@@ -1464,8 +1493,9 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     global.location = window.location;
     global.URLSearchParams = window.URLSearchParams;
     global.TextDecoder = require('util').TextDecoder;
-    global.FileReader = window.FileReader;
+    window.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
     global.localStorage = window.localStorage;
+    global.FileReader = window.FileReader;
 
     window.__BEAM_TEST_ENV__ = true;
 

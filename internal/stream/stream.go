@@ -77,6 +77,7 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 }
 
 func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
+
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = 64 * 1024
 	}

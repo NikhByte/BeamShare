@@ -295,9 +295,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				senderWg.Add(1)
 				senderMu.Unlock()
 
-				go func(ctx context.Context, reqOffset int64) {
+				go func(ctx context.Context, cancelFn context.CancelFunc, reqOffset int64) {
 					defer func() {
-						cancel()
+						cancelFn()
 						close(done)
 						cancel()
 						senderWg.Done()
@@ -315,7 +315,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 						},
 					}
 					streamFileP2P(ctx, syncedDC, filePath, filepath.Base(filePath), fileSize, reqOffset)
-				}(ctx, reqOffset)
+				}(ctx, cancel, reqOffset)
 			}
 		})
 	}

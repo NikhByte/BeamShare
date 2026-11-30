@@ -222,7 +222,7 @@ func (s *Session) checkCORSAndPNA(w http.ResponseWriter, r *http.Request, allowe
 				w.Header().Set("Vary", "Origin")
 			}
 			w.Header().Set("Access-Control-Allow-Methods", allowedMethods)
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Beam-Token")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 			w.Header().Set("Access-Control-Allow-Private-Network", "true")
 		}
 		w.WriteHeader(http.StatusNoContent)

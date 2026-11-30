@@ -262,6 +262,12 @@ func WaitBufferedAmountWithInterval(ctx context.Context, dc DataChannel, targetT
 	if dc == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dc.BufferedAmount() <= targetThreshold {
 		return nil
 	}
@@ -291,10 +297,16 @@ func WaitBufferedAmountWithInterval(ctx context.Context, dc DataChannel, targetT
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-lowChan:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() <= targetThreshold {
 				return nil
 			}
 		case <-ticker.C:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() <= targetThreshold {
 				return nil
 			}
@@ -317,11 +329,15 @@ func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.D
 	if dc == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sendEOF := func() error {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if beforeEOF != nil {
 			beforeEOF()
@@ -342,6 +358,9 @@ func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.D
 	})
 	defer dc.OnBufferedAmountLow(nil)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dc.BufferedAmount() == 0 {
 		return sendEOF()
 	}
@@ -357,10 +376,16 @@ func flushWithBeforeEOF(ctx context.Context, dc DataChannel, pollInterval time.D
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-lowChan:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() == 0 {
 				return sendEOF()
 			}
 		case <-ticker.C:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if dc.BufferedAmount() == 0 {
 				return sendEOF()
 			}
