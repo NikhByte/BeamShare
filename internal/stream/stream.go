@@ -77,7 +77,9 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 }
 
 func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
-
+	if ctx.Err() != nil {
+		return
+	}
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = 64 * 1024
 	}
@@ -183,6 +185,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 		if errRead != nil {
 			if errRead != io.EOF && opts.OnError != nil {
 				opts.OnError(fmt.Errorf("read file: %w", errRead))
+				return
 			}
 			break
 		}
@@ -223,13 +226,14 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 // Stop cancels any currently active streaming worker and waits for it to finish.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	if m.cancelFunc != nil {
-		m.cancelFunc()
-		m.cancelFunc = nil
-	}
+	cancel := m.cancelFunc
 	done := m.doneCh
+	m.cancelFunc = nil
 	m.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	if done != nil {
 		<-done
 	}
