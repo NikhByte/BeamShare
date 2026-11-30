@@ -448,8 +448,9 @@ func (s *Server) fileSnapshot() fileSnapshot {
 }
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
 	snap := s.fileSnapshot()
+
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(FileMeta{
 		Name: snap.fileName,
 		Size: snap.fileSize,
@@ -458,10 +459,19 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
-	snap := s.fileSnapshot()
 	s.mu.Lock()
 	s.downloads++
 	count := s.downloads
+	snap := fileSnapshot{
+		filePath:   s.filePath,
+		fileName:   s.fileName,
+		fileSize:   s.fileSize,
+		isLivePipe: s.isLivePipe,
+	}
+	var liveData []byte
+	if snap.isLivePipe && s.liveBuf != nil {
+		liveData = s.liveBuf.Bytes()
+	}
 	s.mu.Unlock()
 
 	fmt.Printf("\r  Receiver connected (download #%d)…\n", count)
@@ -470,16 +480,9 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-Ranges", "bytes")
 
 	if snap.isLivePipe {
-		s.mu.RLock()
-		var data []byte
-		if s.liveBuf != nil {
-			data = s.liveBuf.Bytes()
-		}
-		s.mu.RUnlock()
-
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, snap.fileName))
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		http.ServeContent(w, r, snap.fileName, time.Time{}, bytes.NewReader(data))
+		http.ServeContent(w, r, snap.fileName, time.Time{}, bytes.NewReader(liveData))
 		return
 	}
 

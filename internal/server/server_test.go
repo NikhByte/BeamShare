@@ -2406,3 +2406,116 @@ func TestConcurrentMetaDownloadAndUpload(t *testing.T) {
 	close(stopCh)
 	wg.Wait()
 }
+
+func TestConcurrentMetaAndDownloadWithUpdateSharedFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	alphaPath := filepath.Join(tmpDir, "alpha.txt")
+	betaPath := filepath.Join(tmpDir, "beta.pdf")
+	alphaContent := []byte("alpha file payload")
+	betaContent := []byte("beta file payload with pdf mime")
+
+	require.NoError(t, os.WriteFile(alphaPath, alphaContent, 0600))
+	require.NoError(t, os.WriteFile(betaPath, betaContent, 0600))
+
+	srv, err := New("", 64*1024)
+	require.NoError(t, err)
+	srv.WriteLive([]byte("initial live stream line\n"))
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	httpClient := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 32,
+		},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	token := srv.Token()
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopCh:
+				return
+			default:
+				if i%2 == 0 {
+					srv.UpdateSharedFile(alphaPath, "alpha.txt", int64(len(alphaContent)))
+				} else {
+					srv.UpdateSharedFile(betaPath, "beta.pdf", int64(len(betaContent)))
+				}
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+
+	for k := 0; k < 4; k++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					resp, err := httpClient.Get(ts.URL + "/api/meta?token=" + token)
+					if err == nil {
+						assert.Equal(t, http.StatusOK, resp.StatusCode)
+						var meta FileMeta
+						if assert.NoError(t, json.NewDecoder(resp.Body).Decode(&meta)) {
+							switch meta.Name {
+							case "live.log":
+								assert.Equal(t, int64(-1), meta.Size)
+							case "alpha.txt":
+								assert.Equal(t, int64(len(alphaContent)), meta.Size)
+								assert.Equal(t, "text/plain", meta.MIME)
+							case "beta.pdf":
+								assert.Equal(t, int64(len(betaContent)), meta.Size)
+								assert.Equal(t, "application/pdf", meta.MIME)
+							default:
+								t.Errorf("unexpected file metadata name: %q", meta.Name)
+							}
+						}
+						_, _ = io.Copy(io.Discard, resp.Body)
+						resp.Body.Close()
+					}
+					time.Sleep(1 * time.Millisecond)
+				}
+			}
+		}()
+	}
+
+	for k := 0; k < 4; k++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					resp, err := httpClient.Get(ts.URL + "/api/download?token=" + token)
+					if err == nil {
+						assert.Equal(t, http.StatusOK, resp.StatusCode)
+						body, readErr := io.ReadAll(resp.Body)
+						resp.Body.Close()
+						assert.NoError(t, readErr)
+						assert.NotEmpty(t, body)
+					}
+					time.Sleep(1 * time.Millisecond)
+				}
+			}
+		}()
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	close(stopCh)
+	wg.Wait()
+}
+
