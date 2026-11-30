@@ -67,6 +67,11 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 		if prevDone != nil {
 			<-prevDone
 		}
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
 		m.runWorker(ctx, dc, opts)
 	}()
 }
