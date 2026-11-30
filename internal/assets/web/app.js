@@ -534,8 +534,7 @@ function getSessionToken(customBackend) {
       }
     } catch (e) {}
   }
-
-  let token = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || '';
+  let token = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || '';
   if (!token) {
     const rawLocal = params.get('local') || '';
     if (rawLocal && rawLocal.includes('?')) {
@@ -571,7 +570,10 @@ function getSessionToken(customBackend) {
 function getAuthHeaders(headers = {}, customBackend) {
   const token = getSessionToken(customBackend);
   if (token) {
-    return Object.assign({}, headers, { 'Authorization': 'Bearer ' + token });
+    return Object.assign({}, headers, {
+      'Authorization': 'Bearer ' + token,
+      'X-Beam-Token': token,
+    });
   }
   return headers;
 }
@@ -599,7 +601,7 @@ function getBackendURL() {
 
 function getToken() {
   const params = new URLSearchParams(window.location.search);
-  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || null;
+  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || null;
   if (!token) {
     const local = params.get('local') || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL;
     if (local) {
@@ -661,7 +663,7 @@ function apiPath(path, customBackend) {
       }
     }
     if (!tokenParam) {
-      const extraToken = params.get('token') || params.get('t') || (typeof window !== 'undefined' && window.GAZE_TOKEN) || '';
+      const extraToken = params.get('token') || params.get('t') || (typeof window !== 'undefined' && (window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN)) || '';
       if (extraToken && extraToken !== sParam) {
         tokenParam = extraToken;
       }
@@ -698,6 +700,20 @@ function apiPath(path, customBackend) {
     return cleanBackend + fullPath;
   }
   return fullPath;
+}
+
+async function authFetch(url, options = {}, customBackend) {
+  const token = getSessionToken(customBackend);
+  const headers = new Headers(options.headers || {});
+  if (token) {
+    if (!headers.has('X-Beam-Token')) {
+      headers.set('X-Beam-Token', token);
+    }
+    if (!headers.has('Authorization')) {
+      headers.set('Authorization', 'Bearer ' + token);
+    }
+  }
+  return fetch(url, { ...options, headers });
 }
 /**
  * app.js — Gaze Receiver (Phase 4 & 5: Direct-to-Disk + Live Pipe)
@@ -2746,7 +2762,7 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      const res = await fetch(apiPath('/api/meta', localURL), { signal: controller.signal, headers: getAuthHeaders({}, localURL) });
+      const res = await authFetch(apiPath('/api/meta', localURL), { signal: controller.signal }, localURL);
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2781,7 +2797,7 @@ async function fetchMetaAndShowReady() {
     let lastFetchErr = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        res = await fetch(apiPath('/api/meta'), { headers: getAuthHeaders() });
+        res = await authFetch(apiPath('/api/meta'));
         lastFetchErr = null;
         break;
       } catch (fetchErr) {
@@ -2949,7 +2965,7 @@ async function startHTTPDownload() {
     if (initialOffset > 0) {
       headers['Range'] = `bytes=${initialOffset}-`;
     }
-    const res = await fetch(apiPath('/api/download'), { headers: getAuthHeaders(headers) });
+    const res = await authFetch(apiPath('/api/download'), { headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const reader = res.body.getReader();
@@ -3166,7 +3182,7 @@ async function startWebRTC() {
 
   if (!offer) {
     setWebRTCSub('Fetching SDP offer…');
-    const offerRes = await fetch(apiPath('/api/signal/offer'), { headers: getAuthHeaders() });
+    const offerRes = await authFetch(apiPath('/api/signal/offer'));
     if (!offerRes.ok) throw new Error(`offer fetch: HTTP ${offerRes.status}`);
     offer = await offerRes.json();
   }
@@ -3177,7 +3193,7 @@ async function startWebRTC() {
   const pc = new RTCPeerConnection({ iceServers });
 
   // Also fetch file meta in parallel.
-  const metaPromise = fetch(apiPath('/api/meta'), { headers: getAuthHeaders() }).then(r => r.json());
+  const metaPromise = authFetch(apiPath('/api/meta')).then(r => r.json());
 
   await pc.setRemoteDescription(new RTCSessionDescription(offer));
 
@@ -3208,7 +3224,7 @@ async function startWebRTC() {
 
   // 4. POST answer to sender.
   setWebRTCSub('Sending answer to sender…');
-  const answerRes = await fetch(apiPath('/api/signal/answer'), {
+  const answerRes = await authFetch(apiPath('/api/signal/answer'), {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(pc.localDescription),
@@ -3219,7 +3235,7 @@ async function startWebRTC() {
   // 5. Fetch and add ICE candidates from sender.
   setWebRTCSub('Exchanging ICE candidates…');
   try {
-    const candRes  = await fetch(apiPath('/api/signal/candidates'), { headers: getAuthHeaders() });
+    const candRes  = await authFetch(apiPath('/api/signal/candidates'));
     const cands    = await candRes.json();
     for (const c of cands) {
       await pc.addIceCandidate(new RTCIceCandidate(c));
@@ -3784,6 +3800,7 @@ async function handleUploadFile(e) {
     xhr.open('POST', apiPath('/api/upload'), true);
     const uploadToken = getSessionToken();
     if (uploadToken) {
+      xhr.setRequestHeader('X-Beam-Token', uploadToken);
       xhr.setRequestHeader('Authorization', 'Bearer ' + uploadToken);
     }
     xhr.send(formData);
@@ -5260,6 +5277,7 @@ if (typeof module !== 'undefined' && module.exports) {
     getSessionToken,
     getAuthHeaders,
     getToken,
+    authFetch,
     apiPath,
     formatBytes,
     mimeLabel,
