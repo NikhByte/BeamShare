@@ -54,6 +54,7 @@ type Session struct {
 	activePollers   atomic.Int32
 }
 
+// ActivePollers returns the number of active long-polling connections waiting on the session.
 func (s *Session) ActivePollers() int {
 	return int(s.activePollers.Load())
 }
