@@ -62,6 +62,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), body)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
@@ -78,6 +79,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	// Download file
 	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+srv.Token(), nil)
 	require.NoError(t, err)
+	downloadReq.Header.Set("X-Beam-Token", srv.AuthToken())
 
 	downloadResp, err := http.DefaultClient.Do(downloadReq)
 	require.NoError(t, err)
@@ -649,7 +651,7 @@ func TestEndToEndLiveStdinPipeStreaming(t *testing.T) {
 	srv.WriteLive([]byte("line 1\nline 2\n"))
 
 	// Connect SSE client
-	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?token="+srv.Token(), nil)
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?token="+srv.AuthToken(), nil)
 	require.NoError(t, err)
 
 	resp, err := http.DefaultClient.Do(req)

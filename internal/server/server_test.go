@@ -73,6 +73,7 @@ func TestUploadDownloadLargeFile(t *testing.T) {
 		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+token, bodyReader)
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", writer.FormDataContentType())
+		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -93,7 +94,11 @@ func TestUploadDownloadLargeFile(t *testing.T) {
 		srv.UpdateSharedFile(outName, "large_test.bin", int64(fileSize))
 
 		t.Run("Download large file", func(t *testing.T) {
-			resp, err := http.Get(ts.URL + "/api/download?token=" + token)
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
+			require.NoError(t, err)
+			req.Header.Set("X-Beam-Token", srv.AuthToken())
+
+			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
@@ -130,6 +135,7 @@ func TestUploadInterruptedFile(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), bodyReader)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 	resp, err := http.DefaultClient.Do(req)
 	if err == nil {
@@ -201,6 +207,7 @@ func TestUploadPathTraversalAndPermissions(t *testing.T) {
 			req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), bodyReader)
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", writer.FormDataContentType())
+			req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
@@ -229,7 +236,7 @@ func TestLiveStream_ClientCleanupOnUpdateSharedFile(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/live/stream?token="+srv.Token(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/live/stream?token="+srv.AuthToken(), nil)
 	require.NoError(t, err)
 
 	resp, err := http.DefaultClient.Do(req)
@@ -281,7 +288,11 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 
 	// 1. Full Download without Range header
 	t.Run("Full Download", func(t *testing.T) {
-		resp, err := http.Get(ts.URL + "/api/download?token=" + token)
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Beam-Token", srv.AuthToken())
+
+		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
 
@@ -298,6 +309,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=0-9")
+		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -316,6 +328,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=20-")
+		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -335,6 +348,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=-10")
+		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -353,6 +367,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Range", "bytes=5000-6000")
+		req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -1224,6 +1239,118 @@ func TestConcurrentMetaDownloadUpdateSharedFile(t *testing.T) {
 	wg.Wait()
 }
 
+func TestSessionTokenAuthentication_BearerAndTokenParam(t *testing.T) {
+	srv, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Verify authToken length and generation
+	assert.NotEmpty(t, srv.AuthToken())
+	assert.Equal(t, 64, len(srv.AuthToken())) // 256 bits = 32 bytes = 64 hex chars
+
+	endpoints := []string{
+		"/api/meta",
+		"/api/download",
+		"/api/upload",
+		"/api/live/stream",
+		"/api/qr?url=http%3A%2F%2Ftest",
+	}
+
+	// 1. Unauthenticated requests must return 401 Unauthorized with JSON error
+	for _, path := range endpoints {
+		t.Run("401 Unauthenticated "+path, func(t *testing.T) {
+			method := http.MethodGet
+			if path == "/api/upload" {
+				method = http.MethodPost
+			}
+			req, err := http.NewRequest(method, ts.URL+path, nil)
+			require.NoError(t, err)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+
+			var errJson map[string]string
+			err = json.NewDecoder(resp.Body).Decode(&errJson)
+			require.NoError(t, err)
+			assert.NotEmpty(t, errJson["error"])
+		})
+	}
+
+	// 2. Invalid token must return 401
+	t.Run("401 Invalid Token", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Beam-Token", "invalid_token_12345")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	})
+
+	// 3. Authenticated via X-Beam-Token header
+	t.Run("Auth via X-Beam-Token Header", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Beam-Token", srv.AuthToken())
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	// 4. Authenticated via Authorization: Bearer header
+	t.Run("Auth via Authorization Bearer Header", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+srv.AuthToken())
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	// 5. Authenticated via token query parameter
+	t.Run("Auth via token Query Param", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+srv.AuthToken(), nil)
+		require.NoError(t, err)
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	// 6. Origin reflection & CORS headers
+	t.Run("Origin Reflection without Wildcard", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+srv.AuthToken(), nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "http://example.com")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "Origin", resp.Header.Get("Vary"))
+	})
+}
+
 func TestConcurrentMetaDownloadUpdateSharedFile_Race(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -1714,6 +1841,7 @@ func TestConcurrentUpdateSharedFile(t *testing.T) {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
+				time.Sleep(1 * time.Millisecond)
 			}
 		}
 	}()
@@ -1737,6 +1865,7 @@ func TestConcurrentUpdateSharedFile(t *testing.T) {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
+				time.Sleep(1 * time.Millisecond)
 			}
 		}
 	}()
