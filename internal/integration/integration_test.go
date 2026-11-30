@@ -68,6 +68,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
+	defer os.Remove("received_source.dat")
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
@@ -827,7 +828,13 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 						if err != nil {
 							return
 						}
-						defer file.Close()
+						var closeOnce sync.Once
+						closeFile := func() {
+							closeOnce.Do(func() {
+								_ = file.Close()
+							})
+						}
+						defer closeFile()
 
 						if offset > 0 {
 							_, _ = file.Seek(offset, io.SeekStart)
@@ -857,7 +864,7 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 							}
 						}
 
-						_ = file.Close()
+						closeFile()
 
 						for dc.BufferedAmount() > 0 {
 							if dc.ReadyState() == webrtc.DataChannelStateClosed {

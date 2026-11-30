@@ -265,7 +265,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				}
 
 				senderMu.Lock()
-				if stopped {
+				if stopped || mainCtx.Err() != nil {
 					senderMu.Unlock()
 					return
 				}
@@ -281,7 +281,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					<-prevDone
 				}
 
-				if stopped {
+				if stopped || mainCtx.Err() != nil {
 					senderMu.Unlock()
 					return
 				}

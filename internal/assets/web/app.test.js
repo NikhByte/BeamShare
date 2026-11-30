@@ -1099,7 +1099,7 @@ describe('Gaze Web Sender Test Suite', () => {
     window.QRious = QRious;
     global.QRious = QRious;
 
-    if (window.HTMLCanvasElement && !window.HTMLCanvasElement.prototype.getContext) {
+    if (window.HTMLCanvasElement) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
         fillRect: () => {},
         clearRect: () => {},

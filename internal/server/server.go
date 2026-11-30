@@ -770,6 +770,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "create file error: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
+			_ = outFile.Chmod(0600)
 
 			buffer := make([]byte, 64*1024)
 			totalReceived := int64(0)

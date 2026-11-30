@@ -18,14 +18,18 @@ type DataChannel interface {
 
 // Manager manages single-flight WebRTC file stream transfers per session.
 type Manager struct {
-	mu         sync.Mutex
-	cancelFunc context.CancelFunc
-	doneCh     chan struct{}
+	mu            sync.Mutex
+	cond          *sync.Cond
+	cancelFunc    context.CancelFunc
+	activeDone    chan struct{}
+	activeWorkers int
 }
 
 // NewManager creates a new single-flight stream manager.
 func NewManager() *Manager {
-	return &Manager{}
+	m := &Manager{}
+	m.cond = sync.NewCond(&m.mu)
+	return m
 }
 
 // StreamOptions contains configuration and callbacks for a file stream transfer.
@@ -50,22 +54,34 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 	}
 
 	m.mu.Lock()
+	if m.cond == nil {
+		m.cond = sync.NewCond(&m.mu)
+	}
 	if m.cancelFunc != nil {
 		m.cancelFunc()
 	}
-	prevDone := m.doneCh
 
+	prevDone := m.activeDone
+	done := make(chan struct{})
+	m.activeDone = done
 	ctx, cancel := context.WithCancel(parentCtx)
-	doneCh := make(chan struct{})
 	m.cancelFunc = cancel
-	m.doneCh = doneCh
+	m.activeWorkers++
 	m.mu.Unlock()
 
-	go func() {
-		defer close(doneCh)
-		defer cancel()
-		if prevDone != nil {
-			<-prevDone
+	go func(waitPrev <-chan struct{}, doneCh chan struct{}) {
+		defer func() {
+			close(doneCh)
+			cancel()
+			m.mu.Lock()
+			m.activeWorkers--
+			if m.activeWorkers == 0 && m.cond != nil {
+				m.cond.Broadcast()
+			}
+			m.mu.Unlock()
+		}()
+		if waitPrev != nil {
+			<-waitPrev
 		}
 		select {
 		case <-ctx.Done():
@@ -73,7 +89,7 @@ func (m *Manager) StartStream(parentCtx context.Context, dc DataChannel, opts St
 		default:
 		}
 		m.runWorker(ctx, dc, opts)
-	}()
+	}(prevDone, done)
 }
 
 func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOptions) {
@@ -101,7 +117,13 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 		}
 		return
 	}
-	defer file.Close()
+	var closeOnce sync.Once
+	closeFile := func() {
+		closeOnce.Do(func() {
+			_ = file.Close()
+		})
+	}
+	defer closeFile()
 
 	if opts.Offset > 0 {
 		_, err = file.Seek(opts.Offset, io.SeekStart)
@@ -190,7 +212,8 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 			break
 		}
 	}
-	_ = file.Close()
+	// Release OS file handle immediately once reading completes so callers unblocking on EOF/OnComplete do not race with open handles on Windows.
+	closeFile()
 
 	// Deterministic EOF Flush (Polling)
 	// Poll until dc.BufferedAmount() == 0 or context cancels before sending EOF
@@ -222,18 +245,18 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 	}
 }
 
-// Stop cancels any currently active streaming worker and waits for workers to exit.
+// Stop cancels any currently active streaming worker and waits for all workers to finish.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	cancel := m.cancelFunc
-	done := m.doneCh
-	m.cancelFunc = nil
+	if m.cond == nil {
+		m.cond = sync.NewCond(&m.mu)
+	}
+	if m.cancelFunc != nil {
+		m.cancelFunc()
+		m.cancelFunc = nil
+	}
+	for m.activeWorkers > 0 {
+		m.cond.Wait()
+	}
 	m.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
-	}
 }
