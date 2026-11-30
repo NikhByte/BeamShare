@@ -1446,8 +1446,9 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     global.location = window.location;
     global.URLSearchParams = window.URLSearchParams;
     global.TextDecoder = require('util').TextDecoder;
-    global.FileReader = window.FileReader;
+    window.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
     global.localStorage = window.localStorage;
+    global.FileReader = window.FileReader;
 
     window.__BEAM_TEST_ENV__ = true;
 

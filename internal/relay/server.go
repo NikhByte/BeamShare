@@ -194,30 +194,30 @@ func (s *Session) CloseUploadPipesIfMatch(pr *io.PipeReader, pw *io.PipeWriter, 
 }
 
 func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
-	closePipeWriter := func(w **io.PipeWriter) {
-		if *w != nil {
+	closeUploadPair := func() {
+		hadWriter := s.UploadPipeW != nil
+		if s.UploadPipeW != nil {
 			if err != nil {
-				(*w).CloseWithError(err)
+				s.UploadPipeW.CloseWithError(err)
 			} else {
-				(*w).Close()
+				s.UploadPipeW.Close()
 			}
-			*w = nil
+			s.UploadPipeW = nil
 		}
-	}
-	closePipeReader := func(r **io.PipeReader) {
-		if *r != nil {
-			if err != nil {
-				(*r).CloseWithError(err)
-			} else {
-				(*r).Close()
+		if s.UploadPipeR != nil {
+			if !hadWriter {
+				if err != nil {
+					s.UploadPipeR.CloseWithError(err)
+				} else {
+					s.UploadPipeR.Close()
+				}
 			}
-			*r = nil
+			s.UploadPipeR = nil
 		}
 	}
 
 	if pr == nil && pw == nil {
-		closePipeWriter(&s.UploadPipeW)
-		closePipeReader(&s.UploadPipeR)
+		closeUploadPair()
 		return
 	}
 
@@ -227,15 +227,13 @@ func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWr
 
 	if matched {
 		if err != nil {
-			closePipeWriter(&s.UploadPipeW)
-			closePipeReader(&s.UploadPipeR)
+			closeUploadPair()
 		} else {
-			if pw != nil && s.UploadPipeW == pw {
-				closePipeWriter(&s.UploadPipeW)
-			}
-			if pr != nil && s.UploadPipeR == pr {
-				closePipeReader(&s.UploadPipeR)
-				closePipeWriter(&s.UploadPipeW)
+			if pw != nil && s.UploadPipeW == pw && pr == nil {
+				s.UploadPipeW.Close()
+				s.UploadPipeW = nil
+			} else {
+				closeUploadPair()
 			}
 		}
 	}
@@ -248,30 +246,13 @@ func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWr
 		}
 	}
 	if pr != nil && pr != uploadR {
-		if err != nil {
-			pr.CloseWithError(err)
-		} else {
-			pr.Close()
+		if pw == nil || pw == uploadW {
+			if err != nil {
+				pr.CloseWithError(err)
+			} else {
+				pr.Close()
+			}
 		}
-	}
-}
-
-func (s *Session) closeUploadPipesLocked(err error) {
-	if s.UploadPipeR != nil {
-		if err != nil {
-			s.UploadPipeR.CloseWithError(err)
-		} else {
-			s.UploadPipeR.Close()
-		}
-		s.UploadPipeR = nil
-	}
-	if s.UploadPipeW != nil {
-		if err != nil {
-			s.UploadPipeW.CloseWithError(err)
-		} else {
-			s.UploadPipeW.Close()
-		}
-		s.UploadPipeW = nil
 	}
 }
 
@@ -300,7 +281,7 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 
 	if pr == nil && pw == nil {
 		closePipePair(&s.DataPipeR, &s.DataPipeW)
-		closePipePair(&s.UploadPipeR, &s.UploadPipeW)
+		s.closeUploadPipesIfMatchLocked(nil, nil, err)
 		return
 	}
 
@@ -583,7 +564,11 @@ func (s *Server) SweepExpiredSessions() {
 		s.mu.Unlock()
 	}
 
-	s.SweepExpiredIPs()
+	s.SweepFailedAttempts()
+}
+
+func (s *Server) SweepFailedAttempts() {
+	s.SweepExpiredFailedAttempts()
 }
 
 func (s *Server) SweepExpiredIPs() {
@@ -1585,13 +1570,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	sess := s.getSession(r.URL.Query().Get("s"))
+	sess := s.getSessionFromQuery(w, r, "s")
 	if sess == nil {
-		sess = s.getSession(r.URL.Query().Get("session")) // try session param just in case
-		if sess == nil {
-			http.Error(w, "not found", 404)
-			return
-		}
+		return
 	}
 
 	reader, err := r.MultipartReader()
@@ -1649,7 +1630,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				if !uploadCompleted {
 					errToClose := uploadErr
 					if errToClose == nil {
-						errToClose = r.Context().Err()
+						if err := r.Context().Err(); err != nil {
+							errToClose = fmt.Errorf("upload context cancelled: %w", err)
+						}
 					}
 					if errToClose == nil {
 						errToClose = io.ErrUnexpectedEOF
@@ -1863,13 +1846,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
-	sess := s.getSession(r.URL.Query().Get("session"))
+	sess := s.getSessionFromQuery(w, r, "session")
 	if sess == nil {
-		sess = s.getSession(r.URL.Query().Get("s"))
-		if sess == nil {
-			http.Error(w, "not found", 404)
-			return
-		}
+		return
 	}
 
 	sess.mu.Lock()
