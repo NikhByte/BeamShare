@@ -36,6 +36,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
+	defer http.DefaultClient.CloseIdleConnections()
 
 	// Prepare test file
 	fileSize := 1024 * 1024 // 1MB
@@ -61,6 +62,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), body)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
@@ -77,6 +79,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	// Download file
 	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+srv.Token(), nil)
 	require.NoError(t, err)
+	downloadReq.Header.Set("X-Beam-Token", srv.AuthToken())
 
 	downloadResp, err := http.DefaultClient.Do(downloadReq)
 	require.NoError(t, err)
@@ -648,7 +651,7 @@ func TestEndToEndLiveStdinPipeStreaming(t *testing.T) {
 	srv.WriteLive([]byte("line 1\nline 2\n"))
 
 	// Connect SSE client
-	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?token="+srv.Token(), nil)
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/live/stream?token="+srv.AuthToken(), nil)
 	require.NoError(t, err)
 
 	resp, err := http.DefaultClient.Do(req)
@@ -995,13 +998,18 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 	select {
 	case <-eofReceived:
 		mu.Lock()
-		defer mu.Unlock()
 		assert.Equal(t, int32(1), atomic.LoadInt32(&metaCount), "Expected exactly 1 META header despite concurrent OFFSET requests")
 		assert.Equal(t, int32(1), atomic.LoadInt32(&eofCount), "Expected exactly 1 EOF despite concurrent OFFSET requests")
 		assert.Equal(t, testPayload, receivedBuf.Bytes(), "Received payload should match original test payload without corruption")
+		mu.Unlock()
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for single-flight transfer completion")
 	}
 
+	_ = rxPC.Close()
+	_ = senderSession.Close()
 	senderWg.Wait()
+	require.Eventually(t, func() bool {
+		return !isStreaming.Load()
+	}, 2*time.Second, 10*time.Millisecond)
 }
