@@ -583,6 +583,10 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 		pauseCtrl = pausers[0]
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -695,6 +699,10 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 
 		if ok, errPause := waitPaused(); !ok {
 			return errPause
+		}
+
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 
 		// Backpressure check: pause if buffered amount > 1MB until it drains below 512KB
