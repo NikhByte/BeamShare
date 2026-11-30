@@ -62,12 +62,13 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?token="+srv.Token(), body)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
 	req.Header.Set("X-Beam-Token", srv.AuthToken())
-	defer os.Remove("received_source.dat")
 
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
+	defer os.Remove("received_source.dat")
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
@@ -80,6 +81,7 @@ func TestEndToEndDirectHTTP(t *testing.T) {
 	// Download file
 	downloadReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+srv.Token(), nil)
 	require.NoError(t, err)
+	downloadReq.Header.Set("Authorization", "Bearer "+srv.Token())
 	downloadReq.Header.Set("X-Beam-Token", srv.AuthToken())
 
 	downloadResp, err := http.DefaultClient.Do(downloadReq)
@@ -828,7 +830,13 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 						if err != nil {
 							return
 						}
-						defer file.Close()
+						var closeOnce sync.Once
+						closeFile := func() {
+							closeOnce.Do(func() {
+								_ = file.Close()
+							})
+						}
+						defer closeFile()
 
 						if offset > 0 {
 							_, _ = file.Seek(offset, io.SeekStart)
@@ -858,7 +866,7 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 							}
 						}
 
-						_ = file.Close()
+						closeFile()
 
 						for dc.BufferedAmount() > 0 {
 							if dc.ReadyState() == webrtc.DataChannelStateClosed {

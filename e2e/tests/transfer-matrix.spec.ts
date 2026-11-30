@@ -206,7 +206,6 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // Should connect via relay and reach state-ready
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
-
       await waitForServiceWorkerReady(page);
 
       const downloadPromise = page.waitForEvent('download', { timeout: 30000 });

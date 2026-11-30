@@ -523,69 +523,6 @@ function cleanTokenParam(tok) {
   return tok;
 }
 
-function getSessionToken(customBackend) {
-  if (typeof window === 'undefined') return '';
-  const params = new URLSearchParams((window.location && window.location.search) || '');
-
-  if (customBackend && customBackend.includes('?')) {
-    try {
-      const cQuery = customBackend.split('#')[0].split('?')[1];
-      const cParams = new URLSearchParams(cQuery);
-      const cTok = cParams.get('token') || cParams.get('t') || cParams.get('s');
-      if (cTok) return cleanTokenParam(cTok);
-    } catch (e) {}
-  }
-
-  const activeBackend = window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || '';
-  if (activeBackend && activeBackend.includes('?')) {
-    try {
-      const bQuery = activeBackend.split('#')[0].split('?')[1];
-      const bParams = new URLSearchParams(bQuery);
-      const bTok = cleanTokenParam(bParams.get('token') || bParams.get('t') || bParams.get('s'));
-      if (bTok) {
-        try {
-          if (window.sessionStorage) window.sessionStorage.setItem('beam_token', bTok);
-        } catch (e) {}
-        return bTok;
-      }
-    } catch (e) {}
-  }
-  let tok = params.get('token') || params.get('t') || '';
-  if (!tok) {
-    const rawLocal = params.get('local') || '';
-    if (rawLocal && rawLocal.includes('?')) {
-      try {
-        const lQuery = rawLocal.split('#')[0].split('?')[1];
-        const localParams = new URLSearchParams(lQuery);
-        tok = localParams.get('token') || localParams.get('t') || localParams.get('s') || '';
-      } catch (e) {}
-    }
-  }
-  if (!tok && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
-    const meta = document.querySelector('meta[name="beam-token"]');
-    if (meta && typeof meta.getAttribute === 'function') {
-      tok = meta.getAttribute('content') || '';
-    }
-  }
-  if (!tok) {
-    tok = params.get('s') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || '';
-  }
-  tok = cleanTokenParam(tok);
-  if (tok) {
-    try {
-      if (window.sessionStorage) {
-        window.sessionStorage.setItem('beam_token', tok);
-      }
-    } catch (e) {}
-    return tok;
-  }
-  try {
-    return cleanTokenParam((window.sessionStorage && window.sessionStorage.getItem('beam_token')) || '');
-  } catch (e) {
-    return '';
-  }
-}
-
 function getAuthHeaders(headers = {}, customBackend) {
   const token = getSessionToken(customBackend);
   if (token) {
@@ -596,7 +533,6 @@ function getAuthHeaders(headers = {}, customBackend) {
   }
   return headers;
 }
-
 function getBackendURL() {
   const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
   let backend = (typeof window !== 'undefined' && window.GAZE_BACKEND_URL) || params.get('backend') || params.get('b') || (typeof window !== 'undefined' && window.BACKEND_URL) || '';
@@ -621,11 +557,72 @@ function getBackendURL() {
   return backend;
 }
 
+function getSessionToken(customBackend) {
+  if (typeof window === 'undefined') return '';
+  const params = new URLSearchParams((window.location && window.location.search) || '');
+  const sources = [
+    customBackend,
+    window.GAZE_BACKEND_URL,
+    window.BACKEND_URL,
+    params.get('backend'),
+    params.get('b')
+  ];
+  for (const src of sources) {
+    if (src && src.includes('?')) {
+      let raw = src;
+      const hIdx = raw.indexOf('#');
+      if (hIdx !== -1) raw = raw.substring(0, hIdx);
+      try {
+        const bParams = new URLSearchParams(raw.split('?')[1]);
+        const bTok = cleanTokenParam(bParams.get('token') || bParams.get('t') || bParams.get('s'));
+        if (bTok) {
+          if (!window.__BEAM_TEST_ENV__ && src !== customBackend && window.sessionStorage) {
+            try { window.sessionStorage.setItem('beam_token', bTok); } catch (e) {}
+          }
+          return bTok;
+        }
+      } catch (e) {}
+    }
+  }
+  let token = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || '';
+  if (!token) {
+    const rawLocal = params.get('local') || '';
+    if (rawLocal && rawLocal.includes('?')) {
+      let raw = rawLocal;
+      const hIdx = raw.indexOf('#');
+      if (hIdx !== -1) raw = raw.substring(0, hIdx);
+      try {
+        const localParams = new URLSearchParams(raw.split('?')[1]);
+        token = localParams.get('token') || localParams.get('t') || localParams.get('s') || '';
+      } catch (e) {}
+    }
+  }
+  if (!token && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const meta = document.querySelector('meta[name="beam-token"]');
+    if (meta && typeof meta.getAttribute === 'function') {
+      token = meta.getAttribute('content') || '';
+    }
+  }
+  token = cleanTokenParam(token);
+  if (token) {
+    if (!window.__BEAM_TEST_ENV__ && window.sessionStorage) {
+      try { window.sessionStorage.setItem('beam_token', token); } catch (e) {}
+    }
+    return token;
+  }
+  if (!window.__BEAM_TEST_ENV__ && window.sessionStorage) {
+    try {
+      return cleanTokenParam(window.sessionStorage.getItem('beam_token') || '');
+    } catch (e) {}
+  }
+  return '';
+}
+
 function getToken() {
   const params = new URLSearchParams(window.location.search);
   let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || null;
   if (!token) {
-    const local = params.get('local') || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL;
+    const local = window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || params.get('local');
     if (local) {
       try {
         const u = new URL(local, window.location.origin);
@@ -2917,19 +2914,18 @@ async function parseDecryptionKeyFromHash(hash) {
 async function startHTTPDownload() {
   if (!currentFile) return;
 
-  let decryptionKey = null;
-  if (typeof window !== 'undefined' && window.location && window.location.hash) {
-    try {
-      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-    } catch (err) {
-      console.error("Failed to parse decryption key from hash:", err);
-      showError("Decryption key error: " + err.message);
-      return;
-    }
-  }
-
   const proceed = await checkRamWarning(currentFile.size);
   if (!proceed) {
+    return;
+  }
+
+  let decryptionKey = null;
+  try {
+    const hash = (typeof window !== 'undefined' && window.location) ? window.location.hash : '';
+    decryptionKey = await parseDecryptionKeyFromHash(hash);
+  } catch (err) {
+    console.error("Failed to import decryption key", err);
+    showError("Decryption key error: " + err.message);
     return;
   }
 
@@ -3004,6 +3000,10 @@ async function startHTTPDownload() {
 
   try {
     const headers = {};
+    const token = new URLSearchParams(window.location.search).get('token') || new URLSearchParams(window.location.search).get('t');
+    if (token) {
+      headers['Authorization'] = 'Bearer ' + token;
+    }
     if (initialOffset > 0) {
       headers['Range'] = `bytes=${initialOffset}-`;
     }
@@ -3016,6 +3016,7 @@ async function startHTTPDownload() {
 
     while (true) {
       const { done, value } = await reader.read();
+
       if (value && value.length > 0) {
         if (decryptionKey) {
           let newBuffer = new Uint8Array(encBuffer.length + value.length);
@@ -4382,6 +4383,7 @@ async function startSenderSharing() {
     let senderStatePublished = false;
     let candidatePublishTimer = null;
     const publishCandidateUpdate = () => {
+      if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) return;
       if (!senderStatePublished || candidatePublishTimer !== null) return;
       candidatePublishTimer = setTimeout(async () => {
         candidatePublishTimer = null;

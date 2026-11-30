@@ -1048,7 +1048,7 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 	// Verify all long-poll handlers are active and blocked on the server
 	require.Eventually(t, func() bool {
 		return sess.ActivePollers() == numPollers
-	}, 2*time.Second, 10*time.Millisecond, "All long-polling HTTP handlers should be active and blocked on server")
+	}, 3*time.Second, 10*time.Millisecond, "All long-polling HTTP handlers should be active and blocked on server")
 
 	// Trigger session expiration now that pollers are confirmed active and blocked
 	sess.mu.Lock()

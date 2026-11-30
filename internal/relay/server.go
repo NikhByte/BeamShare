@@ -1986,7 +1986,15 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	pr := sess.UploadPipeR
 	pw := sess.UploadPipeW
 	var sessDone <-chan struct{}
-	if sess.ctx != nil {
+	if pr != nil {
+		if sess.ctx == nil {
+			ctx, cancel := context.WithCancelCause(context.Background())
+			if sess.closed {
+				cancel(fmt.Errorf("session closed"))
+			}
+			sess.ctx = ctx
+			sess.cancel = cancel
+		}
 		sessDone = sess.ctx.Done()
 	}
 	sess.mu.Unlock()

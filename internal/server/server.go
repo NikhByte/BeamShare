@@ -175,13 +175,13 @@ func isLocalHost(host string) bool {
 	return false
 }
 
-// ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints.
+// ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints, and local-origin CORS validation.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
 		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
 		return
 	}
-	s.mux.ServeHTTP(w, r)
+	CorsMiddleware(s.mux).ServeHTTP(w, r)
 }
 
 // Handler returns the HTTP handler wrapped with session token authentication middleware.
@@ -232,6 +232,9 @@ func (s *Server) GetLiveBacklog() []byte {
 	return nil
 }
 
+// Mux returns the underlying ServeMux.
+func (s *Server) Mux() *http.ServeMux { return s.mux }
+
 // BaseURL returns the http://lan-ip:port URL without query parameters.
 func (s *Server) BaseURL() string {
 	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
@@ -244,12 +247,12 @@ func (s *Server) SessionToken() string {
 	return s.sessionToken
 }
 
-// Token returns the session authentication token (alias for SessionToken).
+// Token returns the cryptographic session token generated for this server session.
 func (s *Server) Token() string {
 	return s.SessionToken()
 }
 
-// AuthToken returns the per-session token for authentication (alias for SessionToken).
+// AuthToken returns the per-session token for authentication.
 func (s *Server) AuthToken() string {
 	return s.SessionToken()
 }
@@ -303,8 +306,72 @@ func (s *Server) SetAllowedOrigins(origins []string) {
 	}
 }
 
-// Mux returns the underlying ServeMux.
-func (s *Server) Mux() *http.ServeMux { return s.mux }
+// isAllowedOrigin checks if the origin is a permitted local host / IP.
+func isAllowedOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return true
+		}
+	}
+	return false
+}
+
+// CorsMiddleware validates origin headers against authorized local IP/host lists rather than returning wildcard '*'.
+func CorsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && isAllowedOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
+
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, X-Beam-Token")
+			w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func extractCandidateTokens(r *http.Request) []string {
+	var candidates []string
+	q := r.URL.Query()
+	for _, key := range []string{"token", "t", "s"} {
+		if v := q.Get(key); v != "" {
+			candidates = append(candidates, v)
+		}
+	}
+	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+		fields := strings.Fields(authHeader)
+		if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
+			candidates = append(candidates, fields[1])
+		} else if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
+		} else if v := strings.TrimSpace(authHeader); v != "" {
+			candidates = append(candidates, v)
+		}
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Beam-Token")); v != "" {
+		candidates = append(candidates, v)
+	}
+	return candidates
+}
 
 func matchesConstantTime(candidate, expected string) bool {
 	if candidate == "" || expected == "" || len(candidate) != len(expected) {
@@ -317,7 +384,7 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return s.AuthMiddleware(next).ServeHTTP
 }
 
-// AuthMiddleware wraps an http.Handler to enforce session token validation and hardened CORS headers.
+// AuthMiddleware wraps an http.Handler to enforce session token validation and hardened local/trusted-origin CORS headers.
 func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Value(authCheckedKey) != nil {
@@ -331,29 +398,24 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 		s.mu.RLock()
 		expectedToken := s.sessionToken
 		trustedOrigins := append([]string(nil), s.trustedOrigins...)
-		isAllowedOrigin := normOrigin != "" && s.allowedOrigins != nil && s.allowedOrigins[normOrigin]
+		isExplicitAllowedOrigin := false
+		if normOrigin != "" && s.allowedOrigins != nil {
+			if s.allowedOrigins[normOrigin] {
+				isExplicitAllowedOrigin = true
+			} else {
+				for ao := range s.allowedOrigins {
+					if strings.EqualFold(normOrigin, ao) {
+						isExplicitAllowedOrigin = true
+						break
+					}
+				}
+			}
+		}
 		s.mu.RUnlock()
 
 		isValidToken := false
 		if expectedToken != "" {
-			q := r.URL.Query()
-			candidates := []string{
-				q.Get("s"),
-				q.Get("token"),
-				q.Get("t"),
-				strings.TrimSpace(r.Header.Get("X-Beam-Token")),
-			}
-			if authHeader := r.Header.Get("Authorization"); authHeader != "" {
-				fields := strings.Fields(authHeader)
-				if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
-					candidates = append(candidates, fields[1])
-				} else if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
-					candidates = append(candidates, strings.TrimSpace(authHeader[7:]))
-				} else {
-					candidates = append(candidates, strings.TrimSpace(authHeader))
-				}
-			}
-			for _, cand := range candidates {
+			for _, cand := range extractCandidateTokens(r) {
 				if matchesConstantTime(cand, expectedToken) {
 					isValidToken = true
 					break
@@ -371,7 +433,7 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		isPreflightAllowed := r.Method == http.MethodOptions && isAllowedOrigin
+		isPreflightAllowed := r.Method == http.MethodOptions && isExplicitAllowedOrigin
 		if !isValidToken && !isTrustedOrigin && !isPreflightAllowed {
 			// Unauthenticated responses must NOT contain wildcard CORS or PNA headers.
 			w.Header().Set("Content-Type", "application/json")
@@ -383,12 +445,11 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Authenticated request: reflect valid requesting Origin without wildcard or PNA headers
-		if rawOrigin != "" && rawOrigin != "*" {
-			if u, err := url.Parse(rawOrigin); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
-				w.Header().Set("Access-Control-Allow-Origin", rawOrigin)
-				w.Header().Set("Vary", "Origin")
-			}
+		// Authenticated request: reflect Origin ONLY for validated local hosts or explicitly trusted/allowed origins (never '*' or PNA)
+		if rawOrigin != "" && (isAllowedOrigin(rawOrigin) || isTrustedOrigin || isExplicitAllowedOrigin) {
+			w.Header().Set("Access-Control-Allow-Origin", rawOrigin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
 		}
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
 
@@ -498,6 +559,8 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		MIME: guessMIME(snap.fileName),
 	})
 }
+
+
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
@@ -747,6 +810,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "create file error: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
+			_ = outFile.Chmod(0600)
 
 			buffer := make([]byte, 64*1024)
 			totalReceived := int64(0)

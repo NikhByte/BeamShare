@@ -176,7 +176,7 @@ export function startBeamSender(options: {
     // Strip ANSI escape sequences before matching URLs
     const cleanOutput = output.replace(/\x1b\[[0-9;]*m/g, '');
 
-    // Check if output contains URLs
+    // Check if output contains URLs (preserving ?token= / ?s= on local and WebRTC URLs)
     const directLineMatch = cleanOutput.match(/(http:\/\/[^\s]+)\s+\(numeric IP\)/);
     const directFallbackMatch = cleanOutput.match(
       /http:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|192\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.\d+\.\d+\.\d+):\d+[^\s]*/
@@ -220,20 +220,14 @@ export function startBeamSender(options: {
         }
 
         if (open && !resolved) {
-          let webrtcURL: string;
-          if (webrtcMatch) {
-            const parsedWebrtc = new URL(webrtcMatch[0]);
-            parsedWebrtc.hostname = '127.0.0.1';
-            webrtcURL = parsedWebrtc.toString();
-          } else {
-            const parsedWebrtc = new URL(localURL);
-            parsedWebrtc.searchParams.set('mode', 'webrtc');
-            const sdpMatch = cleanOutput.match(/sdp=([^&\s#]+)/);
-            if (sdpMatch) {
-              parsedWebrtc.searchParams.set('sdp', sdpMatch[1]);
-            }
-            webrtcURL = parsedWebrtc.toString();
+          const webrtcURLObj = new URL(webrtcMatch ? webrtcMatch[0] : localURL);
+          webrtcURLObj.hostname = '127.0.0.1';
+          webrtcURLObj.searchParams.set('mode', 'webrtc');
+          const sdpMatch = cleanOutput.match(/sdp=([^&\s#]+)/);
+          if (sdpMatch && !webrtcURLObj.searchParams.has('sdp')) {
+            webrtcURLObj.searchParams.set('sdp', sdpMatch[1]);
           }
+          const webrtcURL = webrtcURLObj.toString();
 
           resolved = true;
           resolveParsed({

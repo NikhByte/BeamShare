@@ -258,7 +258,13 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				if err != nil {
 					return
 				}
-				defer file.Close()
+				var closeOnce sync.Once
+				closeFile := func() {
+					closeOnce.Do(func() {
+						_ = file.Close()
+					})
+				}
+				defer closeFile()
 
 				if reqOffset > 0 {
 					_, err = file.Seek(reqOffset, io.SeekStart)
@@ -329,7 +335,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 						break
 					}
 				}
-				_ = file.Close()
+				closeFile()
 
 				dc.SetBufferedAmountLowThreshold(0)
 				for dc.BufferedAmount() > 0 {
