@@ -2282,6 +2282,7 @@ async function getSWPipe(fileMeta) {
     const swReady = navigator.serviceWorker.ready;
     const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('SW ready timeout')), 10000));
     const reg = await Promise.race([swReady, timeout]);
+    if (!reg) return null;
 
     if (!navigator.serviceWorker.controller) {
       await new Promise((resolve) => {
@@ -2289,12 +2290,17 @@ async function getSWPipe(fileMeta) {
           resolve();
           return;
         }
+        let timer;
         const onControllerChange = () => {
+          clearTimeout(timer);
           navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
           resolve();
         };
         navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
-        setTimeout(resolve, 1500);
+        timer = setTimeout(() => {
+          navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+          resolve();
+        }, 1500);
       });
     }
 
@@ -2843,6 +2849,17 @@ async function parseDecryptionKeyFromHash(hash) {
 async function startHTTPDownload() {
   if (!currentFile) return;
 
+  let decryptionKey = null;
+  if (typeof window !== 'undefined' && window.location && window.location.hash) {
+    try {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    } catch (err) {
+      console.error("Failed to parse decryption key from hash:", err);
+      showError("Decryption key error: " + err.message);
+      return;
+    }
+  }
+
   const proceed = await checkRamWarning(currentFile.size);
   if (!proceed) {
     return;
@@ -2851,17 +2868,6 @@ async function startHTTPDownload() {
   startTime     = Date.now();
   receivedBytes = 0;
   totalBytes    = currentFile.size;
-
-  let decryptionKey = null;
-  if (typeof window !== 'undefined' && window.location && window.location.hash) {
-    try {
-      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
-    } catch (err) {
-      console.error("Failed to import decryption key", err);
-      showError("Decryption key error: " + err.message);
-      return;
-    }
-  }
 
   // Try to use FileSystem API for streaming to disk if supported
   const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
