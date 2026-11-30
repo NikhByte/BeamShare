@@ -1,0 +1,19 @@
+=== BeamShare Benchmark & Edge-Case Results ===
+1. Static UI (GET /): 200 requests, 20 concurrent workers
+   - Throughput: 2458.11 req/s
+   - Avg latency: 7.02 ms
+   - Slowest (max): 24.71 ms
+
+2. Authenticated 1MB File Download (GET /api/download): 50 requests, 10 concurrent workers
+   - Throughput: 2518.81 req/s (2518.81 MB/s)
+   - Avg latency: 3.49 ms
+   - Slowest (max): 5.76 ms
+
+3. Memory Usage (bin/beam RSS):
+   - Idle: 20.93 MB
+   - After 50x 1MB concurrent downloads: 20.64 MB
+
+4. Edge Cases:
+   - Empty file (0 bytes) download: 200 (len=0)
+   - Invalid token (/api/download): 401 Unauthorized
+   - Unknown API route (/api/nonexistent): 401 Unauthorized

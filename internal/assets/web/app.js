@@ -4693,6 +4693,29 @@ async function streamFileToHTTP(backend) {
   const statsEl = document.getElementById('send-stats');
 
   try {
+    let payload = senderFile;
+    if (senderEncryptionKey) {
+      const chunkSize = 64 * 1024;
+      const frames = [];
+      for (let offset = 0; offset < senderFile.size; offset += chunkSize) {
+        const slice = senderFile.slice(offset, Math.min(offset + chunkSize, senderFile.size));
+        const plainBuf = await slice.arrayBuffer();
+        const nonce = crypto.getRandomValues(new Uint8Array(12));
+        const cipherBuf = await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: nonce },
+          senderEncryptionKey,
+          plainBuf
+        );
+        const frameLen = 12 + cipherBuf.byteLength;
+        const frame = new Uint8Array(4 + frameLen);
+        new DataView(frame.buffer).setUint32(0, frameLen, false);
+        frame.set(nonce, 4);
+        frame.set(new Uint8Array(cipherBuf), 16);
+        frames.push(frame);
+      }
+      payload = new Blob(frames, { type: 'application/octet-stream' });
+    }
+
     const xhr = new XMLHttpRequest();
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) {
@@ -4721,7 +4744,7 @@ async function streamFileToHTTP(backend) {
     });
 
     xhr.open('POST', `${backend}/relay/data?session=${senderSessionID}`, true);
-    xhr.send(senderFile);
+    xhr.send(payload);
     await uploadPromise;
 
   } catch (err) {
