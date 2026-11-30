@@ -151,6 +151,7 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 		if waitPrev != nil {
 			<-waitPrev
 		}
+
 		if ctx.Err() != nil {
 			return
 		}
@@ -229,6 +230,7 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				if ctx.Err() != nil {
 					return
 				}
+
 				// Per-chunk buffer isolation: allocate independent chunk slice for every read
 				chunk := make([]byte, n)
 				copy(chunk, readBuf[:n])
@@ -256,7 +258,6 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				return
 			}
 		}
-
 		// Close file handle before buffer drain and EOF/OnComplete signaling to prevent Windows TempDir cleanup locks.
 		closeFile()
 

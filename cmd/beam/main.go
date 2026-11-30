@@ -643,7 +643,7 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 			return nil
 		}
 
-		ticker := time.NewTicker(10 * time.Millisecond)
+		ticker := time.NewTicker(5 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {
@@ -748,7 +748,6 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 			break
 		}
 	}
-
 	_ = file.Close()
 
 	// Safe EOF flush: wait for buffer to clear before sending EOF
@@ -1027,7 +1026,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 				dc.OnClose(func() {
 					pauseCtrl.Close()
-					streamCtrl.Cancel()
+					streamCtrl.Stop()
 				})
 
 				// Upload state variables for incoming files from receiver

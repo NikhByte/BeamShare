@@ -96,6 +96,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 	if ctx.Err() != nil {
 		return
 	}
+
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = 64 * 1024
 	}
@@ -183,6 +184,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 			if ctx.Err() != nil {
 				return
 			}
+
 			// Immutable Chunk Buffer Allocation:
 			// Allocate a fresh byte slice per chunk send before calling dc.Send()
 			chunk := make([]byte, n)
@@ -210,7 +212,6 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 			break
 		}
 	}
-
 	// Release OS file handle immediately once reading completes so callers unblocking on EOF/OnComplete do not race with open handles on Windows.
 	closeFile()
 
