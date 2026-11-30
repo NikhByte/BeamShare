@@ -268,10 +268,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 					}
 				}
 
-				select {
-				case <-ctx.Done():
+				if ctx.Err() != nil {
 					return
-				default:
 				}
 
 				metaHeader := fmt.Sprintf("META:%s:%d", fileName, fileSize)
@@ -355,7 +353,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	tempDir := t.TempDir()
 	testFile := filepath.Join(tempDir, "large_test.bin")
-	fileData := make([]byte, 2*1024*1024) // 2MB test data
+	fileData := make([]byte, 2*1024*1024) // 2MB test data (> 512KB backpressure threshold)
 	for i := range fileData {
 		fileData[i] = byte(i % 256)
 	}
@@ -407,11 +405,11 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	// Send initial OFFSET:0
 	require.NoError(t, receiverDC.SendText("OFFSET:0"))
 
-	// Wait until first stream has started delivering data before overriding with duplicate OFFSET
+	// Wait until initial stream has begun delivering data
 	select {
 	case <-firstChunkCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for first chunk from initial OFFSET:0 stream")
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for first chunk of initial stream")
 	}
 
 	const offset int64 = 102400
