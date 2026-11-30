@@ -130,7 +130,6 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 	go func() {
 		defer close(doneCh)
 		defer cancel()
-
 		if prevDone != nil {
 			<-prevDone
 		}
