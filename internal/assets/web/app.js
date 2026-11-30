@@ -503,6 +503,20 @@ function renderQRElements(url, canvasId, imgId) {
   return canvasRendered || imageRendered;
 }
 
+function cleanTokenParam(tok) {
+  if (!tok) return '';
+  if (tok.includes('/')) {
+    tok = tok.split('/')[0];
+  }
+  if (tok.includes('?')) {
+    tok = tok.split('?')[0];
+  }
+  if (tok.includes('&')) {
+    tok = tok.split('&')[0];
+  }
+  return tok;
+}
+
 function getSessionToken(customBackend) {
   if (typeof window === 'undefined') return '';
   const params = new URLSearchParams((window.location && window.location.search) || '');
@@ -512,7 +526,7 @@ function getSessionToken(customBackend) {
       const cQuery = customBackend.split('#')[0].split('?')[1];
       const cParams = new URLSearchParams(cQuery);
       const cTok = cParams.get('token') || cParams.get('t') || cParams.get('s');
-      if (cTok) return cTok;
+      if (cTok) return cleanTokenParam(cTok);
     } catch (e) {}
   }
 
@@ -521,41 +535,46 @@ function getSessionToken(customBackend) {
     try {
       const bQuery = activeBackend.split('#')[0].split('?')[1];
       const bParams = new URLSearchParams(bQuery);
-      const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
+      const bTok = cleanTokenParam(bParams.get('token') || bParams.get('t') || bParams.get('s'));
       if (bTok) {
-        try { sessionStorage.setItem('beam_token', bTok); } catch (e) {}
+        try {
+          if (window.sessionStorage) window.sessionStorage.setItem('beam_token', bTok);
+        } catch (e) {}
         return bTok;
       }
     } catch (e) {}
   }
-  let token = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || '';
-  if (!token) {
+  let tok = params.get('token') || params.get('t') || '';
+  if (!tok) {
     const rawLocal = params.get('local') || '';
     if (rawLocal && rawLocal.includes('?')) {
       try {
         const lQuery = rawLocal.split('#')[0].split('?')[1];
         const localParams = new URLSearchParams(lQuery);
-        token = localParams.get('token') || localParams.get('t') || localParams.get('s') || '';
+        tok = localParams.get('token') || localParams.get('t') || localParams.get('s') || '';
       } catch (e) {}
     }
   }
-  if (!token && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+  if (!tok && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
     const meta = document.querySelector('meta[name="beam-token"]');
     if (meta && typeof meta.getAttribute === 'function') {
-      token = meta.getAttribute('content') || '';
+      tok = meta.getAttribute('content') || '';
     }
   }
-
-  if (token) {
+  if (!tok) {
+    tok = params.get('s') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || '';
+  }
+  tok = cleanTokenParam(tok);
+  if (tok) {
     try {
-      if (typeof window !== 'undefined' && window.sessionStorage) {
-        window.sessionStorage.setItem('beam_token', token);
+      if (window.sessionStorage) {
+        window.sessionStorage.setItem('beam_token', tok);
       }
     } catch (e) {}
-    return token;
+    return tok;
   }
   try {
-    return (typeof window !== 'undefined' && window.sessionStorage && window.sessionStorage.getItem('beam_token')) || '';
+    return cleanTokenParam((window.sessionStorage && window.sessionStorage.getItem('beam_token')) || '');
   } catch (e) {
     return '';
   }
@@ -595,7 +614,7 @@ function getBackendURL() {
 
 function getToken() {
   const params = new URLSearchParams(window.location.search);
-  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || null;
+  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || null;
   if (!token) {
     const local = params.get('local') || params.get('backend') || params.get('b') || window.GAZE_BACKEND_URL || window.BACKEND_URL;
     if (local) {
@@ -614,7 +633,7 @@ function getToken() {
   if (!token) {
     token = params.get('s') || null;
   }
-  return token;
+  return token ? cleanTokenParam(token) : null;
 }
 
 function apiPath(path, customBackend) {
@@ -632,11 +651,11 @@ function apiPath(path, customBackend) {
       const bQuery = rawBackend.split('?')[1];
       const bParams = new URLSearchParams(bQuery);
       if (bParams.get('s')) {
-        sParam = bParams.get('s');
+        sParam = cleanTokenParam(bParams.get('s'));
         hasBackendQueryAuth = true;
       }
       if (bParams.get('token') || bParams.get('t')) {
-        tokenParam = bParams.get('token') || bParams.get('t');
+        tokenParam = cleanTokenParam(bParams.get('token') || bParams.get('t'));
         hasBackendQueryAuth = true;
       }
     }
@@ -644,20 +663,25 @@ function apiPath(path, customBackend) {
 
   if (!hasBackendQueryAuth) {
     if (!customBackend) {
-      sParam = params.get('s');
-      tokenParam = getToken() || getSessionToken();
+      sParam = cleanTokenParam(params.get('s') || '');
+      tokenParam = getToken() || getSessionToken() || '';
     } else {
-      tokenParam = getSessionToken(customBackend);
+      tokenParam = getSessionToken(customBackend) || '';
     }
   } else if (!customBackend) {
     if (!sParam) {
-      const extraS = params.get('s') || '';
+      const extraS = cleanTokenParam(params.get('s') || '');
       if (extraS && extraS !== tokenParam) {
         sParam = extraS;
       }
     }
     if (!tokenParam) {
-      const extraToken = params.get('token') || params.get('t') || (typeof window !== 'undefined' && (window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN)) || '';
+      const extraToken = cleanTokenParam(
+        params.get('token') ||
+        params.get('t') ||
+        (typeof window !== 'undefined' && (window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN)) ||
+        ''
+      );
       if (extraToken && extraToken !== sParam) {
         tokenParam = extraToken;
       }
@@ -677,17 +701,15 @@ function apiPath(path, customBackend) {
   }
 
   let fullPath = path;
-  if (!fullPath.includes('s=') && !fullPath.includes('token=')) {
-    const queryParts = [];
-    if (sParam) {
-      queryParts.push('s=' + encodeURIComponent(sParam));
-    }
-    if (tokenParam && tokenParam !== sParam) {
-      queryParts.push('token=' + encodeURIComponent(tokenParam));
-    }
-    if (queryParts.length > 0) {
-      fullPath = fullPath.includes('?') ? fullPath + '&' + queryParts.join('&') : fullPath + '?' + queryParts.join('&');
-    }
+  const queryParts = [];
+  if (sParam && !fullPath.includes('s=')) {
+    queryParts.push('s=' + encodeURIComponent(sParam));
+  }
+  if (tokenParam && tokenParam !== sParam && !fullPath.includes('token=')) {
+    queryParts.push('token=' + encodeURIComponent(tokenParam));
+  }
+  if (queryParts.length > 0) {
+    fullPath = fullPath.includes('?') ? fullPath + '&' + queryParts.join('&') : fullPath + '?' + queryParts.join('&');
   }
 
   if (cleanBackend) {
@@ -2190,13 +2212,21 @@ function initIDB() {
 async function clearIDB() {
   if (!idb) await initIDB();
   return new Promise((resolve, reject) => {
-    const tx = idb.transaction(IDB_STORE, 'readwrite');
-    tx.objectStore(IDB_STORE).clear();
-    tx.oncomplete = () => {
-      idbChunkIndex = 0;
-      resolve();
-    };
-    tx.onerror = (e) => reject(e.target.error);
+    try {
+      const tx = idb.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).clear();
+      tx.oncomplete = () => {
+        idbChunkIndex = 0;
+        resolve();
+      };
+      tx.onerror = (e) => reject(e.target ? e.target.error : e);
+    } catch (err) {
+      idb = null;
+      initIDB()
+        .then(() => clearIDB())
+        .then(resolve)
+        .catch(reject);
+    }
   });
 }
 
@@ -2703,6 +2733,7 @@ function resetState() {
   useOPFS = false;
   navigator.storage?.getDirectory().then(root => root.removeEntry('beam_temp').catch(()=>{})).catch(()=>{});
   if (idb) clearIDB().catch(console.error);
+  idb = null;
   document.getElementById('done-share-container')?.classList.add('hidden');
   
   if (!virtualViewer) {
@@ -2720,7 +2751,7 @@ async function bootstrap() {
   }
 
   const params = new URLSearchParams(window.location.search);
-  const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer');
+  const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer') || window.location.search.includes('mode=webrtc');
   let localURL = params.get('local');
   const backendParam = params.get('backend') || params.get('b');
   const sessionID = params.get('s') || getSessionToken();
@@ -3370,6 +3401,7 @@ async function startWebRTC() {
     startTime     = Date.now();
     updateProgress(initialOffset / totalBytes || 0);
 
+
     await new Promise((resolve, reject) => {
       dc.binaryType = 'arraybuffer';
       let offsetSent = false;
@@ -3392,17 +3424,23 @@ async function startWebRTC() {
         }
       }
 
+      let encBuffer = new Uint8Array(0);
+      let msgChain = Promise.resolve();
+      let transferFailed = false;
+
       const chunkQueue = new SequentialChunkQueue({
         highWatermark: 16 * 1024 * 1024,
         lowWatermark: 4 * 1024 * 1024,
         dataChannel: dc,
         onError: (err) => {
+          transferFailed = true;
           if (err.name === 'QuotaExceededError' || err.code === 22 || (err.message && (err.message.includes('Quota') || err.message.includes('disk is full')))) {
             showError("Transfer failed: Device disk is full.");
           } else {
             showError(`Transfer failed: ${err.message}`);
           }
           try { dc.close(); } catch (e) {}
+          if (pc) try { pc.close(); } catch (e) {}
           reject(err);
         },
         writeHandler: async (chunk) => {
@@ -3426,62 +3464,63 @@ async function startWebRTC() {
         }
       });
 
-      let msgEncBuffer = new Uint8Array(0);
-      let decryptChain = Promise.resolve();
-
       dc.onmessage = (e) => {
-        if (decryptionKey) {
-          decryptChain = decryptChain.then(async () => {
-            if (typeof e.data === 'string') {
-              if (e.data === "EOF") {
-                if (msgEncBuffer.length > 0) {
-                  throw new Error("Truncated encrypted frame before EOF");
-                }
-                chunkQueue.enqueueEOF();
-                try {
-                  await chunkQueue.drain();
-                } catch (err) {
-                  // Handled in chunkQueue onError callback
-                  return;
-                }
-                if (diskWritableStream) {
-                  await diskWritableStream.close();
-                  if (useOPFS) {
-                    const file = await diskFileHandle.getFile();
-                    triggerSave(file, currentFile.name);
-                  }
-                } else if (swPipePort) {
-                  swPipePort.postMessage("EOF");
-                } else {
-                  let finalBlob;
-                  if (useIndexedDB) {
-                    finalBlob = await getAllChunksIDB(currentFile.mime);
-                    await clearIDB();
-                  } else {
-                    finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
-                  }
-                  triggerSave(finalBlob, currentFile.name);
-                }
-                resolve();
+        msgChain = msgChain.then(async () => {
+          if (transferFailed) {
+            return;
+          }
+          if (typeof e.data === 'string') {
+            if (e.data === "EOF") {
+              if (decryptionKey && encBuffer.length > 0) {
+                throw new Error("Incomplete encrypted frame remaining at EOF");
               }
-              return;
+              chunkQueue.enqueueEOF();
+              try {
+                await chunkQueue.drain();
+              } catch (drainErr) {
+                // Handled in chunkQueue onError callback
+                return;
+              }
+              if (diskWritableStream) {
+                await diskWritableStream.close();
+                if (useOPFS) {
+                  const file = await diskFileHandle.getFile();
+                  triggerSave(file, currentFile.name);
+                }
+              } else if (swPipePort) {
+                swPipePort.postMessage("EOF");
+              } else {
+                let finalBlob;
+                if (useIndexedDB) {
+                  finalBlob = await getAllChunksIDB(currentFile.mime);
+                  await clearIDB();
+                } else {
+                  finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
+                }
+                triggerSave(finalBlob, currentFile.name);
+              }
+              resolve();
             }
+            return;
+          }
 
-            const value = new Uint8Array(e.data);
-            let newBuffer = new Uint8Array(msgEncBuffer.length + value.length);
-            newBuffer.set(msgEncBuffer, 0);
-            newBuffer.set(value, msgEncBuffer.length);
-            msgEncBuffer = newBuffer;
+          const value = new Uint8Array(e.data);
 
-            while (msgEncBuffer.length >= 4) {
-              const dv = new DataView(msgEncBuffer.buffer, msgEncBuffer.byteOffset, msgEncBuffer.byteLength);
+          if (decryptionKey) {
+            let newBuffer = new Uint8Array(encBuffer.length + value.length);
+            newBuffer.set(encBuffer, 0);
+            newBuffer.set(value, encBuffer.length);
+            encBuffer = newBuffer;
+
+            while (encBuffer.length >= 4) {
+              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
               const frameLen = dv.getUint32(0, false);
               if (frameLen < 12) {
-                throw new Error("Invalid frame length: shorter than 12-byte nonce size");
+                throw new Error("Invalid frame length: smaller than nonce size");
               }
-              if (msgEncBuffer.length >= 4 + frameLen) {
-                const frame = msgEncBuffer.slice(4, 4 + frameLen);
-                msgEncBuffer = msgEncBuffer.slice(4 + frameLen);
+              if (encBuffer.length >= 4 + frameLen) {
+                const frame = encBuffer.slice(4, 4 + frameLen);
+                encBuffer = encBuffer.slice(4 + frameLen);
 
                 const nonce = new Uint8Array(frame.subarray(0, 12));
                 const ciphertext = new Uint8Array(frame.subarray(12));
@@ -3493,8 +3532,8 @@ async function startWebRTC() {
                     decryptionKey,
                     ciphertext
                   );
-                } catch (decryptErr) {
-                  throw new Error("Decryption failed: " + (decryptErr.message || String(decryptErr)));
+                } catch (decErr) {
+                  throw new Error("Decryption failed: " + (decErr.message || String(decErr)));
                 }
 
                 const decValue = new Uint8Array(decrypted);
@@ -3503,57 +3542,17 @@ async function startWebRTC() {
                 break;
               }
             }
-          }).catch((err) => {
-            showError(`Transfer failed: ${err.message}`);
-            try { dc.close(); } catch (closeErr) {}
-            reject(err);
-          });
-        } else {
-          try {
-            if (typeof e.data === 'string') {
-              if (e.data === "EOF") {
-                chunkQueue.enqueueEOF();
-                chunkQueue.drain().then(async () => {
-                  try {
-                    if (diskWritableStream) {
-                      await diskWritableStream.close();
-                      if (useOPFS) {
-                        const file = await diskFileHandle.getFile();
-                        triggerSave(file, currentFile.name);
-                      }
-                    } else if (swPipePort) {
-                      swPipePort.postMessage("EOF");
-                    } else {
-                      let finalBlob;
-                      if (useIndexedDB) {
-                        finalBlob = await getAllChunksIDB(currentFile.mime);
-                        await clearIDB();
-                      } else {
-                        finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
-                      }
-                      triggerSave(finalBlob, currentFile.name);
-                    }
-                    resolve();
-                  } catch (closeErr) {
-                    showError(`Transfer failed: ${closeErr.message}`);
-                    try { dc.close(); } catch (e) {}
-                    reject(closeErr);
-                  }
-                }).catch((err) => {
-                  // Handled in chunkQueue onError callback
-                });
-              }
-              return;
-            }
-
-            const chunk = new Uint8Array(e.data);
-            chunkQueue.enqueue(chunk);
-          } catch (err) {
-            showError(`Transfer failed: ${err.message}`);
-            try { dc.close(); } catch (closeErr) {}
-            reject(err);
+          } else {
+            chunkQueue.enqueue(value);
           }
-        }
+        }).catch((err) => {
+          if (transferFailed) return;
+          transferFailed = true;
+          showError(`Transfer failed: ${err.message}`);
+          try { dc.close(); } catch (e) {}
+          if (pc) try { pc.close(); } catch (e) {}
+          reject(err);
+        });
       };
 
       dc.onerror = (e) => reject(new Error('data channel error: ' + e));
@@ -4569,7 +4568,7 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
     while ((dc && dc.bufferedAmount > 1024 * 1024) || senderPaused) {
       if (!dc || dc.readyState !== 'open') throw new Error("Data channel is no longer open");
       if (dc.bufferedAmount > 1024 * 1024) {
-        await waitForBufferedAmountLow(dc, 512 * 1024);
+        await waitForDataChannelBuffer(dc, 1024 * 1024, 512 * 1024);
       } else if (senderPaused) {
         await new Promise(resolve => setTimeout(resolve, 10));
       }
@@ -4961,7 +4960,7 @@ function getVersionBits(version) {
 function generateQRCodeSVG(text) {
   const utf8Encoder = new (typeof TextEncoder !== 'undefined' ? TextEncoder : require('util').TextEncoder)();
   const textBytes = utf8Encoder.encode(text);
-  
+
   let ver = 1;
   while (ver <= 40) {
     const spec = QR_VERSIONS_L[ver];

@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -242,6 +243,26 @@ func TestServer_SessionEnumerationRateLimited(t *testing.T) {
 	}
 
 	assert.True(t, rateLimited, "Brute force session enumeration should trigger HTTP 429 Too Many Requests")
+}
+
+func TestServer_HandleQR(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+
+	// Missing url parameter
+	req := httptest.NewRequest(http.MethodGet, "/api/qr", nil)
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+
+	// Valid url parameter
+	req = httptest.NewRequest(http.MethodGet, "/api/qr?url=http%3A%2F%2Flocalhost%3A8080%2F%3Fs%3Dtest%23k%3Dsecretkey", nil)
+	rr = httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, "image/png", rr.Header().Get("Content-Type"))
+	assert.True(t, len(rr.Body.Bytes()) > 0, "QR code response should contain PNG image bytes")
 }
 
 func TestServer_FailedIPAttemptsSweptOnInterval(t *testing.T) {
@@ -2999,8 +3020,51 @@ func TestServer_ReassignUploadPipesClosesPreviousPipes(t *testing.T) {
 	assert.Error(t, errWrite, "Previous UploadPipeW should be closed")
 }
 
+func TestServer_GoroutineLeakPrevention(t *testing.T) {
+	srv := NewServerWithConfig(50*time.Millisecond, 10*time.Millisecond)
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	initialGoroutines := runtime.NumGoroutine()
+
+	// Spawn 10 concurrent long-polling requests across 10 sessions
+	numSessions := 10
+	var wg sync.WaitGroup
+	wg.Add(numSessions)
+
+	for i := 0; i < numSessions; i++ {
+		sess := srv.createSession()
+		go func(id string) {
+			defer wg.Done()
+			client := newTestHTTPClient()
+			defer client.CloseIdleConnections()
+			resp, err := client.Get(ts.URL + "/relay/poll?session=" + id)
+			if err == nil {
+				resp.Body.Close()
+			}
+		}(sess.ID)
+	}
+
+	// Wait for all poll goroutines to complete after session expiration
+	wg.Wait()
+
+	// Ensure all sessions are purged
+	assert.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.sessions) == 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Verify goroutine count returns to baseline
+	assert.Eventually(t, func() bool {
+		return runtime.NumGoroutine() <= initialGoroutines+2
+	}, 2*time.Second, 10*time.Millisecond, "Goroutine count did not return to baseline")
+}
+
 func TestServer_UploadAndPullPipeCleanupOnSessionExpiration(t *testing.T) {
-	srv := NewServerWithConfig(250*time.Millisecond, 20*time.Millisecond)
+	srv := NewServerWithConfig(10*time.Second, 20*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
@@ -3082,6 +3146,11 @@ func TestServer_UploadAndPullPipeCleanupOnSessionExpiration(t *testing.T) {
 		pullErrCh <- err
 	}()
 
+	// Expire session shortly after pull starts so background sweeper tears down active upload/pull pipes
+	sess.mu.Lock()
+	sess.expiresAt = time.Now().Add(50 * time.Millisecond)
+	sess.mu.Unlock()
+
 	// Wait for session to expire via background sweeper
 	require.Eventually(t, func() bool {
 		return srv.GetSession(sessID) == nil
@@ -3146,6 +3215,118 @@ func TestServer_UploadPipeCleanupWhenNil(t *testing.T) {
 	assert.Nil(t, sess.UploadPipeW)
 	assert.Nil(t, sess.DataPipeR)
 	assert.Nil(t, sess.DataPipeW)
+}
+
+func TestSanitizeFilename(t *testing.T) {
+	testCases := []struct {
+		input    string
+		expected string
+	}{
+		{"../../evil.sh", "evil.sh"},
+		{"..\\..\\evil.bat", "evil.bat"},
+		{"/etc/passwd", "passwd"},
+		{"nested/dir/sub/data.dat", "data.dat"},
+		{"nested\\dir\\sub\\data.dat", "data.dat"},
+		{"....", "upload.bin"},
+		{"././.", "upload.bin"},
+		{"\\\\", "upload.bin"},
+		{"", "upload.bin"},
+		{"\x00", "upload.bin"},
+		{"evil\x00.sh", "evil.sh"},
+		{"valid_file.txt", "valid_file.txt"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.input, func(t *testing.T) {
+			result := SanitizeFilename(tc.input)
+			assert.Equal(t, tc.expected, result)
+		})
+	}
+}
+
+func TestServer_HandleUploadFilenameSanitization(t *testing.T) {
+	relayServer := NewServer()
+	defer relayServer.Stop()
+
+	ts := httptest.NewServer(relayServer)
+	defer ts.Close()
+
+	client := NewClient(ts.URL)
+	testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer testCancel()
+
+	sessID, err := client.Register(testCtx)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		inputFilename    string
+		expectedFilename string
+	}{
+		{"../../evil.sh", "evil.sh"},
+		{"..\\..\\evil.bat", "evil.bat"},
+		{"/etc/passwd", "passwd"},
+		{"....", "upload.bin"},
+		{"", "upload.bin"},
+	}
+
+	httpClient := newTestHTTPClient()
+	defer httpClient.CloseIdleConnections()
+
+	for _, tc := range testCases {
+		t.Run(tc.inputFilename, func(t *testing.T) {
+			bodyBuf := new(bytes.Buffer)
+			mw := multipart.NewWriter(bodyBuf)
+			part, errPart := mw.CreateFormFile("file", tc.inputFilename)
+			require.NoError(t, errPart)
+			_, errWrite := part.Write([]byte("dummy content"))
+			require.NoError(t, errWrite)
+			require.NoError(t, mw.Close())
+
+			req, errReq := http.NewRequestWithContext(testCtx, http.MethodPost, ts.URL+"/api/upload?s="+sessID, bodyBuf)
+			require.NoError(t, errReq)
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+
+			type uploadResult struct {
+				resp *http.Response
+				err  error
+			}
+			uploadCh := make(chan uploadResult, 1)
+
+			go func() {
+				resp, errDo := httpClient.Do(req)
+				uploadCh <- uploadResult{resp: resp, err: errDo}
+			}()
+
+			// Verify that long-polling gets the sanitized filename
+			cmd, errPoll := client.Poll(testCtx)
+			require.NoError(t, errPoll)
+			assert.Equal(t, "upload", cmd.Action)
+			assert.Equal(t, tc.expectedFilename, cmd.Filename)
+
+			// Pull data to unblock upload streaming
+			rc, errDl := client.DownloadData()
+			require.NoError(t, errDl)
+			downloaded, errCopy := io.ReadAll(rc)
+			rc.Close()
+			require.NoError(t, errCopy)
+			assert.Equal(t, "dummy content", string(downloaded))
+
+			select {
+			case res := <-uploadCh:
+				require.NoError(t, res.err)
+				defer res.resp.Body.Close()
+				assert.Equal(t, http.StatusOK, res.resp.StatusCode)
+
+				var respBody map[string]interface{}
+				errJSON := json.NewDecoder(res.resp.Body).Decode(&respBody)
+				require.NoError(t, errJSON)
+				assert.Equal(t, "ok", respBody["status"])
+				assert.Equal(t, tc.expectedFilename, respBody["filename"])
+			case <-time.After(3 * time.Second):
+				t.Fatal("upload request timed out waiting for response")
+			}
+		})
+	}
 }
 
 func TestServer_UploadPipeCleanupOnContextCancellation(t *testing.T) {

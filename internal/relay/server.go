@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +19,7 @@ import (
 	"time"
 
 	"github.com/beamshare/beam/internal/assets"
-	"github.com/skip2/go-qrcode"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 type DownloadRequest struct {
@@ -904,12 +905,19 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctxDone := sess.ensureContextDone()
+	select {
+	case <-ctxDone:
+		log.Printf("relay: session %s expired during poll", sess.ID)
+		http.Error(w, "session expired", http.StatusGone)
+		return
+	default:
+	}
+
 	if dlReq, ok := sess.DequeueDownload(); ok {
 		respondWithDownload(w, dlReq)
 		return
 	}
-
-	ctxDone := sess.ensureContextDone()
 
 	sess.activePollers.Add(1)
 	defer sess.activePollers.Add(-1)
@@ -1544,6 +1552,20 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 	w.Write(pngBytes)
 }
 
+// SanitizeFilename cleans an untrusted filename to prevent path traversal vulnerabilities.
+// It strips null bytes, path separators, and relative directory traversal markers.
+// If the sanitized filename is empty, it falls back to "upload.bin".
+func SanitizeFilename(name string) string {
+	clean := strings.ReplaceAll(name, "\x00", "")
+	clean = strings.ReplaceAll(clean, "\\", "/")
+	cleanBase := filepath.Base(filepath.Clean(clean))
+	cleanBase = strings.Trim(cleanBase, "\x00./\\")
+	if cleanBase == "" {
+		return "upload.bin"
+	}
+	return cleanBase
+}
+
 type activityWriter struct {
 	w        io.Writer
 	activity chan struct{}
@@ -1619,7 +1641,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if part.FormName() == "file" {
-			fileName := part.FileName()
+			cleanBase := SanitizeFilename(part.FileName())
 
 			sess.mu.Lock()
 			if sess.closed {
@@ -1645,7 +1667,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			// Notify sender under lock to avoid race with session close
 			if !sess.closed && sess.UploadReq != nil {
 				select {
-				case sess.UploadReq <- fileName:
+				case sess.UploadReq <- cleanBase:
 				default:
 				}
 			}
@@ -1903,7 +1925,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			pw.Close()
 			uploadCompleted = true
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": fileName})
+			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": cleanBase})
 			return
 		}
 		part.Close()

@@ -583,6 +583,10 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 		pauseCtrl = pausers[0]
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -639,7 +643,7 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 			return nil
 		}
 
-		ticker := time.NewTicker(10 * time.Millisecond)
+		ticker := time.NewTicker(5 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {
@@ -695,6 +699,10 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 
 		if ok, errPause := waitPaused(); !ok {
 			return errPause
+		}
+
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 
 		// Backpressure check: pause if buffered amount > 1MB until it drains below 512KB
@@ -873,6 +881,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	fmt.Printf("  %s\n", dimStr("Setting up WebRTC session…"))
 	streamSender := p2p.NewStreamSender()
 	session, err := signaling.NewSession(iceServers, discoveryTimeout)
+	if err == nil {
+		session.SetToken(srv.Token())
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  warn: WebRTC unavailable (%v) — HTTP-only mode\n", err)
 	} else {
@@ -965,16 +976,15 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 								fmt.Println("  ✅ Relay Transfer Complete!")
 							}
 						} else if cmd.Action == "upload" {
-							sanitizedFilename := sanitizeFilename(cmd.Filename)
-							fmt.Printf("\n  [Relay] Bridge active! Receiving HTTP Upload from relay (%s)...\n", sanitizedFilename)
+							cleanName := relay.SanitizeFilename(cmd.Filename)
+							fmt.Printf("\n  [Relay] Bridge active! Receiving HTTP Upload from relay (%s)...\n", cleanName)
 							rc, err := relClient.DownloadData()
 							if err != nil {
 								fmt.Printf("  Error downloading from relay: %v\n", err)
 								continue
 							}
 
-							cleanBase := server.SanitizeFilename(cmd.Filename, "upload.bin")
-							outName := "received_" + cleanBase
+							outName := "received_" + cleanName
 							outFile, err := os.Create(outName)
 							if err != nil {
 								fmt.Printf("  Error creating file: %v\n", err)
@@ -997,7 +1007,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									elapsed.Seconds(),
 									ui.FormatBytes(int64(speed)),
 								)
-								srv.UpdateSharedFile(outName, cleanBase, copied)
+								srv.UpdateSharedFile(outName, cleanName, copied)
 							}
 						}
 					}
@@ -1526,7 +1536,6 @@ func downloadFile(code string, keyOverride ...string) error {
 			return fmt.Errorf("invalid encryption key length: expected 32 bytes, got %d", len(keyBytes))
 		}
 	}
-
 	buildAuthQuery := func() string {
 		q := url.Values{}
 		if s != "" {
