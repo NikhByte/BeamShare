@@ -77,13 +77,23 @@ func (pc *pauseController) Close() {
 	pc.mu.Unlock()
 }
 
+func (pc *pauseController) Wake() {
+	pc.mu.Lock()
+	pc.cond.Broadcast()
+	pc.mu.Unlock()
+}
+
 func (pc *pauseController) WaitIfPaused() bool {
+	return pc.WaitIfPausedCtx(context.Background())
+}
+
+func (pc *pauseController) WaitIfPausedCtx(ctx context.Context) bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	for pc.paused && !pc.closed {
+	for pc.paused && !pc.closed && ctx.Err() == nil {
 		pc.cond.Wait()
 	}
-	return !pc.closed
+	return !pc.closed && ctx.Err() == nil
 }
 
 func (pc *pauseController) WaitIfPausedContext(ctx context.Context) bool {

@@ -1408,3 +1408,69 @@ func BenchmarkDecryptingReaderPerFrameNoInitAlloc(b *testing.B) {
 		}
 	}
 }
+
+func TestDecryptingReader_MaxFrameLengthBounds(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	for _, claimLength := range []uint32{MaxFrameLength + 1, 10 * 1024 * 1024, 0xFFFFFFFF} {
+		buf := new(bytes.Buffer)
+		binary.Write(buf, binary.BigEndian, claimLength)
+		buf.Write(make([]byte, 100))
+
+		decReader, err := NewDecryptingReader(buf, key)
+		if err != nil {
+			t.Fatalf("NewDecryptingReader failed: %v", err)
+		}
+
+		out := make([]byte, 64)
+		_, err = decReader.Read(out)
+		if !errors.Is(err, ErrFrameTooLarge) {
+			t.Fatalf("expected ErrFrameTooLarge for length %d, got %v", claimLength, err)
+		}
+		if buf.Len() != 100 {
+			t.Fatalf("expected 100 unread payload bytes for length %d, got %d", claimLength, buf.Len())
+		}
+	}
+}
+
+func TestDecryptingReader_ZeroPerReadAllocations(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	plainData := make([]byte, 64*1024)
+	encReader, err := NewEncryptingReader(bytes.NewReader(plainData), key)
+	if err != nil {
+		t.Fatalf("NewEncryptingReader failed: %v", err)
+	}
+
+	singleFrame, err := io.ReadAll(encReader)
+	if err != nil {
+		t.Fatalf("failed to read single frame: %v", err)
+	}
+
+	repeater := &repeatingReader{data: singleFrame}
+	decReader, err := NewDecryptingReader(repeater, key)
+	if err != nil {
+		t.Fatalf("NewDecryptingReader failed: %v", err)
+	}
+
+	out := make([]byte, 64*1024)
+	if _, err := decReader.Read(out); err != nil {
+		t.Fatalf("warmup Read failed: %v", err)
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		n, err := decReader.Read(out)
+		if err != nil || n != len(plainData) {
+			t.Fatalf("Read failed during AllocsPerRun: n=%d, err=%v", n, err)
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("expected 0 per-read heap allocations, got %f", allocs)
+	}
+}
