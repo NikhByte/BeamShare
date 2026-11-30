@@ -913,7 +913,7 @@ describe('Gaze Web Sender Test Suite', () => {
         // Ensure global encryption key was created
     assert.notEqual(app.get_senderEncryptionKey(), null);
 
-    // Verify send-qr-img src uses local client-side Data URL without third-party calls
+    // Verify send-qr-img src uses client-side rendering or local /api/qr endpoint
     const sendQrImg = document.getElementById('send-qr-img');
     assert.notEqual(sendQrImg, null);
     assert.equal(sendQrImg.src.startsWith('data:image/'), true);
@@ -1162,6 +1162,20 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(servers[0].credential, 'secret');
   });
 
+  test('getSessionToken and apiPath include token parameter in API paths', () => {
+    // Test with GAZE_SESSION_TOKEN global
+    window.GAZE_SESSION_TOKEN = 'test-token-12345';
+    assert.equal(app.getSessionToken(), 'test-token-12345');
+    const pathWithToken = app.apiPath('/api/meta');
+    assert.ok(pathWithToken.includes('token=test-token-12345'), 'apiPath should append token parameter');
+
+    const pathWithMultipleParams = app.apiPath('/api/qr?url=http%3A%2F%2Ftest');
+    assert.ok(pathWithMultipleParams.includes('&token=test-token-12345'), 'apiPath should append &token when ? exists');
+
+    delete window.GAZE_SESSION_TOKEN;
+    try { window.sessionStorage.removeItem('beam_token'); } catch (e) {}
+  });
+
   test('getSessionToken and apiPath automatically extract and include session token', () => {
     // Set URL with token parameter
     dom.reconfigure({ url: 'http://localhost:8080/?token=sec_tok_1234567890' });
@@ -1332,6 +1346,11 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(app.getSessionToken(), 'sec_tok_12345');
     assert.equal(app.apiPath('/api/meta'), 'http://localhost:8080/api/meta?token=sec_tok_12345');
     assert.equal(app.apiPath('/api/qr?url=abc'), 'http://localhost:8080/api/qr?url=abc&token=sec_tok_12345');
+
+    dom.reconfigure({ url: 'http://localhost:8080/' });
+    global.window = dom.window;
+    global.location = dom.window.location;
+    global.URLSearchParams = dom.window.URLSearchParams;
   });
 });
 

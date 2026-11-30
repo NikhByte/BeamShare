@@ -873,6 +873,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	fmt.Printf("  %s\n", dimStr("Setting up WebRTC session…"))
 	streamSender := p2p.NewStreamSender()
 	session, err := signaling.NewSession(iceServers, discoveryTimeout)
+	if err == nil {
+		session.SetToken(srv.Token())
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  warn: WebRTC unavailable (%v) — HTTP-only mode\n", err)
 	} else {
@@ -1525,7 +1528,6 @@ func downloadFile(code string, keyOverride ...string) error {
 			return fmt.Errorf("invalid encryption key length: expected 32 bytes, got %d", len(keyBytes))
 		}
 	}
-
 	buildAuthQuery := func() string {
 		q := url.Values{}
 		if s != "" {

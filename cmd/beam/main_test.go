@@ -301,6 +301,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					defer func() {
 						cancelFn()
 						close(done)
+						cancel()
 						senderWg.Done()
 					}()
 					if ctx.Err() != nil {

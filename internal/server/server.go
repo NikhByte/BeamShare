@@ -275,10 +275,10 @@ func (s *Server) SetTrustedOrigins(origins []string) {
 func (s *Server) validateRequestAuth(r *http.Request) bool {
 	q := r.URL.Query()
 	candidates := []string{
-		r.Header.Get("X-Beam-Token"),
+		strings.TrimSpace(r.Header.Get("X-Beam-Token")),
 		q.Get("token"),
-		q.Get("s"),
 		q.Get("t"),
+		q.Get("s"),
 	}
 	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 		fields := strings.Fields(authHeader)
