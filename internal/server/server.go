@@ -37,6 +37,7 @@ type Server struct {
 	port           int
 	sessionToken   string
 	trustedOrigins []string
+	allowedOrigins map[string]bool
 	srv            *http.Server
 	mux            *http.ServeMux
 	mu             sync.RWMutex
@@ -263,7 +264,7 @@ func (s *Server) SetSessionToken(token string) {
 	s.sessionToken = token
 }
 
-// SetToken sets a custom session token string.
+// SetToken overrides the session authentication token (alias for SetSessionToken).
 func (s *Server) SetToken(token string) {
 	s.SetSessionToken(token)
 }
@@ -272,7 +273,37 @@ func (s *Server) SetToken(token string) {
 func (s *Server) SetTrustedOrigins(origins []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.trustedOrigins = append([]string(nil), origins...)
+	s.trustedOrigins = make([]string, 0, len(origins))
+	for _, o := range origins {
+		if o != "" {
+			s.trustedOrigins = append(s.trustedOrigins, strings.TrimRight(o, "/"))
+		}
+	}
+}
+
+// AddAllowedOrigin adds a CORS preflight-allowed origin.
+func (s *Server) AddAllowedOrigin(origin string) {
+	if origin == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.allowedOrigins == nil {
+		s.allowedOrigins = make(map[string]bool)
+	}
+	s.allowedOrigins[strings.TrimRight(origin, "/")] = true
+}
+
+// SetAllowedOrigins configures the CORS preflight-allowed origins list.
+func (s *Server) SetAllowedOrigins(origins []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allowedOrigins = make(map[string]bool)
+	for _, o := range origins {
+		if o != "" {
+			s.allowedOrigins[strings.TrimRight(o, "/")] = true
+		}
+	}
 }
 
 // isAllowedOrigin checks if the origin is a permitted local host / IP.
@@ -285,7 +316,7 @@ func isAllowedOrigin(origin string) bool {
 		return false
 	}
 	host := u.Hostname()
-	if host == "localhost" || strings.HasSuffix(host, ".local") {
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
 		return true
 	}
 	ip := net.ParseIP(host)
@@ -342,44 +373,11 @@ func extractCandidateTokens(r *http.Request) []string {
 	return candidates
 }
 
-func (s *Server) isTrustedOrigin(origin string) bool {
-	if origin == "" {
+func matchesConstantTime(candidate, expected string) bool {
+	if candidate == "" || expected == "" || len(candidate) != len(expected) {
 		return false
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, trusted := range s.trustedOrigins {
-		if strings.EqualFold(origin, trusted) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) validateRequestAuth(r *http.Request) bool {
-	s.mu.RLock()
-	expectedToken := s.sessionToken
-	trustedOrigins := append([]string(nil), s.trustedOrigins...)
-	s.mu.RUnlock()
-
-	if expectedToken != "" {
-		for _, cand := range extractCandidateTokens(r) {
-			if len(cand) == len(expectedToken) && subtle.ConstantTimeCompare([]byte(cand), []byte(expectedToken)) == 1 {
-				return true
-			}
-		}
-	}
-
-	origin := r.Header.Get("Origin")
-	if origin != "" {
-		for _, trusted := range trustedOrigins {
-			if strings.EqualFold(origin, trusted) {
-				return true
-			}
-		}
-	}
-
-	return false
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) == 1
 }
 
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
@@ -394,7 +392,49 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if !s.validateRequestAuth(r) {
+		rawOrigin := r.Header.Get("Origin")
+		normOrigin := strings.TrimRight(rawOrigin, "/")
+
+		s.mu.RLock()
+		expectedToken := s.sessionToken
+		trustedOrigins := append([]string(nil), s.trustedOrigins...)
+		isExplicitAllowedOrigin := false
+		if normOrigin != "" && s.allowedOrigins != nil {
+			if s.allowedOrigins[normOrigin] {
+				isExplicitAllowedOrigin = true
+			} else {
+				for ao := range s.allowedOrigins {
+					if strings.EqualFold(normOrigin, ao) {
+						isExplicitAllowedOrigin = true
+						break
+					}
+				}
+			}
+		}
+		s.mu.RUnlock()
+
+		isValidToken := false
+		if expectedToken != "" {
+			for _, cand := range extractCandidateTokens(r) {
+				if matchesConstantTime(cand, expectedToken) {
+					isValidToken = true
+					break
+				}
+			}
+		}
+
+		isTrustedOrigin := false
+		if normOrigin != "" {
+			for _, trusted := range trustedOrigins {
+				if strings.EqualFold(normOrigin, strings.TrimRight(trusted, "/")) {
+					isTrustedOrigin = true
+					break
+				}
+			}
+		}
+
+		isPreflightAllowed := r.Method == http.MethodOptions && isExplicitAllowedOrigin
+		if !isValidToken && !isTrustedOrigin && !isPreflightAllowed {
 			// Unauthenticated responses must NOT contain wildcard CORS or PNA headers.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -405,10 +445,9 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Authenticated request: reflect Origin ONLY for validated local hosts or explicitly trusted origins (never '*' or PNA)
-		origin := r.Header.Get("Origin")
-		if origin != "" && (isAllowedOrigin(origin) || s.isTrustedOrigin(origin)) {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
+		// Authenticated request: reflect Origin ONLY for validated local hosts or explicitly trusted/allowed origins (never '*' or PNA)
+		if rawOrigin != "" && (isAllowedOrigin(rawOrigin) || isTrustedOrigin || isExplicitAllowedOrigin) {
+			w.Header().Set("Access-Control-Allow-Origin", rawOrigin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 		}
@@ -458,6 +497,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.sessionToken = ""
 	s.trustedOrigins = nil
+	s.allowedOrigins = nil
 	s.mu.Unlock()
 	return s.srv.Shutdown(ctx)
 }

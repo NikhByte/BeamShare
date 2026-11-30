@@ -32,6 +32,40 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	receiverPC, err := api.NewPeerConnection(webrtc.Configuration{})
 	require.NoError(t, err)
 
+	var (
+		mu                 sync.Mutex
+		receiverRemoteSet  bool
+		senderRemoteSet    bool
+		pendingForReceiver []webrtc.ICECandidateInit
+		pendingForSender   []webrtc.ICECandidateInit
+	)
+
+	senderPC.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			cand := c.ToJSON()
+			mu.Lock()
+			if receiverRemoteSet {
+				_ = receiverPC.AddICECandidate(cand)
+			} else {
+				pendingForReceiver = append(pendingForReceiver, cand)
+			}
+			mu.Unlock()
+		}
+	})
+
+	receiverPC.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			cand := c.ToJSON()
+			mu.Lock()
+			if senderRemoteSet {
+				_ = senderPC.AddICECandidate(cand)
+			} else {
+				pendingForSender = append(pendingForSender, cand)
+			}
+			mu.Unlock()
+		}
+	})
+
 	rxDCChan := make(chan *webrtc.DataChannel, 1)
 	receiverOpen := make(chan struct{})
 	var rxOpenOnce sync.Once
@@ -67,6 +101,13 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	<-gatherSender
 
 	require.NoError(t, receiverPC.SetRemoteDescription(*senderPC.LocalDescription()))
+	mu.Lock()
+	receiverRemoteSet = true
+	for _, cand := range pendingForReceiver {
+		_ = receiverPC.AddICECandidate(cand)
+	}
+	pendingForReceiver = nil
+	mu.Unlock()
 
 	answer, err := receiverPC.CreateAnswer(nil)
 	require.NoError(t, err)
@@ -75,6 +116,13 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	<-gatherReceiver
 
 	require.NoError(t, senderPC.SetRemoteDescription(*receiverPC.LocalDescription()))
+	mu.Lock()
+	senderRemoteSet = true
+	for _, cand := range pendingForSender {
+		_ = senderPC.AddICECandidate(cand)
+	}
+	pendingForSender = nil
+	mu.Unlock()
 
 	var receiverDC *webrtc.DataChannel
 	select {
@@ -195,14 +243,12 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				defer func() {
 					cancelFn()
 					close(done)
-					cancel()
 					senderWg.Done()
 				}()
 
 				if ctx.Err() != nil {
 					return
 				}
-
 				if activeSendersCount != nil {
 					atomic.AddInt32(activeSendersCount, 1)
 					defer atomic.AddInt32(activeSendersCount, -1)
@@ -319,17 +365,19 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(testFile, fileData, 0600))
 
 	senderPC, receiverPC, senderDC, receiverDC := setupConnectedDataChannels(t)
-	defer senderPC.Close()
-	defer receiverPC.Close()
 
 	var activeSenders int32
 	stopSender := setupSenderDataChannelHandler(senderDC, testFile, "large_test.bin", int64(len(fileData)), &activeSenders)
-	defer stopSender()
+	defer func() {
+		receiverPC.Close()
+		senderPC.Close()
+		stopSender()
+	}()
 
 	var rxMu sync.Mutex
 	var receivedBytes bytes.Buffer
-	firstChunkCh := make(chan struct{}, 1)
 	eofCh := make(chan struct{}, 1)
+	firstChunkCh := make(chan struct{}, 1)
 	metaCount := 0
 
 	receiverDC.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -339,7 +387,7 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 			dataStr := string(msg.Data)
 			if strings.HasPrefix(dataStr, "META:") {
 				metaCount++
-				if metaCount == 2 {
+				if metaCount >= 2 {
 					receivedBytes.Reset()
 				}
 			} else if dataStr == "EOF" && metaCount >= 2 {
@@ -349,12 +397,12 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 				}
 			}
 		} else {
+			if metaCount >= 2 {
+				receivedBytes.Write(msg.Data)
+			}
 			select {
 			case firstChunkCh <- struct{}{}:
 			default:
-			}
-			if metaCount >= 2 {
-				receivedBytes.Write(msg.Data)
 			}
 		}
 	})
@@ -405,11 +453,12 @@ func TestWebRTCTransfer_BufferCloningAndIntegrity(t *testing.T) {
 	require.NoError(t, os.WriteFile(testFile, fileData, 0600))
 
 	senderPC, receiverPC, senderDC, receiverDC := setupConnectedDataChannels(t)
-	defer senderPC.Close()
-	defer receiverPC.Close()
-
 	stopSender := setupSenderDataChannelHandler(senderDC, testFile, "integrity_test.bin", int64(fileSize), nil)
-	defer stopSender()
+	defer func() {
+		receiverPC.Close()
+		senderPC.Close()
+		stopSender()
+	}()
 
 	var rxMu sync.Mutex
 	var receivedBytes bytes.Buffer
@@ -453,11 +502,12 @@ func TestWebRTCTransfer_BackpressureAndEOFDrain(t *testing.T) {
 	require.NoError(t, os.WriteFile(testFile, fileData, 0600))
 
 	senderPC, receiverPC, senderDC, receiverDC := setupConnectedDataChannels(t)
-	defer senderPC.Close()
-	defer receiverPC.Close()
-
 	stopSender := setupSenderDataChannelHandler(senderDC, testFile, "backpressure_test.bin", int64(len(fileData)), nil)
-	defer stopSender()
+	defer func() {
+		receiverPC.Close()
+		senderPC.Close()
+		stopSender()
+	}()
 
 	eofCh := make(chan struct{})
 	var rxBytes int64

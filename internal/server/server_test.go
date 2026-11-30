@@ -97,6 +97,7 @@ func TestUploadDownloadLargeFile(t *testing.T) {
 		t.Run("Download large file", func(t *testing.T) {
 			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/download?token="+token, nil)
 			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer "+srv.SessionToken())
 			req.Header.Set("X-Beam-Token", srv.AuthToken())
 
 			resp, err := http.DefaultClient.Do(req)
@@ -387,7 +388,8 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 	t.Run("CORS Preflight", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
-		req.Header.Set("Origin", "http://localhost:3000")
+		req.Header.Set("Origin", "http://example.com")
+		srv.AddAllowedOrigin("http://example.com")
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -395,6 +397,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 
 		assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 		assert.Contains(t, resp.Header.Get("Access-Control-Allow-Headers"), "Range")
+		assert.Equal(t, "http://example.com", resp.Header.Get("Access-Control-Allow-Origin"))
 	})
 }
 
@@ -819,6 +822,7 @@ func TestLiveStream_ConcurrentSubscribersStress(t *testing.T) {
 
 	receivedCounts := make([]int64, numSubscribers)
 
+	// Launch concurrent SSE subscribers with valid session token
 	for i := 0; i < numSubscribers; i++ {
 		wg.Add(1)
 		go func(subIdx int) {

@@ -560,6 +560,7 @@ func TestEndToEndWebRTCP2P_PauseResumeFlowControl(t *testing.T) {
 // TestEndToEndRelayLongPollingAndEncryptedStream tests the in-memory relay server harness and encrypted fallback streaming.
 func TestEndToEndRelayLongPollingAndEncryptedStream(t *testing.T) {
 	relayServer := relay.NewServer()
+	defer relayServer.Stop()
 	ts := httptest.NewServer(relayServer)
 	defer ts.Close()
 
@@ -699,6 +700,7 @@ func TestEndToEndLiveStdinPipeStreaming(t *testing.T) {
 // TestEndToEndRelayLiveStreamPipeTransfer tests live stdin pipe transfer continuously streaming over relay bridge.
 func TestEndToEndRelayLiveStreamPipeTransfer(t *testing.T) {
 	relayServer := relay.NewServer()
+	defer relayServer.Stop()
 	tsRelay := httptest.NewServer(relayServer)
 	defer tsRelay.Close()
 

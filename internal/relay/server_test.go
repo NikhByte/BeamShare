@@ -1080,10 +1080,10 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 	_, uploadChanOpen := <-sess.UploadReq
 	assert.False(t, uploadChanOpen, "UploadReq channel must be closed on session expiration")
 
-	// Verify goroutine count returns to baseline post-expiration
+	// Verify active pollers and goroutine count return to baseline post-expiration
 	ts.CloseClientConnections()
 	require.Eventually(t, func() bool {
-		return runtime.NumGoroutine() <= baselineGoroutines+1
+		return sess.ActivePollers() == 0 && runtime.NumGoroutine() <= baselineGoroutines+1
 	}, 3*time.Second, 20*time.Millisecond, "Goroutine count must return to baseline after long-poll handlers unblock on session expiration")
 }
 

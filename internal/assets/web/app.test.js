@@ -215,10 +215,6 @@ describe('Gaze Web Receiver Test Suite', () => {
   });
 
   test('Service Worker Registration & data-sw-ready attribute', async () => {
-    const origFetch = global.fetch;
-    const origWindowFetch = window.fetch;
-    global.fetch = window.fetch = () => new Promise(() => {});
-
     let readyResolver;
     const readyPromise = new Promise(resolve => { readyResolver = resolve; });
     const mockSW = {
@@ -241,6 +237,12 @@ describe('Gaze Web Receiver Test Suite', () => {
         });
       } catch (e) {}
     }
+
+    const origFetch = global.fetch;
+    const origWindowFetch = window.fetch;
+    const mockFetch = async () => new Promise(() => {});
+    global.fetch = mockFetch;
+    window.fetch = mockFetch;
 
     try {
       app.init();
@@ -1173,7 +1175,7 @@ describe('Gaze Web Sender Test Suite', () => {
       const urlStr = url.toString();
       externalRequests.push(urlStr);
       if (urlStr.includes('/poll')) return { ok: false, status: 404 };
-      return { ok: true, json: async () => ({ session: 'test-session' }) };
+      return { ok: true, json: async () => ({ session: 'mock-session-123' }) };
     };
     global.fetch = window.fetch;
 

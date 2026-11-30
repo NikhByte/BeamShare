@@ -430,7 +430,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 			str := string(msg.Data)
 			if strings.HasPrefix(str, "META:") {
 				metaCount++
-				receivedBuf.Reset()
+				if metaCount >= 2 {
+					receivedBuf.Reset()
+				}
 			} else if str == "EOF" && metaCount >= 2 {
 				select {
 				case <-eofChan:

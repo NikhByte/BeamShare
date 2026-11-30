@@ -849,6 +849,16 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		fmt.Fprintf(os.Stderr, "beam: %v\n", err)
 		os.Exit(1)
 	}
+	if receiverURL != "" {
+		if recU, err := url.Parse(receiverURL); err == nil {
+			srv.AddAllowedOrigin(recU.Scheme + "://" + recU.Host)
+		}
+	}
+	if relayURL != "" {
+		if relU, err := url.Parse(relayURL); err == nil {
+			srv.AddAllowedOrigin(relU.Scheme + "://" + relU.Host)
+		}
+	}
 
 	mainCtx, mainCancel := context.WithCancel(context.Background())
 	defer mainCancel()
@@ -1509,10 +1519,24 @@ func downloadFile(code string, keyOverride ...string) error {
 	}
 	backend = strings.TrimRight(backend, "/")
 
+	if token == "" {
+		if localParam := u.Query().Get("local"); localParam != "" {
+			if lu, err := url.Parse(localParam); err == nil {
+				token = lu.Query().Get("token")
+				if token == "" {
+					token = lu.Query().Get("t")
+				}
+				if token == "" {
+					token = lu.Query().Get("s")
+				}
+			}
+		}
+	}
 	bearerToken := token
 	if bearerToken == "" {
 		bearerToken = s
 	}
+
 	k := extractKeyFromURL(u)
 	if k == "" {
 		k = u.Query().Get("k")

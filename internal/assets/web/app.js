@@ -551,6 +551,9 @@ function getBackendURL() {
       backend = backend.slice(0, -1);
     }
   }
+  if (backend.includes('?')) {
+    backend = backend.split('?')[0];
+  }
   return backend;
 }
 

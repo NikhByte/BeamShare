@@ -273,6 +273,8 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	mgr := NewManager()
 	defer mgr.Stop()
 
+	var bufferCleared atomic.Bool
+	var completedAfterClear atomic.Bool
 	var seq atomic.Int64
 	var clearSeq atomic.Int64
 	var eofSeq atomic.Int64
@@ -301,6 +303,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 		ChunkSize:    64 * 1024,
 		PollInterval: 5 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
+			completedAfterClear.Store(bufferCleared.Load())
 			close(done)
 		},
 	}
@@ -329,6 +332,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	dc.mu.Unlock()
 
 	// Set bufferedAmount to 0
+	bufferCleared.Store(true)
 	clearSeq.Store(seq.Add(1))
 	dc.SetBufferedAmount(0)
 
@@ -338,6 +342,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 		t.Fatal("timed out waiting for stream completion after EOF flush")
 	}
 
+	assert.True(t, completedAfterClear.Load())
 	assert.True(t, clearedWhenEOFSent.Load(), "EOF must only be sent when BufferedAmount == 0")
 	assert.Greater(t, eofSeq.Load(), clearSeq.Load(), "EOF must be sent after buffer cleared")
 
