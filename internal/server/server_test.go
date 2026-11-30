@@ -655,12 +655,11 @@ func TestSessionTokenAuthAndCORS(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Mux())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	token := srv.SessionToken()
-	require.NotEmpty(t, token)
-	assert.GreaterOrEqual(t, len(token), 32)
+	require.Len(t, token, 64, "Token should be a 256-bit hex string (64 characters)")
 
 	// 1. Unauthenticated request returns 401 Unauthorized with JSON error and NO CORS/PNA headers
 	t.Run("Unauthenticated GET /api/meta returns 401", func(t *testing.T) {
@@ -750,7 +749,34 @@ func TestSessionTokenAuthAndCORS(t *testing.T) {
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 	})
 
-	// 7. Explicitly trusted origin access without token
+	// 7. Invalid token returns 401
+	t.Run("Invalid Token", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/meta?token=invalidtoken123")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	})
+
+	// 8. Static files accessible without token
+	staticPaths := []string{
+		"/",
+		"/sw.js",
+		"/robots.txt",
+		"/sitemap.xml",
+	}
+
+	for _, path := range staticPaths {
+		t.Run("Static Unauthenticated GET "+path, func(t *testing.T) {
+			resp, err := http.Get(ts.URL + path)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+		})
+	}
+
+	// 9. Explicitly trusted origin access without token
 	t.Run("Trusted Origin GET /api/meta without token", func(t *testing.T) {
 		srv.SetTrustedOrigins([]string{"https://app.beamshare.io"})
 

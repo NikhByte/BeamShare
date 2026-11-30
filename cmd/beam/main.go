@@ -1181,9 +1181,8 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}()
 	}
 
-	localURL := srv.LocalURL()
+	localURLWithToken := srv.LocalURLWithToken()
 	token := srv.AuthToken()
-	localURLWithToken := fmt.Sprintf("%s/?token=%s", localURL, token)
 
 	// ── Phase 2: mDNS ────────────────────────────────────────────────────────
 	broadcaster := mdns.New("", srv.Port())

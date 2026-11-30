@@ -59,7 +59,7 @@ type FileMeta struct {
 func generateSessionToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		return "", err
+		return "", fmt.Errorf("generate session token: %w", err)
 	}
 	return hex.EncodeToString(b), nil
 }
@@ -371,6 +371,15 @@ func (s *Server) Mux() *http.ServeMux { return s.mux }
 
 // LocalURL returns the http://lan-ip:port URL for this session.
 func (s *Server) LocalURL() string {
+	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
+}
+
+// LocalURLWithToken returns the http://lan-ip:port/?token=<token> URL for this session.
+func (s *Server) LocalURLWithToken() string {
+	tok := s.SessionToken()
+	if tok != "" {
+		return fmt.Sprintf("http://%s:%d/?token=%s", GetLocalIP(), s.port, tok)
+	}
 	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
 }
 
