@@ -640,12 +640,11 @@ func TestSessionTokenAuthAndCORS(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
 
-	ts := httptest.NewServer(srv.Mux())
+	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
 	token := srv.SessionToken()
-	require.NotEmpty(t, token)
-	assert.GreaterOrEqual(t, len(token), 32)
+	require.Len(t, token, 64, "Token should be a 256-bit hex string (64 characters)")
 
 	// 1. Unauthenticated request returns 401 Unauthorized with JSON error and NO CORS/PNA headers
 	t.Run("Unauthenticated GET /api/meta returns 401", func(t *testing.T) {
@@ -735,7 +734,34 @@ func TestSessionTokenAuthAndCORS(t *testing.T) {
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 	})
 
-	// 7. Explicitly trusted origin access without token
+	// 7. Invalid token returns 401
+	t.Run("Invalid Token", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/meta?token=invalidtoken123")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	})
+
+	// 8. Static files accessible without token
+	staticPaths := []string{
+		"/",
+		"/sw.js",
+		"/robots.txt",
+		"/sitemap.xml",
+	}
+
+	for _, path := range staticPaths {
+		t.Run("Static Unauthenticated GET "+path, func(t *testing.T) {
+			resp, err := http.Get(ts.URL + path)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+		})
+	}
+
+	// 9. Explicitly trusted origin access without token
 	t.Run("Trusted Origin GET /api/meta without token", func(t *testing.T) {
 		srv.SetTrustedOrigins([]string{"https://app.beamshare.io"})
 
@@ -827,7 +853,6 @@ func TestLiveStream_ConcurrentSubscribersStress(t *testing.T) {
 		return len(srv.liveClients) == 0
 	}, 5*time.Second, 20*time.Millisecond)
 }
-
 func TestSessionTokenAuth(t *testing.T) {
 	tmpDir := t.TempDir()
 	filePath := filepath.Join(tmpDir, "authtest.txt")
@@ -950,6 +975,93 @@ func TestCORSAccessControl(t *testing.T) {
 
 		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+	})
+}
+
+func TestServer_SessionBearerTokenAndStrictCORS(t *testing.T) {
+	srv, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Unauthenticated requests must return 401 Unauthorized
+	endpoints := []string{
+		"/api/meta",
+		"/api/download",
+		"/api/upload",
+		"/api/live/stream",
+		"/api/qr?url=test",
+	}
+
+	for _, ep := range endpoints {
+		t.Run("401 Unauthorized "+ep, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+ep, nil)
+			require.NoError(t, err)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+			assert.NotEqual(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+		})
+	}
+
+	// 2. Authenticated requests with Bearer header must succeed
+	t.Run("Bearer token header auth /api/meta", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Private-Network"))
+	})
+
+	// 3. Strict CORS Origin headers
+	t.Run("Untrusted unauthenticated origin blocked", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta", nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "https://malicious-attacker.com")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+	})
+
+	t.Run("Wildcard origin rejected", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+srv.Token(), nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "*")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+	})
+
+	t.Run("Trusted origin accepted", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/meta?token="+srv.Token(), nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "http://localhost:8080")
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "http://localhost:8080", resp.Header.Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "Origin", resp.Header.Get("Vary"))
 	})
 }
 
@@ -1601,6 +1713,7 @@ func TestConcurrentUpdateSharedFile(t *testing.T) {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
+				time.Sleep(1 * time.Millisecond)
 			}
 		}
 	}()
@@ -1624,6 +1737,7 @@ func TestConcurrentUpdateSharedFile(t *testing.T) {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
+				time.Sleep(1 * time.Millisecond)
 			}
 		}
 	}()

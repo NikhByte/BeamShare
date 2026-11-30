@@ -1191,7 +1191,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}()
 	}
 
-	localURL := srv.LocalURL()
+	localURL := srv.LocalURLWithToken()
 	token := srv.Token()
 
 	// ── Phase 2: mDNS ────────────────────────────────────────────────────────
@@ -1222,7 +1222,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		fmt.Printf("    %s    (global relay)\n", relayDisplayURL)
 	} else if receiverURL != "" {
 		baseHost := strings.TrimRight(receiverURL, "/")
-		localDisplayURL := fmt.Sprintf("%s/?backend=%s&s=%s", baseHost, url.QueryEscape(localURL), token)
+		localDisplayURL := fmt.Sprintf("%s/?backend=%s&token=%s", baseHost, url.QueryEscape(localURL), token)
 		fmt.Printf("    %s    (custom receiver)\n", localDisplayURL)
 	}
 
@@ -1255,7 +1255,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	} else {
 		if receiverURL != "" {
 			baseHost := strings.TrimRight(receiverURL, "/")
-			qrURL = fmt.Sprintf("%s/?backend=%s&s=%s", baseHost, url.QueryEscape(localURL), token)
+			qrURL = fmt.Sprintf("%s/?backend=%s&token=%s", baseHost, url.QueryEscape(localURL), token)
 			if session != nil {
 				qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
 				if len(parsedTurnServers) > 0 {
@@ -1456,35 +1456,49 @@ func downloadFile(code string, keyOverride ...string) error {
 		return fmt.Errorf("invalid code/URL: %w", err)
 	}
 
+	token := u.Query().Get("token")
+	if token == "" {
+		token = u.Query().Get("t")
+	}
+	s := u.Query().Get("s")
 	backend := u.Query().Get("backend")
+	if backend != "" {
+		if bu, err := url.Parse(backend); err == nil {
+			if token == "" {
+				token = bu.Query().Get("token")
+				if token == "" {
+					token = bu.Query().Get("t")
+				}
+			}
+			if s == "" {
+				s = bu.Query().Get("s")
+			}
+			bu.RawQuery = ""
+			bu.Fragment = ""
+			backend = bu.String()
+		}
+	}
+
 	if backend == "" {
 		backend = u.Scheme + "://" + u.Host
 	}
-	var backendToken, backendS string
 	if idx := strings.Index(backend, "?"); idx != -1 {
 		if bVals, err := url.ParseQuery(backend[idx+1:]); err == nil {
-			backendToken = bVals.Get("token")
-			if backendToken == "" {
-				backendToken = bVals.Get("t")
+			if token == "" {
+				token = bVals.Get("token")
+				if token == "" {
+					token = bVals.Get("t")
+				}
 			}
-			backendS = bVals.Get("s")
+			if s == "" {
+				s = bVals.Get("s")
+			}
 		}
 		backend = backend[:idx]
 	}
 	backend = strings.TrimRight(backend, "/")
 
-	s := u.Query().Get("s")
-	if s == "" && backendS != "" {
-		s = backendS
-	}
-	tok := u.Query().Get("token")
-	if tok == "" {
-		tok = u.Query().Get("t")
-	}
-	if tok == "" && backendToken != "" {
-		tok = backendToken
-	}
-	bearerToken := tok
+	bearerToken := token
 	if bearerToken == "" {
 		bearerToken = s
 	}
@@ -1516,8 +1530,8 @@ func downloadFile(code string, keyOverride ...string) error {
 		if s != "" {
 			q.Set("s", s)
 		}
-		if tok != "" {
-			q.Set("token", tok)
+		if token != "" {
+			q.Set("token", token)
 		}
 		enc := q.Encode()
 		if enc != "" {
