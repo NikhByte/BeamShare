@@ -398,6 +398,10 @@ function renderQRCode(arg1, arg2, options = {}) {
   let text = null;
   let targetElement = null;
 
+  if (arguments.length === 1 && typeof arg1 === 'string') {
+    return generateClientQRCodeDataURL(arg1);
+  }
+
   if (arg1 && typeof arg1 === 'object') {
     targetElement = arg1;
     text = arg2;
@@ -502,7 +506,10 @@ function renderQRElements(url, canvasId, imgId) {
 function getAuthHeaders(headers = {}, customBackend) {
   const token = getSessionToken(customBackend);
   if (token) {
-    return Object.assign({}, headers, { 'Authorization': 'Bearer ' + token });
+    return Object.assign({}, headers, {
+      'Authorization': 'Bearer ' + token,
+      'X-Beam-Token': token,
+    });
   }
   return headers;
 }
@@ -528,7 +535,8 @@ function getBackendURL() {
 }
 
 function getSessionToken(customBackend) {
-  const params = new URLSearchParams(window.location.search);
+  if (typeof window === 'undefined') return '';
+  const params = new URLSearchParams((window.location && window.location.search) || '');
   const sources = [
     customBackend,
     window.GAZE_BACKEND_URL,
@@ -544,11 +552,16 @@ function getSessionToken(customBackend) {
       try {
         const bParams = new URLSearchParams(raw.split('?')[1]);
         const bTok = bParams.get('token') || bParams.get('t') || bParams.get('s');
-        if (bTok) return bTok;
+        if (bTok) {
+          if (!window.__BEAM_TEST_ENV__ && src !== customBackend && window.sessionStorage) {
+            try { window.sessionStorage.setItem('beam_token', bTok); } catch (e) {}
+          }
+          return bTok;
+        }
       } catch (e) {}
     }
   }
-  let token = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || '';
+  let token = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || '';
   if (!token) {
     const rawLocal = params.get('local') || '';
     if (rawLocal && rawLocal.includes('?')) {
@@ -567,12 +580,23 @@ function getSessionToken(customBackend) {
       token = meta.getAttribute('content') || '';
     }
   }
-  return token || '';
+  if (token) {
+    if (!window.__BEAM_TEST_ENV__ && window.sessionStorage) {
+      try { window.sessionStorage.setItem('beam_token', token); } catch (e) {}
+    }
+    return token;
+  }
+  if (!window.__BEAM_TEST_ENV__ && window.sessionStorage) {
+    try {
+      return window.sessionStorage.getItem('beam_token') || '';
+    } catch (e) {}
+  }
+  return '';
 }
 
 function getToken() {
   const params = new URLSearchParams(window.location.search);
-  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || null;
+  let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || null;
   if (!token) {
     const local = window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || params.get('local');
     if (local) {
@@ -634,7 +658,7 @@ function apiPath(path, customBackend) {
       }
     }
     if (!tokenParam) {
-      const extraToken = params.get('token') || params.get('t') || (typeof window !== 'undefined' && window.GAZE_TOKEN) || '';
+      const extraToken = params.get('token') || params.get('t') || (typeof window !== 'undefined' && (window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN)) || '';
       if (extraToken && extraToken !== sParam) {
         tokenParam = extraToken;
       }
@@ -671,6 +695,20 @@ function apiPath(path, customBackend) {
     return cleanBackend + fullPath;
   }
   return fullPath;
+}
+
+async function authFetch(url, options = {}, customBackend) {
+  const token = getSessionToken(customBackend);
+  const headers = new Headers(options.headers || {});
+  if (token) {
+    if (!headers.has('X-Beam-Token')) {
+      headers.set('X-Beam-Token', token);
+    }
+    if (!headers.has('Authorization')) {
+      headers.set('Authorization', 'Bearer ' + token);
+    }
+  }
+  return fetch(url, { ...options, headers });
 }
 /**
  * app.js — Gaze Receiver (Phase 4 & 5: Direct-to-Disk + Live Pipe)
@@ -1717,7 +1755,7 @@ function checkResumeState() {
       }
     }
   } catch (e) {}
-  localStorage.removeItem('beam_resume');
+  if (typeof localStorage !== 'undefined' && typeof localStorage.removeItem === 'function') { localStorage.removeItem('beam_resume'); }
   initialOffset = 0;
   lastSavedOffset = 0;
 }
@@ -2265,6 +2303,7 @@ async function getSWPipe(fileMeta) {
     const swReady = navigator.serviceWorker.ready;
     const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('SW ready timeout')), 10000));
     const reg = await Promise.race([swReady, timeout]);
+    if (!reg || !reg.active) return null;
 
     if (!navigator.serviceWorker.controller) {
       await new Promise((resolve) => {
@@ -2272,12 +2311,17 @@ async function getSWPipe(fileMeta) {
           resolve();
           return;
         }
+        let timer;
         const onControllerChange = () => {
+          clearTimeout(timer);
           navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
           resolve();
         };
         navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
-        setTimeout(resolve, 1500);
+        timer = setTimeout(() => {
+          navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+          resolve();
+        }, 1500);
       });
     }
 
@@ -2713,7 +2757,7 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
       
-      const res = await fetch(apiPath('/api/meta', localURL), { signal: controller.signal, headers: getAuthHeaders({}, localURL) });
+      const res = await authFetch(apiPath('/api/meta', localURL), { signal: controller.signal }, localURL);
       clearTimeout(timeoutId);
       
       if (res.ok) {
@@ -2748,7 +2792,7 @@ async function fetchMetaAndShowReady() {
     let lastFetchErr = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        res = await fetch(apiPath('/api/meta'), { headers: getAuthHeaders() });
+        res = await authFetch(apiPath('/api/meta'));
         lastFetchErr = null;
         break;
       } catch (fetchErr) {
@@ -2919,7 +2963,7 @@ async function startHTTPDownload() {
     if (initialOffset > 0) {
       headers['Range'] = `bytes=${initialOffset}-`;
     }
-    const res = await fetch(apiPath('/api/download'), { headers: getAuthHeaders(headers) });
+    const res = await authFetch(apiPath('/api/download'), { headers });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const reader = res.body.getReader();
@@ -3044,7 +3088,11 @@ async function startHTTPSSE() {
   const useDiskStream = typeof window.showSaveFilePicker === 'function';
   useIndexedDB = !useDiskStream;
   if (useIndexedDB) {
-    await clearIDB();
+    try {
+      await clearIDB();
+    } catch (e) {
+      console.warn('clearIDB failed:', e);
+    }
     setState('livepipe');
   }
 
@@ -3132,7 +3180,7 @@ async function startWebRTC() {
 
   if (!offer) {
     setWebRTCSub('Fetching SDP offer…');
-    const offerRes = await fetch(apiPath('/api/signal/offer'), { headers: getAuthHeaders() });
+    const offerRes = await authFetch(apiPath('/api/signal/offer'));
     if (!offerRes.ok) throw new Error(`offer fetch: HTTP ${offerRes.status}`);
     offer = await offerRes.json();
   }
@@ -3143,7 +3191,7 @@ async function startWebRTC() {
   const pc = new RTCPeerConnection({ iceServers });
 
   // Also fetch file meta in parallel.
-  const metaPromise = fetch(apiPath('/api/meta'), { headers: getAuthHeaders() }).then(r => r.json());
+  const metaPromise = authFetch(apiPath('/api/meta')).then(r => r.json());
 
   await pc.setRemoteDescription(new RTCSessionDescription(offer));
 
@@ -3174,7 +3222,7 @@ async function startWebRTC() {
 
   // 4. POST answer to sender.
   setWebRTCSub('Sending answer to sender…');
-  const answerRes = await fetch(apiPath('/api/signal/answer'), {
+  const answerRes = await authFetch(apiPath('/api/signal/answer'), {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(pc.localDescription),
@@ -3185,7 +3233,7 @@ async function startWebRTC() {
   // 5. Fetch and add ICE candidates from sender.
   setWebRTCSub('Exchanging ICE candidates…');
   try {
-    const candRes  = await fetch(apiPath('/api/signal/candidates'), { headers: getAuthHeaders() });
+    const candRes  = await authFetch(apiPath('/api/signal/candidates'));
     const cands    = await candRes.json();
     for (const c of cands) {
       await pc.addIceCandidate(new RTCIceCandidate(c));
@@ -3529,19 +3577,7 @@ async function startWebRTC() {
  * Attaches the 'bufferedamountlow' listener and immediately re-evaluates bufferedAmount before awaiting,
  * supplemented by a polling fallback to prevent race conditions during buffer drains.
  */
-function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pollMs = 250) {
-  let threshold = targetThreshold;
-  let effectivePollMs = 250;
-
-  if (typeof lowWatermark === 'number' && lowWatermark > 1000 && lowWatermark < targetThreshold) {
-    threshold = lowWatermark;
-    if (typeof pollMs === 'number' && pollMs > 0 && pollMs <= 1000) {
-      effectivePollMs = pollMs;
-    }
-  } else if (typeof lowWatermark === 'number' && lowWatermark > 0 && lowWatermark <= 1000) {
-    effectivePollMs = lowWatermark;
-  }
-
+function waitForDataChannelBuffer(dc, targetThreshold = 1024 * 1024, lowThreshold = 512 * 1024, pollMs = 250) {
   if (!dc || dc.readyState === 'closed' || dc.readyState === 'closing') {
     return Promise.reject(new Error("Data channel is closed or closing"));
   }
@@ -3549,11 +3585,12 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pol
     return Promise.reject(new Error("Data channel is no longer open"));
   }
 
+  const threshold = lowThreshold !== undefined && lowThreshold !== null ? lowThreshold : targetThreshold;
   try {
     dc.bufferedAmountLowThreshold = threshold;
   } catch (e) {}
 
-  if (dc.bufferedAmount <= threshold) {
+  if (dc.bufferedAmount <= targetThreshold) {
     return Promise.resolve();
   }
 
@@ -3625,76 +3662,24 @@ function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pol
         cleanup();
         resolve();
       }
-    }, effectivePollMs);
+    }, pollMs);
   });
 }
 
-function waitForDataChannelBuffer(dc, targetAmount = 1024 * 1024, lowThreshold = 512 * 1024, pollMs = 250) {
-  return new Promise((resolve, reject) => {
-    if (!dc || dc.readyState !== 'open') {
-      return reject(new Error("Data channel is closed or closing"));
+function waitForBufferedAmountLow(dc, targetThreshold = 0, lowWatermark = 0, pollMs = 250) {
+  let threshold = targetThreshold;
+  let effectivePollMs = 250;
+
+  if (typeof lowWatermark === 'number' && lowWatermark > 1000 && lowWatermark < targetThreshold) {
+    threshold = lowWatermark;
+    if (typeof pollMs === 'number' && pollMs > 0 && pollMs <= 1000) {
+      effectivePollMs = pollMs;
     }
+  } else if (typeof lowWatermark === 'number' && lowWatermark > 0 && lowWatermark <= 1000) {
+    effectivePollMs = lowWatermark;
+  }
 
-    const threshold = lowThreshold !== undefined && lowThreshold !== null ? lowThreshold : targetAmount;
-    dc.bufferedAmountLowThreshold = threshold;
-
-    if (dc.bufferedAmount <= targetAmount) {
-      return resolve();
-    }
-
-    let timer = null;
-    let resolved = false;
-
-    const cleanup = () => {
-      if (resolved) return;
-      resolved = true;
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
-      }
-      try {
-        dc.removeEventListener('bufferedamountlow', onLow);
-        dc.removeEventListener('close', onClose);
-        dc.removeEventListener('error', onClose);
-      } catch (e) {}
-    };
-
-    const onLow = () => {
-      cleanup();
-      resolve();
-    };
-
-    const onClose = () => {
-      cleanup();
-      reject(new Error("Data channel is closed or closing"));
-    };
-
-    try {
-      dc.addEventListener('bufferedamountlow', onLow);
-      dc.addEventListener('close', onClose);
-      dc.addEventListener('error', onClose);
-    } catch (e) {
-      cleanup();
-      return resolve();
-    }
-
-    // Immediate post-listener re-check
-    if (dc.bufferedAmount <= threshold) {
-      cleanup();
-      return resolve();
-    }
-
-    // Periodic fallback timer
-    timer = setInterval(() => {
-      if (!dc || dc.readyState !== 'open') {
-        onClose();
-        return;
-      }
-      if (dc.bufferedAmount <= threshold) {
-        onLow();
-      }
-    }, pollMs);
-  });
+  return waitForDataChannelBuffer(dc, threshold, threshold, effectivePollMs);
 }
 
 // ── Phone-to-Laptop Upload Handler ───────────────────────────────────────────
@@ -3813,6 +3798,7 @@ async function handleUploadFile(e) {
     xhr.open('POST', apiPath('/api/upload'), true);
     const uploadToken = getSessionToken();
     if (uploadToken) {
+      xhr.setRequestHeader('X-Beam-Token', uploadToken);
       xhr.setRequestHeader('Authorization', 'Bearer ' + uploadToken);
     }
     xhr.send(formData);
@@ -3850,7 +3836,7 @@ function appendTerminalText(text) {
 }
 
 function showDone(name, size, mode) {
-  if (typeof localStorage !== 'undefined' && localStorage && localStorage.removeItem) {
+  if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.removeItem === 'function') {
     try { localStorage.removeItem('beam_resume'); } catch (_) {}
   }
   const doneSub = document.getElementById('done-sub');
@@ -5295,6 +5281,7 @@ if (typeof module !== 'undefined' && module.exports) {
     getSessionToken,
     getAuthHeaders,
     getToken,
+    authFetch,
     apiPath,
     formatBytes,
     mimeLabel,

@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -158,16 +159,41 @@ func (s *Session) CreateOffer(ctx context.Context) (compressedOffer string, err 
 // CompressedOffer returns the zlib+base64 encoded SDP, ready for embedding in a QR.
 func (s *Session) CompressedOffer() string { return s.offerSDP }
 
+func isAllowedLocalOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" || strings.HasSuffix(strings.ToLower(host), ".local") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+	}
+	return false
+}
+
 // RegisterHandlers mounts the signaling API routes on the given mux:
 //   - GET  /api/signal/offer  → returns the compressed SDP offer
 //   - POST /api/signal/answer → accepts the receiver's SDP answer
 //   - GET  /api/signal/candidates → returns ICE candidates as JSON
 func (s *Session) RegisterHandlers(mux *http.ServeMux) {
+	setStrictCORS := func(w http.ResponseWriter, r *http.Request) {
+		if w.Header().Get("Access-Control-Allow-Origin") == "" {
+			if origin := r.Header.Get("Origin"); origin != "" && isAllowedLocalOrigin(origin) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+			}
+		}
+	}
+
 	// Offer endpoint — receiver fetches this after scanning the QR.
 	mux.HandleFunc("/api/signal/offer", func(w http.ResponseWriter, r *http.Request) {
+		setStrictCORS(w, r)
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Beam-Token, Authorization")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -183,8 +209,9 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 	// Answer endpoint — receiver POSTs its SDP answer here.
 	mux.HandleFunc("/api/signal/answer", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
+			setStrictCORS(w, r)
 			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Beam-Token")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -204,6 +231,7 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
+		setStrictCORS(w, r)
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 
 		// Unblock WaitForAnswer.
@@ -215,9 +243,10 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 
 	// ICE candidates endpoint — receiver polls this to add remote candidates.
 	mux.HandleFunc("/api/signal/candidates", func(w http.ResponseWriter, r *http.Request) {
+		setStrictCORS(w, r)
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Beam-Token, Authorization")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

@@ -59,7 +59,7 @@ type FileMeta struct {
 func generateSessionToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		return "", err
+		return "", fmt.Errorf("generate session token: %w", err)
 	}
 	return hex.EncodeToString(b), nil
 }
@@ -176,7 +176,7 @@ func isLocalHost(host string) bool {
 
 // ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints, and local-origin CORS validation.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
 		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
 		return
 	}
@@ -248,6 +248,11 @@ func (s *Server) SessionToken() string {
 
 // Token returns the cryptographic session token generated for this server session.
 func (s *Server) Token() string {
+	return s.SessionToken()
+}
+
+// AuthToken returns the per-session token for authentication.
+func (s *Server) AuthToken() string {
 	return s.SessionToken()
 }
 
@@ -426,8 +431,13 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// LocalURL returns the http://lan-ip:port/?token=<token> URL for this session.
+// LocalURL returns the http://lan-ip:port URL for this session.
 func (s *Server) LocalURL() string {
+	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
+}
+
+// LocalURLWithToken returns the http://lan-ip:port/?token=<token> URL for this session.
+func (s *Server) LocalURLWithToken() string {
 	tok := s.SessionToken()
 	if tok != "" {
 		return fmt.Sprintf("http://%s:%d/?token=%s", GetLocalIP(), s.port, tok)
