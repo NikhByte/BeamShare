@@ -245,6 +245,26 @@ func TestServer_SessionEnumerationRateLimited(t *testing.T) {
 	assert.True(t, rateLimited, "Brute force session enumeration should trigger HTTP 429 Too Many Requests")
 }
 
+func TestServer_HandleQR(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+
+	// Missing url parameter
+	req := httptest.NewRequest(http.MethodGet, "/api/qr", nil)
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+
+	// Valid url parameter
+	req = httptest.NewRequest(http.MethodGet, "/api/qr?url=http%3A%2F%2Flocalhost%3A8080%2F%3Fs%3Dtest%23k%3Dsecretkey", nil)
+	rr = httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, "image/png", rr.Header().Get("Content-Type"))
+	assert.True(t, len(rr.Body.Bytes()) > 0, "QR code response should contain PNG image bytes")
+}
+
 func TestServer_FailedIPAttemptsSweptOnInterval(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
@@ -2753,8 +2773,51 @@ func TestServer_ReassignUploadPipesClosesPreviousPipes(t *testing.T) {
 	assert.Error(t, errWrite, "Previous UploadPipeW should be closed")
 }
 
+func TestServer_GoroutineLeakPrevention(t *testing.T) {
+	srv := NewServerWithConfig(50*time.Millisecond, 10*time.Millisecond)
+	defer srv.Stop()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	initialGoroutines := runtime.NumGoroutine()
+
+	// Spawn 10 concurrent long-polling requests across 10 sessions
+	numSessions := 10
+	var wg sync.WaitGroup
+	wg.Add(numSessions)
+
+	for i := 0; i < numSessions; i++ {
+		sess := srv.createSession()
+		go func(id string) {
+			defer wg.Done()
+			client := newTestHTTPClient()
+			defer client.CloseIdleConnections()
+			resp, err := client.Get(ts.URL + "/relay/poll?session=" + id)
+			if err == nil {
+				resp.Body.Close()
+			}
+		}(sess.ID)
+	}
+
+	// Wait for all poll goroutines to complete after session expiration
+	wg.Wait()
+
+	// Ensure all sessions are purged
+	assert.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.sessions) == 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Verify goroutine count returns to baseline
+	assert.Eventually(t, func() bool {
+		return runtime.NumGoroutine() <= initialGoroutines+2
+	}, 2*time.Second, 10*time.Millisecond, "Goroutine count did not return to baseline")
+}
+
 func TestServer_UploadAndPullPipeCleanupOnSessionExpiration(t *testing.T) {
-	srv := NewServerWithConfig(250*time.Millisecond, 20*time.Millisecond)
+	srv := NewServerWithConfig(10*time.Second, 20*time.Millisecond)
 	defer srv.Stop()
 
 	ts := httptest.NewServer(srv)
@@ -2835,6 +2898,11 @@ func TestServer_UploadAndPullPipeCleanupOnSessionExpiration(t *testing.T) {
 		_, err = io.ReadAll(resp.Body)
 		pullErrCh <- err
 	}()
+
+	// Expire session shortly after pull starts so background sweeper tears down active upload/pull pipes
+	sess.mu.Lock()
+	sess.expiresAt = time.Now().Add(50 * time.Millisecond)
+	sess.mu.Unlock()
 
 	// Wait for session to expire via background sweeper
 	require.Eventually(t, func() bool {

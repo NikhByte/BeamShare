@@ -89,12 +89,14 @@ func NewStreamSender() *StreamSender {
 // Stop cancels any active stream context and waits for in-flight workers to finish.
 func (s *StreamSender) Stop() {
 	s.mu.Lock()
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
-	}
+	cancel := s.cancel
 	done := s.doneCh
+	s.cancel = nil
 	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 	if done != nil {
 		<-done
 	}

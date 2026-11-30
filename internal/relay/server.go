@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/beamshare/beam/internal/assets"
-	"github.com/skip2/go-qrcode"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 type DownloadRequest struct {
@@ -923,12 +923,19 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctxDone := sess.ensureContextDone()
+	select {
+	case <-ctxDone:
+		log.Printf("relay: session %s expired during poll", sess.ID)
+		http.Error(w, "session expired", http.StatusGone)
+		return
+	default:
+	}
+
 	if dlReq, ok := sess.DequeueDownload(); ok {
 		respondWithDownload(w, dlReq)
 		return
 	}
-
-	ctxDone := sess.ensureContextDone()
 
 	sess.activePollers.Add(1)
 	defer sess.activePollers.Add(-1)

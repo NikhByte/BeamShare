@@ -998,13 +998,18 @@ func TestWebRTCSingleFlightAndPollingBackpressure(t *testing.T) {
 	select {
 	case <-eofReceived:
 		mu.Lock()
-		defer mu.Unlock()
 		assert.Equal(t, int32(1), atomic.LoadInt32(&metaCount), "Expected exactly 1 META header despite concurrent OFFSET requests")
 		assert.Equal(t, int32(1), atomic.LoadInt32(&eofCount), "Expected exactly 1 EOF despite concurrent OFFSET requests")
 		assert.Equal(t, testPayload, receivedBuf.Bytes(), "Received payload should match original test payload without corruption")
+		mu.Unlock()
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for single-flight transfer completion")
 	}
 
+	_ = rxPC.Close()
+	_ = senderSession.Close()
 	senderWg.Wait()
+	require.Eventually(t, func() bool {
+		return !isStreaming.Load()
+	}, 2*time.Second, 10*time.Millisecond)
 }
