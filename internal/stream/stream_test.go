@@ -83,7 +83,7 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		FileName:     "test_large.dat",
 		FileSize:     int64(len(fileData)),
 		Offset:       0,
-		PollInterval: 5 * time.Millisecond,
+		PollInterval: 2 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
 			atomic.AddInt32(&completedCount, 1)
 		},
@@ -94,7 +94,7 @@ func TestStreamManager_SingleFlightCancellation(t *testing.T) {
 		FileName:     "test_large.dat",
 		FileSize:     int64(len(fileData)),
 		Offset:       250 * 1024,
-		PollInterval: 5 * time.Millisecond,
+		PollInterval: 2 * time.Millisecond,
 		OnComplete: func(sentInSession int64, duration time.Duration) {
 			atomic.AddInt32(&completedCount, 1)
 		},
@@ -309,6 +309,7 @@ func TestStreamManager_DeterministicEOFFlush(t *testing.T) {
 	}
 
 	mgr.StartStream(context.Background(), dc, opts)
+	defer mgr.Stop()
 
 	// Wait until the chunk has been sent and bufferedAmount is simulated at 500KB
 	require.Eventually(t, func() bool {

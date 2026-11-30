@@ -409,9 +409,9 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// LocalURL returns the http://lan-ip:port URL for this session.
+// LocalURL returns the http://lan-ip:port/?token=<token> URL for this session.
 func (s *Server) LocalURL() string {
-	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
+	return s.LocalURLWithToken()
 }
 
 // LocalURLWithToken returns the http://lan-ip:port/?token=<token> URL for this session.
@@ -851,6 +851,16 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 	if urlParam == "" {
 		http.Error(w, "missing url parameter", http.StatusBadRequest)
 		return
+	}
+
+	if parsedURL, err := url.Parse(urlParam); err == nil && parsedURL.Scheme != "" && parsedURL.Host != "" {
+		q := parsedURL.Query()
+		tok := s.SessionToken()
+		if tok != "" && q.Get("token") == "" && q.Get("s") == "" {
+			q.Set("token", tok)
+			parsedURL.RawQuery = q.Encode()
+			urlParam = parsedURL.String()
+		}
 	}
 
 	pngBytes, err := qrcode.Encode(urlParam, qrcode.Medium, 256)

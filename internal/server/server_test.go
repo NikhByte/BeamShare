@@ -383,7 +383,7 @@ func TestDownload_HTTPRangeRequests(t *testing.T) {
 	})
 
 	t.Run("CORS Preflight", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/download?token="+srv.Token(), nil)
+		req, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/download?token="+token, nil)
 		require.NoError(t, err)
 		req.Header.Set("Origin", "http://example.com")
 		srv.AddAllowedOrigin("http://example.com")
@@ -1764,6 +1764,20 @@ func TestConcurrentMetaAndDownloadDuringUpload(t *testing.T) {
 	wg.Wait()
 }
 
+func TestSessionToken_GenerationAndValidation(t *testing.T) {
+	srv1, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	srv2, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	assert.NotEmpty(t, srv1.Token())
+	assert.NotEmpty(t, srv2.Token())
+	assert.Equal(t, 64, len(srv1.Token()), "256-bit token encoded as hex should be 64 characters")
+	assert.NotEqual(t, srv1.Token(), srv2.Token(), "each instance must generate a unique session token")
+	assert.Contains(t, srv1.LocalURL(), "?token="+srv1.Token())
+}
+
 func TestSessionToken_Generation(t *testing.T) {
 	srv1, err := New("", 1024*1024)
 	require.NoError(t, err)
@@ -2177,7 +2191,7 @@ func TestSessionTokenAuth_UnauthenticatedRejection(t *testing.T) {
 		{"/api/download", http.MethodGet},
 		{"/api/upload", http.MethodPost},
 		{"/api/live/stream", http.MethodGet},
-		{"/api/qr?url=test", http.MethodGet},
+		{"/api/qr?url=http://example.com", http.MethodGet},
 	}
 
 	for _, ep := range endpoints {

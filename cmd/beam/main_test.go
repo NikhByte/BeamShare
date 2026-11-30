@@ -224,10 +224,6 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 
 	var txDCReadyOnce sync.Once
 	senderSession.OnOpen = func(dc *webrtc.DataChannel) {
-		txDCReadyOnce.Do(func() {
-			close(txDCReady)
-		})
-
 		sendText := func(ctx context.Context, s string) error {
 			dcSendMu.Lock()
 			defer dcSendMu.Unlock()
@@ -320,6 +316,10 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 					streamFileP2P(ctx, syncedDC, filePath, filepath.Base(filePath), fileSize, reqOffset)
 				}(ctx, cancel, reqOffset)
 			}
+		})
+
+		txDCReadyOnce.Do(func() {
+			close(txDCReady)
 		})
 	}
 
@@ -877,6 +877,38 @@ func TestDownloadFile_ValidEncrypted(t *testing.T) {
 	}
 	if !bytes.Equal(data, plainContent) {
 		t.Fatalf("expected decrypted content '%s', got '%s'", string(plainContent), string(data))
+	}
+}
+
+func TestDownloadFile_WithToken(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/meta", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("token") != "secret123" && r.Header.Get("X-Beam-Token") != "secret123" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		meta := server.FileMeta{
+			Name: "test_download_token.txt",
+			Size: 10,
+		}
+		json.NewEncoder(w).Encode(meta)
+	})
+	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("token") != "secret123" && r.Header.Get("X-Beam-Token") != "secret123" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Write([]byte("Token Data"))
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	defer os.Remove("received_test_download_token.txt")
+
+	err := downloadFile(ts.URL + "/?token=secret123")
+	if err != nil {
+		t.Fatalf("downloadFile with token failed: %v", err)
 	}
 }
 
