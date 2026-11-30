@@ -644,8 +644,8 @@ function getToken() {
 
 function apiPath(path, customBackend) {
   const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
-  let rawBackend = customBackend || (typeof window !== 'undefined' && window.GAZE_BACKEND_URL) || params.get('backend') || params.get('b') || (typeof window !== 'undefined' && window.BACKEND_URL) || '';
-  let backend = customBackend || getBackendURL();
+  let rawBackend = customBackend !== undefined ? customBackend : ((typeof window !== 'undefined' && window.GAZE_BACKEND_URL) || params.get('backend') || params.get('b') || (typeof window !== 'undefined' && window.BACKEND_URL) || '');
+  let backend = customBackend !== undefined ? customBackend : getBackendURL();
   let sParam = null;
   let tokenParam = null;
   let hasBackendQueryAuth = false;
@@ -2366,7 +2366,7 @@ async function getSWPipe(fileMeta) {
       return null;
     }
 
-    const swUrl = apiPath(`/sw-download-pipe/${Math.random().toString(36).substring(2)}`);
+    const swUrl = `/sw-download-pipe/${Math.random().toString(36).substring(2)}`;
     const channel = new MessageChannel();
     const port = channel.port1;
 
@@ -2405,7 +2405,7 @@ async function getSWPipe(fileMeta) {
     const iframe = document.createElement('iframe');
     iframe.hidden = true;
     document.body.appendChild(iframe);
-    iframe.src = swUrl;
+    iframe.src = apiPath(swUrl, '');
 
     setTimeout(() => {
       try { iframe.remove(); } catch (_) {}
