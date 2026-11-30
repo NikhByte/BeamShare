@@ -2282,7 +2282,7 @@ async function getSWPipe(fileMeta) {
     const swReady = navigator.serviceWorker.ready;
     const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('SW ready timeout')), 10000));
     const reg = await Promise.race([swReady, timeout]);
-    if (!reg) return null;
+    if (!reg || !reg.active) return null;
 
     if (!navigator.serviceWorker.controller) {
       await new Promise((resolve) => {
@@ -3065,7 +3065,11 @@ async function startHTTPSSE() {
   const useDiskStream = typeof window.showSaveFilePicker === 'function';
   useIndexedDB = !useDiskStream;
   if (useIndexedDB) {
-    await clearIDB();
+    try {
+      await clearIDB();
+    } catch (e) {
+      console.warn('clearIDB failed:', e);
+    }
     setState('livepipe');
   }
 
