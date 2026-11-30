@@ -77,13 +77,23 @@ func (pc *pauseController) Close() {
 	pc.mu.Unlock()
 }
 
+func (pc *pauseController) Wake() {
+	pc.mu.Lock()
+	pc.cond.Broadcast()
+	pc.mu.Unlock()
+}
+
 func (pc *pauseController) WaitIfPaused() bool {
+	return pc.WaitIfPausedCtx(context.Background())
+}
+
+func (pc *pauseController) WaitIfPausedCtx(ctx context.Context) bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	for pc.paused && !pc.closed {
+	for pc.paused && !pc.closed && ctx.Err() == nil {
 		pc.cond.Wait()
 	}
-	return !pc.closed
+	return !pc.closed && ctx.Err() == nil
 }
 
 func (pc *pauseController) WaitIfPausedContext(ctx context.Context) bool {
@@ -954,16 +964,15 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 								fmt.Println("  ✅ Relay Transfer Complete!")
 							}
 						} else if cmd.Action == "upload" {
-							sanitizedFilename := sanitizeFilename(cmd.Filename)
-							fmt.Printf("\n  [Relay] Bridge active! Receiving HTTP Upload from relay (%s)...\n", sanitizedFilename)
+							cleanName := relay.SanitizeFilename(cmd.Filename)
+							fmt.Printf("\n  [Relay] Bridge active! Receiving HTTP Upload from relay (%s)...\n", cleanName)
 							rc, err := relClient.DownloadData()
 							if err != nil {
 								fmt.Printf("  Error downloading from relay: %v\n", err)
 								continue
 							}
 
-							cleanBase := server.SanitizeFilename(cmd.Filename, "upload.bin")
-							outName := "received_" + cleanBase
+							outName := "received_" + cleanName
 							outFile, err := os.Create(outName)
 							if err != nil {
 								fmt.Printf("  Error creating file: %v\n", err)
@@ -986,7 +995,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									elapsed.Seconds(),
 									ui.FormatBytes(int64(speed)),
 								)
-								srv.UpdateSharedFile(outName, cleanBase, copied)
+								srv.UpdateSharedFile(outName, cleanName, copied)
 							}
 						}
 					}
@@ -1437,6 +1446,8 @@ func decodeKey(k string) ([]byte, error) {
 }
 
 func downloadFile(code string, keyOverride ...string) error {
+	defer http.DefaultClient.CloseIdleConnections()
+
 	if !strings.HasPrefix(code, "http://") && !strings.HasPrefix(code, "https://") {
 		code = "http://" + code
 	}
@@ -1546,13 +1557,16 @@ func downloadFile(code string, keyOverride ...string) error {
 	if err != nil {
 		return fmt.Errorf("failed to fetch metadata: %w", err)
 	}
-	defer respMeta.Body.Close()
 	if respMeta.StatusCode != http.StatusOK {
+		respMeta.Body.Close()
 		return fmt.Errorf("metadata request failed: HTTP %d", respMeta.StatusCode)
 	}
 
 	var meta server.FileMeta
-	if err := json.NewDecoder(respMeta.Body).Decode(&meta); err != nil {
+	err = json.NewDecoder(respMeta.Body).Decode(&meta)
+	io.Copy(io.Discard, respMeta.Body)
+	respMeta.Body.Close()
+	if err != nil {
 		return fmt.Errorf("failed to parse metadata: %w", err)
 	}
 
