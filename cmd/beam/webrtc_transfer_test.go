@@ -191,9 +191,9 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 			senderWg.Add(1)
 			senderMu.Unlock()
 
-			go func(ctx context.Context, reqOffset int64) {
+			go func(ctx context.Context, cancelFn context.CancelFunc, reqOffset int64) {
 				defer func() {
-					cancel()
+					cancelFn()
 					close(done)
 					senderWg.Done()
 				}()
@@ -299,7 +299,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				}
 
 				_ = sendText(ctx, "EOF")
-			}(transferCtx, reqOffset)
+			}(transferCtx, cancel, reqOffset)
 		}
 	})
 

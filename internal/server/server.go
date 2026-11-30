@@ -176,7 +176,7 @@ func isLocalHost(host string) bool {
 
 // ServeHTTP wraps the ServeMux with session token authentication on API and download pipe endpoints.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/sw-download-pipe/") {
 		s.AuthMiddleware(s.mux).ServeHTTP(w, r)
 		return
 	}
@@ -248,6 +248,11 @@ func (s *Server) SessionToken() string {
 	return s.sessionToken
 }
 
+// AuthToken returns the per-session token for authentication.
+func (s *Server) AuthToken() string {
+	return s.SessionToken()
+}
+
 // SetSessionToken explicitly sets a session token.
 func (s *Server) SetSessionToken(token string) {
 	s.mu.Lock()
@@ -270,10 +275,10 @@ func (s *Server) SetTrustedOrigins(origins []string) {
 func (s *Server) validateRequestAuth(r *http.Request) bool {
 	q := r.URL.Query()
 	candidates := []string{
+		r.Header.Get("X-Beam-Token"),
 		q.Get("token"),
 		q.Get("s"),
 		q.Get("t"),
-		r.Header.Get("X-Beam-Token"),
 	}
 	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 		fields := strings.Fields(authHeader)
@@ -364,12 +369,8 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 // Mux returns the underlying ServeMux.
 func (s *Server) Mux() *http.ServeMux { return s.mux }
 
-// LocalURL returns the http://lan-ip:port/?token=<token> URL for this session.
+// LocalURL returns the http://lan-ip:port URL for this session.
 func (s *Server) LocalURL() string {
-	tok := s.SessionToken()
-	if tok != "" {
-		return fmt.Sprintf("http://%s:%d/?token=%s", GetLocalIP(), s.port, tok)
-	}
 	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
 }
 

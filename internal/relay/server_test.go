@@ -70,14 +70,21 @@ func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 		require.NoError(t, err)
 		req.Header.Set("Range", rng)
 
-		go func(r *http.Request) {
+		headersReceived := make(chan struct{})
+		go func(r *http.Request, ready chan struct{}) {
 			resp, errDo := httpClient.Do(r)
+			close(ready)
 			if errDo == nil {
 				resp.Body.Close()
 			}
-		}(req)
+		}(req, headersReceived)
 
-		// Wait until this request reaches EnqueueDownload before launching the next one
+		// Wait for response headers (flushed right after EnqueueDownload) and pendingDownload state to guarantee sequential arrival order
+		select {
+		case <-headersReceived:
+		case <-testCtx.Done():
+			t.Fatalf("timed out waiting for download request %s headers", rng)
+		}
 		require.Eventually(t, func() bool {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
@@ -1269,6 +1276,33 @@ func TestServer_SeekingReaderCheckSessionContextCancellation(t *testing.T) {
 	n, err := sr.Read(buf)
 	assert.Equal(t, 0, n)
 	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestServer_CORSPreflightHeaders(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+
+	endpoints := []string{
+		"/api/meta?s=test",
+		"/api/signal/answer?s=test",
+		"/api/upload?s=test",
+		"/api/download?s=test",
+	}
+
+	for _, path := range endpoints {
+		t.Run("OPTIONS "+path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, path, nil)
+			req.Header.Set("Origin", "http://example.com")
+			req.Header.Set("Access-Control-Request-Headers", "Content-Type, X-Beam-Token, Authorization")
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, req)
+
+			assert.Equal(t, "*", rr.Header().Get("Access-Control-Allow-Origin"))
+			allowHeaders := rr.Header().Get("Access-Control-Allow-Headers")
+			assert.Contains(t, allowHeaders, "X-Beam-Token")
+			assert.Contains(t, allowHeaders, "Authorization")
+		})
+	}
 }
 
 func TestServer_UploadPipeStreamingTeardownOnSessionExpiration(t *testing.T) {
