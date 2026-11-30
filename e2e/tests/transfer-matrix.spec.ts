@@ -136,7 +136,6 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // Should enter ready state displaying file metadata and Download button
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
-
       await waitForServiceWorkerReady(page);
 
       await page.screenshot({ path: '/tmp/transfer-matrix-sw-ready.png' });
@@ -254,6 +253,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // WebRTC attempt will fail due to aborted signaling, and app should seamlessly transition to HTTP ready state
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 15000 });
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
+      await waitForServiceWorkerReady(page);
 
       // Unregister route interceptor after WebRTC failure fallback completes
       await page.unroute('**/api/signal/**');

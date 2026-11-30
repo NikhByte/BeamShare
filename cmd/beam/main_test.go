@@ -93,6 +93,7 @@ func TestDownloadFile_PlainHTTP(t *testing.T) {
 
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
+	defer http.DefaultClient.CloseIdleConnections()
 
 	defer os.Remove("received_test_download.txt")
 
@@ -123,6 +124,7 @@ func TestDownloadFile_Relay(t *testing.T) {
 
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
+	defer http.DefaultClient.CloseIdleConnections()
 
 	defer os.Remove("received_test_download_relay.txt")
 
@@ -295,9 +297,9 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 				senderWg.Add(1)
 				senderMu.Unlock()
 
-				go func(ctx context.Context, reqOffset int64) {
+				go func(ctx context.Context, cancelFn context.CancelFunc, reqOffset int64) {
 					defer func() {
-						cancel()
+						cancelFn()
 						close(done)
 						senderWg.Done()
 					}()
@@ -314,7 +316,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 						},
 					}
 					streamFileP2P(ctx, syncedDC, filePath, filepath.Base(filePath), fileSize, reqOffset)
-				}(ctx, reqOffset)
+				}(ctx, cancel, reqOffset)
 			}
 		})
 	}
