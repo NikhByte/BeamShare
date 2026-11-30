@@ -756,7 +756,7 @@ func (s *Server) createSession() *Session {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 	w.Header().Set("Access-Control-Allow-Private-Network", "true")
 
 	if r.Method == http.MethodOptions {
@@ -1235,7 +1235,7 @@ func (s *Server) handleAnswer(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 		return
 	}
 
@@ -1580,7 +1580,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -1848,12 +1848,21 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				// request stream via io.Copy(io.Discard, part), which deadlocks against stalled
 				// or still-streaming upload clients when a session expires or cancels mid-upload.
 				abortUploadConnection(w, rc)
+				status := http.StatusInternalServerError
+				msg := fmt.Sprintf("upload failed: %v\n", uploadErr)
 				if timedOut.Load() || strings.Contains(uploadErr.Error(), "upload write timeout") {
-					http.Error(w, fmt.Sprintf("upload transfer failed: %v", uploadErr), http.StatusGatewayTimeout)
-				} else {
-					http.Error(w, fmt.Sprintf("upload failed: %v", uploadErr), http.StatusInternalServerError)
+					status = http.StatusGatewayTimeout
+					msg = fmt.Sprintf("upload transfer failed: %v\n", uploadErr)
 				}
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Content-Length", strconv.Itoa(len(msg)))
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, msg)
 				_ = rc.Flush()
+				_ = rc.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+				_, _ = io.Copy(io.Discard, r.Body)
+				_ = rc.SetReadDeadline(time.Now())
 				return
 			}
 
