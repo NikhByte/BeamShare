@@ -38,6 +38,7 @@ type Session struct {
 	UploadReq   chan string
 	UploadPipeR *io.PipeReader
 	UploadPipeW *io.PipeWriter
+	uploadCancel func()
 
 	DataPipeR *io.PipeReader
 	DataPipeW *io.PipeWriter
@@ -224,6 +225,7 @@ func (s *Session) closeUploadPipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWr
 		if err != nil {
 			s.closeUploadPipesLocked(err)
 		} else {
+			s.uploadCancel = nil
 			if pw != nil && s.UploadPipeW == pw && pr == nil {
 				s.UploadPipeW.Close()
 				s.UploadPipeW = nil
@@ -278,6 +280,10 @@ func (s *Session) closeDataPipesLocked(err error) {
 }
 
 func (s *Session) closeUploadPipesLocked(err error) {
+	if s.uploadCancel != nil {
+		s.uploadCancel()
+		s.uploadCancel = nil
+	}
 	closePipePairWithErr(&s.UploadPipeR, &s.UploadPipeW, err)
 }
 
@@ -304,6 +310,7 @@ func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, 
 		if err != nil {
 			s.closeUploadPipesLocked(err)
 		} else {
+			s.uploadCancel = nil
 			if pw != nil && s.UploadPipeW == pw {
 				s.UploadPipeW.Close()
 				s.UploadPipeW = nil
@@ -670,6 +677,9 @@ func (s *Server) getSessionFromQuery(w http.ResponseWriter, r *http.Request, key
 		ip = host
 	}
 	if !s.checkFailedAttempts(ip) {
+		if r.Method == http.MethodPost {
+			abortUploadConnection(w, http.NewResponseController(w))
+		}
 		http.Error(w, "rate limit exceeded: too many failed session lookups", http.StatusTooManyRequests)
 		return nil
 	}
@@ -682,6 +692,9 @@ func (s *Server) getSessionFromQuery(w http.ResponseWriter, r *http.Request, key
 	sess := s.getSession(id)
 	if sess == nil {
 		s.recordFailedAttempt(ip)
+		if r.Method == http.MethodPost {
+			abortUploadConnection(w, http.NewResponseController(w))
+		}
 		http.Error(w, "not found", http.StatusNotFound)
 		return nil
 	}
@@ -1582,6 +1595,20 @@ func (aw *activityWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func abortUploadConnection(w http.ResponseWriter, rc *http.ResponseController) {
+	// Mark requestBodyLimitHit on net/http's response via a zero-limit MaxBytesReader
+	// so server.go runs closeWriteAndWait (TCP CloseWrite + RST-avoidance window)
+	// instead of immediately closing the socket with unread request data (which sends
+	// TCP RST and races with the client reading the HTTP error response).
+	mbr := http.MaxBytesReader(w, io.NopCloser(strings.NewReader("x")), 0)
+	var one [1]byte
+	_, _ = mbr.Read(one[:])
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Now())
+	}
+	w.Header().Set("Connection", "close")
+}
+
 type bodyErrTracker struct {
 	io.ReadCloser
 	sawBodyErr atomic.Bool
@@ -1642,53 +1669,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 		if part.FormName() == "file" {
 			cleanBase := SanitizeFilename(part.FileName())
-
-			sess.mu.Lock()
-			if sess.closed {
-				sess.mu.Unlock()
-				part.Close()
-				http.Error(w, "upload failed: session expired", http.StatusInternalServerError)
-				return
-			}
-			if sess.ctx == nil {
-				ctx, cancel := context.WithCancelCause(context.Background())
-				sess.ctx = ctx
-				sess.cancel = cancel
-			}
-			sessCtx := sess.ctx
-			sessDone := sessCtx.Done()
-			if sess.UploadPipeR != nil || sess.UploadPipeW != nil {
-				sess.closeUploadPipesIfMatchLocked(sess.UploadPipeR, sess.UploadPipeW, fmt.Errorf("replaced by new upload request"))
-			}
-			pr, pw := io.Pipe()
-			sess.UploadPipeR = pr
-			sess.UploadPipeW = pw
-
-			// Notify sender under lock to avoid race with session close
-			if !sess.closed && sess.UploadReq != nil {
-				select {
-				case sess.UploadReq <- cleanBase:
-				default:
-				}
-			}
-			sess.mu.Unlock()
-
-			var uploadErr error
-			uploadCompleted := false
-			defer func() {
-				if !uploadCompleted {
-					errToClose := uploadErr
-					if errToClose == nil {
-						if err := r.Context().Err(); err != nil {
-							errToClose = fmt.Errorf("upload context cancelled: %w", err)
-						}
-					}
-					if errToClose == nil {
-						errToClose = io.ErrUnexpectedEOF
-					}
-					sess.CloseUploadPipesIfMatch(pr, pw, errToClose)
-				}
-			}()
+			rc := http.NewResponseController(w)
 
 			const maxUploadBufBytes = 32 * 1024 * 1024
 			var (
@@ -1708,12 +1689,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 			defer closeStopReader()
 
-			activity := make(chan struct{}, 1)
-			aw := &activityWriter{w: pw, activity: activity}
-
-			var timedOut atomic.Bool
-			errTimeout := fmt.Errorf("upload write timeout: inactive for %v", uploadTimeout)
-			rc := http.NewResponseController(w)
 			var closeBodyOnce sync.Once
 			abortRequestRead := func(abortErr error) {
 				closeStopReader()
@@ -1730,6 +1705,68 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				bufCond.Broadcast()
 				bufMu.Unlock()
 			}
+
+			sess.mu.Lock()
+			if sess.closed {
+				sess.mu.Unlock()
+				abortUploadConnection(w, rc)
+				http.Error(w, "upload failed: session expired", http.StatusInternalServerError)
+				_ = rc.Flush()
+				return
+			}
+			if sess.ctx == nil {
+				ctx, cancel := context.WithCancelCause(context.Background())
+				sess.ctx = ctx
+				sess.cancel = cancel
+			}
+			sessCtx := sess.ctx
+			sessDone := sessCtx.Done()
+			if sess.UploadPipeR != nil || sess.UploadPipeW != nil {
+				sess.closeUploadPipesIfMatchLocked(sess.UploadPipeR, sess.UploadPipeW, fmt.Errorf("replaced by new upload request"))
+			}
+			pr, pw := io.Pipe()
+			sess.UploadPipeR = pr
+			sess.UploadPipeW = pw
+			sess.uploadCancel = func() {
+				abortRequestRead(fmt.Errorf("upload cancelled"))
+			}
+
+			// Notify sender under lock to avoid race with session close
+			if !sess.closed && sess.UploadReq != nil {
+				select {
+				case sess.UploadReq <- cleanBase:
+				default:
+				}
+			}
+			sess.mu.Unlock()
+
+			var uploadErr error
+			uploadCompleted := false
+			defer func() {
+				sess.mu.Lock()
+				if sess.UploadPipeR == pr || sess.UploadPipeW == pw {
+					sess.uploadCancel = nil
+				}
+				sess.mu.Unlock()
+				if !uploadCompleted {
+					errToClose := uploadErr
+					if errToClose == nil {
+						if err := r.Context().Err(); err != nil {
+							errToClose = fmt.Errorf("upload context cancelled: %w", err)
+						}
+					}
+					if errToClose == nil {
+						errToClose = io.ErrUnexpectedEOF
+					}
+					sess.CloseUploadPipesIfMatch(pr, pw, errToClose)
+				}
+			}()
+
+			activity := make(chan struct{}, 1)
+			aw := &activityWriter{w: pw, activity: activity}
+
+			var timedOut atomic.Bool
+			errTimeout := fmt.Errorf("upload write timeout: inactive for %v", uploadTimeout)
 
 			var timerC <-chan time.Time
 			var timer *time.Timer
@@ -1894,9 +1931,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
 				pw.CloseWithError(uploadErr)
 				uploadCompleted = true
-				w.Header().Set("Connection", "close")
+				// Do not call part.Close() here: (*multipart.Part).Close drains the remaining
+				// request stream via io.Copy(io.Discard, part), which deadlocks against stalled
+				// or still-streaming upload clients when a session expires or cancels mid-upload.
+				abortUploadConnection(w, rc)
 				status := http.StatusInternalServerError
-				msg := fmt.Sprintf("upload failed: %v\n", uploadErr)
+				msg := fmt.Sprintf("upload error: %v\n", uploadErr)
 				if timedOut.Load() || strings.Contains(uploadErr.Error(), "upload write timeout") {
 					status = http.StatusGatewayTimeout
 					msg = fmt.Sprintf("upload transfer failed: %v\n", uploadErr)
@@ -1909,6 +1949,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				_ = rc.Flush()
 				if errDeadline := rc.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); errDeadline == nil {
 					_, _ = io.Copy(io.Discard, r.Body)
+					_ = rc.SetReadDeadline(time.Now())
 				}
 				return
 			}
@@ -1917,7 +1958,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				uploadErr = fmt.Errorf("upload context cancelled: %w", r.Context().Err())
 				sess.CloseUploadPipesIfMatch(pr, pw, uploadErr)
 				uploadCompleted = true
+				abortUploadConnection(w, rc)
 				http.Error(w, r.Context().Err().Error(), http.StatusInternalServerError)
+				_ = rc.Flush()
 				return
 			}
 

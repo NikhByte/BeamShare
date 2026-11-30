@@ -199,10 +199,8 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 					senderWg.Done()
 				}()
 
-				select {
-				case <-ctx.Done():
+				if ctx.Err() != nil {
 					return
-				default:
 				}
 
 				if activeSendersCount != nil {

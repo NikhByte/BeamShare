@@ -86,7 +86,7 @@ func NewStreamSender() *StreamSender {
 	return &StreamSender{}
 }
 
-// Stop cancels any active stream context and waits for the worker goroutine to exit.
+// Stop cancels any active stream context and waits for in-flight workers to finish.
 func (s *StreamSender) Stop() {
 	s.mu.Lock()
 	cancel := s.cancel
@@ -134,6 +134,7 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 		if prevDone != nil {
 			<-prevDone
 		}
+
 		if ctx.Err() != nil {
 			return
 		}
@@ -206,6 +207,7 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				if ctx.Err() != nil {
 					return
 				}
+
 				// Per-chunk buffer isolation: allocate independent chunk slice for every read
 				chunk := make([]byte, n)
 				copy(chunk, readBuf[:n])
@@ -233,7 +235,6 @@ func (s *StreamSender) StartStream(parentCtx context.Context, dc DataChannel, fi
 				return
 			}
 		}
-
 		_ = file.Close()
 
 		// Flush buffer and send EOF

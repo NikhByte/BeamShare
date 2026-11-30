@@ -185,7 +185,7 @@ export function startBeamSender(options: {
 
     const webrtcMatch = cleanOutput.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
     const relayLineMatch = cleanOutput.match(/(http:\/\/[^\s]+)\s+\(global relay\)/);
-    const relayFallbackMatch = cleanOutput.match(/http:\/\/[^\s]+[\?&](?:s=[^&\s#]+|local=)[^\s]*/);
+    const relayFallbackMatch = cleanOutput.match(/http:\/\/[^\s]+(?:[\?&]local=[^\s]*|[\?&]s=[^&\s#]+[^\s]*#k=[^\s]+)/);
     const rawRelayURL = relayLineMatch ? relayLineMatch[1] : (relayFallbackMatch ? relayFallbackMatch[0] : undefined);
 
     const isRelayRequested = options.relayURL && options.relayURL !== 'none' && options.relayURL !== 'disabled';
