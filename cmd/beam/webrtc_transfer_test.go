@@ -195,6 +195,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 				defer func() {
 					cancelFn()
 					close(done)
+					cancel()
 					senderWg.Done()
 				}()
 
@@ -311,7 +312,7 @@ func setupSenderDataChannelHandler(dc *webrtc.DataChannel, filePath string, file
 func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	tempDir := t.TempDir()
 	testFile := filepath.Join(tempDir, "large_test.bin")
-	fileData := make([]byte, 2*1024*1024) // 2MB test data
+	fileData := make([]byte, 2*1024*1024) // 2MB test data (> 512KB backpressure threshold)
 	for i := range fileData {
 		fileData[i] = byte(i % 256)
 	}
@@ -327,7 +328,7 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 
 	var rxMu sync.Mutex
 	var receivedBytes bytes.Buffer
-	firstMetaCh := make(chan struct{}, 1)
+	firstChunkCh := make(chan struct{}, 1)
 	eofCh := make(chan struct{}, 1)
 	metaCount := 0
 
@@ -338,12 +339,7 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 			dataStr := string(msg.Data)
 			if strings.HasPrefix(dataStr, "META:") {
 				metaCount++
-				if metaCount == 1 {
-					select {
-					case firstMetaCh <- struct{}{}:
-					default:
-					}
-				} else if metaCount == 2 {
+				if metaCount == 2 {
 					receivedBytes.Reset()
 				}
 			} else if dataStr == "EOF" && metaCount >= 2 {
@@ -353,6 +349,10 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 				}
 			}
 		} else {
+			select {
+			case firstChunkCh <- struct{}{}:
+			default:
+			}
 			if metaCount >= 2 {
 				receivedBytes.Write(msg.Data)
 			}
@@ -362,11 +362,11 @@ func TestWebRTCTransfer_DuplicateOffsetCancellation(t *testing.T) {
 	// Send initial OFFSET:0
 	require.NoError(t, receiverDC.SendText("OFFSET:0"))
 
-	// Wait until initial transfer emits its META header before overriding offset
+	// Wait until initial stream has begun delivering data
 	select {
-	case <-firstMetaCh:
+	case <-firstChunkCh:
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for initial META header")
+		t.Fatal("timed out waiting for first chunk of initial stream")
 	}
 
 	const offset int64 = 102400

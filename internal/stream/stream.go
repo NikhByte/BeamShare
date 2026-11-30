@@ -205,6 +205,7 @@ func (m *Manager) runWorker(ctx context.Context, dc DataChannel, opts StreamOpti
 		if errRead != nil {
 			if errRead != io.EOF && opts.OnError != nil {
 				opts.OnError(fmt.Errorf("read file: %w", errRead))
+				return
 			}
 			break
 		}
