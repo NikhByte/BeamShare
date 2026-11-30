@@ -27,7 +27,8 @@ describe('Gaze Web Receiver Test Suite', () => {
     global.fetch = window.fetch = async () => ({
       ok: true,
       status: 200,
-      json: async () => ({ name: 'test.txt', size: 1024, mime: 'text/plain' })
+      json: async () => ({ name: 'test.txt', size: 1024, mime: 'text/plain' }),
+      text: async () => ''
     });
 
     window.HTMLCanvasElement.prototype.getContext = function() {
