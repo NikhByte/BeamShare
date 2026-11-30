@@ -4693,12 +4693,72 @@ async function streamFileToHTTP(backend) {
   const statsEl = document.getElementById('send-stats');
 
   try {
+    const chunkSize = 64 * 1024;
+    const totalSize = senderFile.size;
+    let uploadedBytes = 0;
+
+    const updateUploadUI = (loaded, total) => {
+      const progress = total > 0 ? loaded / total : 1;
+      if (progressPct) progressPct.textContent = `${Math.round(progress * 100)}%`;
+      if (progressCircle) {
+        const strokeDashoffset = 263.9 - (263.9 * progress);
+        progressCircle.style.strokeDashoffset = strokeDashoffset;
+      }
+      if (statsEl) {
+        statsEl.textContent = `${formatBytes(loaded)} / ${formatBytes(total)}`;
+      }
+    };
+
+    // Prefer streaming fetch with ReadableStream (constant memory for 1.1 GB+ files)
+    if (typeof ReadableStream !== 'undefined' && typeof fetch === 'function') {
+      let offset = 0;
+      const stream = new ReadableStream({
+        async pull(controller) {
+          if (offset >= totalSize) {
+            controller.close();
+            return;
+          }
+          const slice = senderFile.slice(offset, Math.min(offset + chunkSize, totalSize));
+          const plainBuf = await slice.arrayBuffer();
+          offset += plainBuf.byteLength;
+          uploadedBytes += plainBuf.byteLength;
+          updateUploadUI(uploadedBytes, totalSize);
+
+          if (senderEncryptionKey) {
+            const nonce = crypto.getRandomValues(new Uint8Array(12));
+            const cipherBuf = await crypto.subtle.encrypt(
+              { name: "AES-GCM", iv: nonce },
+              senderEncryptionKey,
+              plainBuf
+            );
+            const frameLen = 12 + cipherBuf.byteLength;
+            const frame = new Uint8Array(4 + frameLen);
+            new DataView(frame.buffer).setUint32(0, frameLen, false);
+            frame.set(nonce, 4);
+            frame.set(new Uint8Array(cipherBuf), 16);
+            controller.enqueue(frame);
+          } else {
+            controller.enqueue(new Uint8Array(plainBuf));
+          }
+        }
+      });
+
+      const res = await fetch(`${backend}/relay/data?session=${senderSessionID}`, {
+        method: 'POST',
+        body: stream,
+        duplex: 'half'
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      document.getElementById('send-status-label').textContent = "Transfer Complete!";
+      return;
+    }
+
+    // Fallback for browsers without ReadableStream request body support
     let payload = senderFile;
     if (senderEncryptionKey) {
-      const chunkSize = 64 * 1024;
       const frames = [];
-      for (let offset = 0; offset < senderFile.size; offset += chunkSize) {
-        const slice = senderFile.slice(offset, Math.min(offset + chunkSize, senderFile.size));
+      for (let offset = 0; offset < totalSize; offset += chunkSize) {
+        const slice = senderFile.slice(offset, Math.min(offset + chunkSize, totalSize));
         const plainBuf = await slice.arrayBuffer();
         const nonce = crypto.getRandomValues(new Uint8Array(12));
         const cipherBuf = await crypto.subtle.encrypt(
@@ -4718,17 +4778,7 @@ async function streamFileToHTTP(backend) {
 
     const xhr = new XMLHttpRequest();
     xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) {
-        const progress = e.loaded / e.total;
-        if (progressPct) progressPct.textContent = `${Math.round(progress * 100)}%`;
-        if (progressCircle) {
-          const strokeDashoffset = 263.9 - (263.9 * progress);
-          progressCircle.style.strokeDashoffset = strokeDashoffset;
-        }
-        if (statsEl) {
-          statsEl.textContent = `${formatBytes(e.loaded)} / ${formatBytes(e.total)}`;
-        }
-      }
+      if (e.lengthComputable) updateUploadUI(e.loaded, e.total);
     };
 
     const uploadPromise = new Promise((resolve, reject) => {
