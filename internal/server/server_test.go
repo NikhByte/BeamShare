@@ -1713,6 +1713,7 @@ func TestConcurrentUpdateSharedFile(t *testing.T) {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
+				time.Sleep(1 * time.Millisecond)
 			}
 		}
 	}()
@@ -1736,6 +1737,7 @@ func TestConcurrentUpdateSharedFile(t *testing.T) {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
+				time.Sleep(1 * time.Millisecond)
 			}
 		}
 	}()

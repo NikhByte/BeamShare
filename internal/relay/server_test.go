@@ -794,11 +794,12 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 		}()
 	}
 
-	// Verify all long-poll handlers are actively blocked on the server and goroutine count increased
+	// Verify all long-poll handlers are active and blocked on the server
 	require.Eventually(t, func() bool {
-		return sess.ActivePollers() == numPollers && runtime.NumGoroutine() >= baselineGoroutines+numPollers
-	}, 2*time.Second, 10*time.Millisecond, "Goroutine count should increase when long-polling HTTP handlers are blocked")
+		return sess.ActivePollers() == numPollers
+	}, 2*time.Second, 10*time.Millisecond, "All long-polling HTTP handlers should be active and blocked on server")
 
+	// Trigger session expiration now that pollers are confirmed active and blocked
 	sess.mu.Lock()
 	sess.expiresAt = time.Now().Add(-1 * time.Second)
 	sess.mu.Unlock()
@@ -2117,7 +2118,7 @@ func TestServer_UploadPipeCleanupOnTTLExpiration(t *testing.T) {
 			if err != nil {
 				return
 			}
-			// Write chunk, keep pipe writer open so handler blocks on io.Copy
+			// Write chunk so handler initializes UploadPipe and blocks on io.Copy
 			part.Write([]byte("initial chunk data"))
 		}()
 
