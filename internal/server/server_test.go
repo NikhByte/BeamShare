@@ -51,6 +51,7 @@ func TestUploadDownloadLargeFile(t *testing.T) {
 
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
+	defer http.DefaultClient.CloseIdleConnections()
 
 	token := srv.Token()
 
