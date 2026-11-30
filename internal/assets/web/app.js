@@ -3401,6 +3401,7 @@ async function startWebRTC() {
     startTime     = Date.now();
     updateProgress(initialOffset / totalBytes || 0);
 
+
     await new Promise((resolve, reject) => {
       dc.binaryType = 'arraybuffer';
       let offsetSent = false;
@@ -3423,17 +3424,23 @@ async function startWebRTC() {
         }
       }
 
+      let encBuffer = new Uint8Array(0);
+      let msgChain = Promise.resolve();
+      let transferFailed = false;
+
       const chunkQueue = new SequentialChunkQueue({
         highWatermark: 16 * 1024 * 1024,
         lowWatermark: 4 * 1024 * 1024,
         dataChannel: dc,
         onError: (err) => {
+          transferFailed = true;
           if (err.name === 'QuotaExceededError' || err.code === 22 || (err.message && (err.message.includes('Quota') || err.message.includes('disk is full')))) {
             showError("Transfer failed: Device disk is full.");
           } else {
             showError(`Transfer failed: ${err.message}`);
           }
           try { dc.close(); } catch (e) {}
+          if (pc) try { pc.close(); } catch (e) {}
           reject(err);
         },
         writeHandler: async (chunk) => {
@@ -3457,62 +3464,70 @@ async function startWebRTC() {
         }
       });
 
-      let msgEncBuffer = new Uint8Array(0);
-      let decryptChain = Promise.resolve();
-
       dc.onmessage = (e) => {
-        if (decryptionKey) {
-          decryptChain = decryptChain.then(async () => {
-            if (typeof e.data === 'string') {
-              if (e.data === "EOF") {
-                if (msgEncBuffer.length > 0) {
-                  throw new Error("Truncated encrypted frame before EOF");
-                }
-                chunkQueue.enqueueEOF();
-                try {
-                  await chunkQueue.drain();
-                } catch (err) {
-                  // Handled in chunkQueue onError callback
-                  return;
-                }
-                if (diskWritableStream) {
-                  await diskWritableStream.close();
-                  if (useOPFS) {
-                    const file = await diskFileHandle.getFile();
-                    triggerSave(file, currentFile.name);
-                  }
-                } else if (swPipePort) {
-                  swPipePort.postMessage("EOF");
-                } else {
-                  let finalBlob;
-                  if (useIndexedDB) {
-                    finalBlob = await getAllChunksIDB(currentFile.mime);
-                    await clearIDB();
-                  } else {
-                    finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
-                  }
-                  triggerSave(finalBlob, currentFile.name);
-                }
-                resolve();
+        if (typeof e.data === 'string') {
+          if (e.data === "EOF") {
+            msgChain = msgChain.then(async () => {
+              if (transferFailed) return;
+              if (decryptionKey && encBuffer.length > 0) {
+                throw new Error("Incomplete encrypted frame remaining at EOF");
               }
-              return;
-            }
+              chunkQueue.enqueueEOF();
+              try {
+                await chunkQueue.drain();
+              } catch (drainErr) {
+                // Handled in chunkQueue onError callback
+                return;
+              }
+              if (diskWritableStream) {
+                await diskWritableStream.close();
+                if (useOPFS) {
+                  const file = await diskFileHandle.getFile();
+                  triggerSave(file, currentFile.name);
+                }
+              } else if (swPipePort) {
+                swPipePort.postMessage("EOF");
+              } else {
+                let finalBlob;
+                if (useIndexedDB) {
+                  finalBlob = await getAllChunksIDB(currentFile.mime);
+                  await clearIDB();
+                } else {
+                  finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
+                }
+                triggerSave(finalBlob, currentFile.name);
+              }
+              resolve();
+            }).catch((err) => {
+              if (transferFailed) return;
+              transferFailed = true;
+              showError(`Transfer failed: ${err.message}`);
+              try { dc.close(); } catch (e) {}
+              if (pc) try { pc.close(); } catch (e) {}
+              reject(err);
+            });
+          }
+          return;
+        }
 
-            const value = new Uint8Array(e.data);
-            let newBuffer = new Uint8Array(msgEncBuffer.length + value.length);
-            newBuffer.set(msgEncBuffer, 0);
-            newBuffer.set(value, msgEncBuffer.length);
-            msgEncBuffer = newBuffer;
+        const value = new Uint8Array(e.data);
+        msgChain = msgChain.then(async () => {
+          if (transferFailed) return;
+          if (decryptionKey) {
+            let newBuffer = new Uint8Array(encBuffer.length + value.length);
+            newBuffer.set(encBuffer, 0);
+            newBuffer.set(value, encBuffer.length);
+            encBuffer = newBuffer;
 
-            while (msgEncBuffer.length >= 4) {
-              const dv = new DataView(msgEncBuffer.buffer, msgEncBuffer.byteOffset, msgEncBuffer.byteLength);
+            while (encBuffer.length >= 4) {
+              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
               const frameLen = dv.getUint32(0, false);
               if (frameLen < 12) {
-                throw new Error("Invalid frame length: shorter than 12-byte nonce size");
+                throw new Error("Invalid frame length: smaller than nonce size");
               }
-              if (msgEncBuffer.length >= 4 + frameLen) {
-                const frame = msgEncBuffer.slice(4, 4 + frameLen);
-                msgEncBuffer = msgEncBuffer.slice(4 + frameLen);
+              if (encBuffer.length >= 4 + frameLen) {
+                const frame = encBuffer.slice(4, 4 + frameLen);
+                encBuffer = encBuffer.slice(4 + frameLen);
 
                 const nonce = new Uint8Array(frame.subarray(0, 12));
                 const ciphertext = new Uint8Array(frame.subarray(12));
@@ -3524,8 +3539,8 @@ async function startWebRTC() {
                     decryptionKey,
                     ciphertext
                   );
-                } catch (decryptErr) {
-                  throw new Error("Decryption failed: " + (decryptErr.message || String(decryptErr)));
+                } catch (decErr) {
+                  throw new Error("Decryption failed: " + (decErr.message || String(decErr)));
                 }
 
                 const decValue = new Uint8Array(decrypted);
@@ -3534,57 +3549,17 @@ async function startWebRTC() {
                 break;
               }
             }
-          }).catch((err) => {
-            showError(`Transfer failed: ${err.message}`);
-            try { dc.close(); } catch (closeErr) {}
-            reject(err);
-          });
-        } else {
-          try {
-            if (typeof e.data === 'string') {
-              if (e.data === "EOF") {
-                chunkQueue.enqueueEOF();
-                chunkQueue.drain().then(async () => {
-                  try {
-                    if (diskWritableStream) {
-                      await diskWritableStream.close();
-                      if (useOPFS) {
-                        const file = await diskFileHandle.getFile();
-                        triggerSave(file, currentFile.name);
-                      }
-                    } else if (swPipePort) {
-                      swPipePort.postMessage("EOF");
-                    } else {
-                      let finalBlob;
-                      if (useIndexedDB) {
-                        finalBlob = await getAllChunksIDB(currentFile.mime);
-                        await clearIDB();
-                      } else {
-                        finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
-                      }
-                      triggerSave(finalBlob, currentFile.name);
-                    }
-                    resolve();
-                  } catch (closeErr) {
-                    showError(`Transfer failed: ${closeErr.message}`);
-                    try { dc.close(); } catch (e) {}
-                    reject(closeErr);
-                  }
-                }).catch((err) => {
-                  // Handled in chunkQueue onError callback
-                });
-              }
-              return;
-            }
-
-            const chunk = new Uint8Array(e.data);
-            chunkQueue.enqueue(chunk);
-          } catch (err) {
-            showError(`Transfer failed: ${err.message}`);
-            try { dc.close(); } catch (closeErr) {}
-            reject(err);
+          } else {
+            chunkQueue.enqueue(value);
           }
-        }
+        }).catch((err) => {
+          if (transferFailed) return;
+          transferFailed = true;
+          showError(`Transfer failed: ${err.message}`);
+          try { dc.close(); } catch (e) {}
+          if (pc) try { pc.close(); } catch (e) {}
+          reject(err);
+        });
       };
 
       dc.onerror = (e) => reject(new Error('data channel error: ' + e));
