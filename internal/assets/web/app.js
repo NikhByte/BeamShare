@@ -3465,10 +3465,12 @@ async function startWebRTC() {
       });
 
       dc.onmessage = (e) => {
-        if (typeof e.data === 'string') {
-          if (e.data === "EOF") {
-            msgChain = msgChain.then(async () => {
-              if (transferFailed) return;
+        msgChain = msgChain.then(async () => {
+          if (transferFailed) {
+            return;
+          }
+          if (typeof e.data === 'string') {
+            if (e.data === "EOF") {
               if (decryptionKey && encBuffer.length > 0) {
                 throw new Error("Incomplete encrypted frame remaining at EOF");
               }
@@ -3498,21 +3500,12 @@ async function startWebRTC() {
                 triggerSave(finalBlob, currentFile.name);
               }
               resolve();
-            }).catch((err) => {
-              if (transferFailed) return;
-              transferFailed = true;
-              showError(`Transfer failed: ${err.message}`);
-              try { dc.close(); } catch (e) {}
-              if (pc) try { pc.close(); } catch (e) {}
-              reject(err);
-            });
+            }
+            return;
           }
-          return;
-        }
 
-        const value = new Uint8Array(e.data);
-        msgChain = msgChain.then(async () => {
-          if (transferFailed) return;
+          const value = new Uint8Array(e.data);
+
           if (decryptionKey) {
             let newBuffer = new Uint8Array(encBuffer.length + value.length);
             newBuffer.set(encBuffer, 0);
