@@ -56,6 +56,9 @@ func setupConnectedDataChannels(t *testing.T) (*webrtc.PeerConnection, *webrtc.P
 	senderDC.OnOpen(func() {
 		txOpenOnce.Do(func() { close(senderOpen) })
 	})
+	if senderDC.ReadyState() == webrtc.DataChannelStateOpen {
+		txOpenOnce.Do(func() { close(senderOpen) })
+	}
 
 	offer, err := senderPC.CreateOffer(nil)
 	require.NoError(t, err)
