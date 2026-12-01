@@ -45,6 +45,18 @@ self.addEventListener('message', (event) => {
 
     let streamController = null;
     let isCleanedUp = false;
+    let ttlTimer = null;
+
+    const entry = {
+      stream: null,
+      filename,
+      size,
+      mime,
+      cleanup: null,
+      ttlTimer: null,
+      refreshTTL: null,
+      port
+    };
 
     const cleanup = () => {
       if (isCleanedUp) return;
@@ -54,6 +66,7 @@ self.addEventListener('message', (event) => {
         clearTimeout(ttlTimer);
         ttlTimer = null;
       }
+      entry.ttlTimer = null;
 
       if (streamMap.has(cleanUrl)) {
         streamMap.delete(cleanUrl);
@@ -64,17 +77,31 @@ self.addEventListener('message', (event) => {
       } catch (_) {}
     };
 
-    let ttlTimer = setTimeout(() => {
+    const onInactivityTimeout = () => {
       if (streamController) {
         try {
           streamController.error(new Error('Stream TTL expired'));
         } catch (_) {}
       }
       cleanup();
-    }, STREAM_TTL_MS);
-    if (ttlTimer && typeof ttlTimer.unref === 'function') {
-      ttlTimer.unref();
-    }
+    };
+
+    const refreshTTL = () => {
+      if (isCleanedUp) return;
+      if (ttlTimer) {
+        clearTimeout(ttlTimer);
+        ttlTimer = null;
+      }
+      ttlTimer = setTimeout(onInactivityTimeout, STREAM_TTL_MS);
+      if (ttlTimer && typeof ttlTimer.unref === 'function') {
+        ttlTimer.unref();
+      }
+      entry.ttlTimer = ttlTimer;
+    };
+
+    entry.cleanup = cleanup;
+    entry.refreshTTL = refreshTTL;
+    refreshTTL();
 
     const stream = new ReadableStream({
       start(controller) {
@@ -87,6 +114,7 @@ self.addEventListener('message', (event) => {
         cleanup();
       }
     });
+    entry.stream = stream;
 
     port.onmessage = (e) => {
       if (!e || !e.data) return;
@@ -97,10 +125,14 @@ self.addEventListener('message', (event) => {
         cleanup();
       } else if (typeof e.data === 'object' && e.data.type === 'ABORT') {
         if (streamController) {
-          try { streamController.error(e.data.reason || 'Stream aborted'); } catch (_) {}
+          const reason = e.data.reason instanceof Error
+            ? e.data.reason
+            : new Error(String(e.data.reason || 'Stream aborted'));
+          try { streamController.error(reason); } catch (_) {}
         }
         cleanup();
       } else {
+        refreshTTL();
         if (streamController) {
           try {
             streamController.enqueue(e.data); // data is Uint8Array
@@ -118,7 +150,7 @@ self.addEventListener('message', (event) => {
       cleanup();
     };
 
-    streamMap.set(cleanUrl, { stream, filename, size, mime, cleanup, ttlTimer, port });
+    streamMap.set(cleanUrl, entry);
     try {
       port.postMessage({ type: 'PORT_READY' });
     } catch (_) {}
@@ -137,12 +169,11 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/sw-download-pipe/')) {
     let entry = streamMap.get(url.pathname);
     if (entry) {
-      const { stream, filename, size, mime, ttlTimer } = entry;
+      const { stream, filename, size, mime, refreshTTL } = entry;
       
       streamMap.delete(url.pathname); // Only download once per URL
-      if (ttlTimer) {
-        clearTimeout(ttlTimer);
-        entry.ttlTimer = null;
+      if (typeof refreshTTL === 'function') {
+        refreshTTL();
       }
       
       const headers = new Headers({
@@ -165,12 +196,11 @@ self.addEventListener('fetch', (event) => {
         }
 
         if (e) {
-          const { stream, filename, size, mime, ttlTimer } = e;
+          const { stream, filename, size, mime, refreshTTL } = e;
           
           streamMap.delete(url.pathname); // Only download once per URL
-          if (ttlTimer) {
-            clearTimeout(ttlTimer);
-            e.ttlTimer = null;
+          if (typeof refreshTTL === 'function') {
+            refreshTTL();
           }
           
           const headers = new Headers({
