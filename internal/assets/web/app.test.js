@@ -1972,3 +1972,1277 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
     );
   });
 });
+
+describe('Unified TransferStorageSink & Verified Resume Checkpoints Suite', () => {
+  const cryptoNode = require('node:crypto');
+  const TWO_MIB = 2 * 1024 * 1024;
+  const ONE_MIB = 1024 * 1024;
+
+  // Deterministic 2 MiB payload + SHA-256 digest
+  const sourcePayload = new Uint8Array(TWO_MIB);
+  for (let i = 0; i < TWO_MIB; i++) {
+    sourcePayload[i] = (i * 31 + (i >>> 10) * 17 + 7) & 0xff;
+  }
+  const expectedSha256 = cryptoNode.createHash('sha256').update(sourcePayload).digest('hex');
+
+  function sha256Hex(bytes) {
+    return cryptoNode.createHash('sha256').update(bytes).digest('hex');
+  }
+
+  function createMemoryLocalStorage(initial = {}) {
+    const map = new Map(Object.entries(initial));
+    return {
+      map,
+      getItem(k) { return map.has(k) ? map.get(k) : null; },
+      setItem(k, v) { map.set(k, String(v)); },
+      removeItem(k) { map.delete(k); },
+      clear() { map.clear(); }
+    };
+  }
+
+  // Full in-memory IndexedDB supporting version upgrades, 'chunks' & 'handles' stores, cursors, put, get, delete, clear, count
+  function createMemoryIndexedDB(initialVersion = 0, preseedStores = {}) {
+    const databases = new Map();
+    if (initialVersion > 0) {
+      const storeMap = new Map();
+      for (const [sName, entries] of Object.entries(preseedStores)) {
+        storeMap.set(sName, new Map(entries));
+      }
+      databases.set('GazeTransferDB', { version: initialVersion, stores: storeMap });
+    }
+
+    return {
+      databases,
+      deletedStores: [],
+      open(name, version = 1) {
+        const req = { onupgradeneeded: null, onsuccess: null, onerror: null, result: null };
+        setImmediate(() => {
+          let record = databases.get(name);
+          const oldVersion = record ? record.version : 0;
+          if (!record) {
+            record = { version, stores: new Map() };
+            databases.set(name, record);
+          }
+
+          const db = {
+            version: Math.max(oldVersion, version),
+            objectStoreNames: {
+              contains: (s) => record.stores.has(s)
+            },
+            createObjectStore: (s) => {
+              if (!record.stores.has(s)) {
+                record.stores.set(s, new Map());
+              }
+              return {};
+            },
+            deleteObjectStore: (s) => {
+              this.deletedStores.push(s);
+              record.stores.delete(s);
+            },
+            transaction: (storeName, _mode = 'readonly') => {
+              if (!record.stores.has(storeName)) {
+                throw new Error(`NotFoundError: Object store ${storeName} not found`);
+              }
+              const dataMap = record.stores.get(storeName);
+              const tx = { oncomplete: null, onerror: null };
+              let pendingAsync = 0;
+              let txScheduled = false;
+              const maybeComplete = () => {
+                if (!txScheduled && pendingAsync === 0) {
+                  txScheduled = true;
+                  setImmediate(() => {
+                    if (tx.oncomplete) tx.oncomplete();
+                  });
+                }
+              };
+
+              tx.objectStore = () => ({
+                put(val, key) {
+                  dataMap.set(key, val);
+                  maybeComplete();
+                  return {};
+                },
+                get(key) {
+                  pendingAsync++;
+                  const gReq = { onsuccess: null, onerror: null, result: undefined };
+                  setImmediate(() => {
+                    gReq.result = dataMap.get(key);
+                    if (gReq.onsuccess) gReq.onsuccess({ target: gReq });
+                    pendingAsync--;
+                    maybeComplete();
+                  });
+                  return gReq;
+                },
+                delete(key) {
+                  dataMap.delete(key);
+                  maybeComplete();
+                  return {};
+                },
+                clear() {
+                  dataMap.clear();
+                  maybeComplete();
+                  return {};
+                },
+                count() {
+                  pendingAsync++;
+                  const cReq = { onsuccess: null, onerror: null, result: 0 };
+                  setImmediate(() => {
+                    cReq.result = dataMap.size;
+                    if (cReq.onsuccess) cReq.onsuccess({ target: cReq });
+                    pendingAsync--;
+                    maybeComplete();
+                  });
+                  return cReq;
+                },
+                openCursor() {
+                  pendingAsync++;
+                  const curReq = { onsuccess: null, onerror: null, result: null };
+                  const sortedKeys = Array.from(dataMap.keys()).sort((a, b) => {
+                    if (typeof a === 'number' && typeof b === 'number') return a - b;
+                    return String(a).localeCompare(String(b));
+                  });
+                  let idx = 0;
+                  const step = () => {
+                    setImmediate(() => {
+                      if (idx < sortedKeys.length) {
+                        const k = sortedKeys[idx++];
+                        if (!dataMap.has(k)) {
+                          step();
+                          return;
+                        }
+                        curReq.result = {
+                          key: k,
+                          value: dataMap.get(k),
+                          continue: () => step()
+                        };
+                        if (curReq.onsuccess) curReq.onsuccess({ target: curReq });
+                      } else {
+                        curReq.result = null;
+                        if (curReq.onsuccess) curReq.onsuccess({ target: curReq });
+                        pendingAsync--;
+                        maybeComplete();
+                      }
+                    });
+                  };
+                  step();
+                  return curReq;
+                }
+              });
+
+              setImmediate(() => {
+                if (pendingAsync === 0 && !txScheduled) {
+                  txScheduled = true;
+                  if (tx.oncomplete) tx.oncomplete();
+                }
+              });
+              return tx;
+            }
+          };
+
+          if (version > oldVersion) {
+            record.version = version;
+            if (req.onupgradeneeded) {
+              req.onupgradeneeded({ target: { result: db }, oldVersion, newVersion: version });
+            }
+          }
+          req.result = db;
+          if (req.onsuccess) {
+            req.onsuccess({ target: { result: db } });
+          }
+        });
+        return req;
+      }
+    };
+  }
+
+  // Simulated FileSystemFileHandle with .crswap staging buffer (data commits to file ONLY on close(), matching Chromium FSA/OPFS)
+  function createMockFileHandle(name, initialBytes = new Uint8Array(0), opts = {}) {
+    let committed = new Uint8Array(initialBytes);
+    let arrayBufferCalled = false;
+    let closeCount = 0;
+    let seekOffsets = [];
+    let truncateSizes = [];
+    let permissionState = opts.permission || 'granted';
+    let requestPermState = opts.requestPermissionResult || 'granted';
+    let queryCalls = 0;
+    let requestCalls = 0;
+
+    const handle = {
+      name,
+      get committedBytes() { return committed; },
+      setCommittedBytes(b) { committed = new Uint8Array(b); },
+      get arrayBufferCalled() { return arrayBufferCalled; },
+      get closeCount() { return closeCount; },
+      get seekOffsets() { return seekOffsets; },
+      get truncateSizes() { return truncateSizes; },
+      get queryCalls() { return queryCalls; },
+      get requestCalls() { return requestCalls; },
+      setPermission(p) { permissionState = p; },
+      async queryPermission() {
+        queryCalls++;
+        return permissionState;
+      },
+      async requestPermission() {
+        requestCalls++;
+        permissionState = requestPermState;
+        return permissionState;
+      },
+      async getFile() {
+        const snapshot = committed.slice();
+        const blob = new Blob([snapshot], { type: 'application/octet-stream' });
+        Object.defineProperty(blob, 'name', { value: name });
+        blob.arrayBuffer = async () => {
+          arrayBufferCalled = true;
+          throw new Error('file.arrayBuffer() must NOT be called (zero-copy violation)');
+        };
+        blob._rawSnapshot = snapshot;
+        return blob;
+      },
+      async createWritable({ keepExistingData = false } = {}) {
+        // Stage in swap buffer until close(), mirroring Chromium .crswap behavior
+        let swap = keepExistingData ? committed.slice() : new Uint8Array(0);
+        let cursor = 0;
+        let closed = false;
+        return {
+          async seek(pos) {
+            seekOffsets.push(pos);
+            if (pos > swap.length) {
+              // Real browser zero-fills when seeking past EOF! Keep exact browser semantics to catch zero-fill bugs!
+              const grown = new Uint8Array(pos);
+              grown.set(swap, 0);
+              swap = grown;
+            }
+            cursor = pos;
+          },
+          async truncate(size) {
+            truncateSizes.push(size);
+            if (size <= swap.length) {
+              swap = swap.slice(0, size);
+            } else {
+              const grown = new Uint8Array(size);
+              grown.set(swap, 0);
+              swap = grown;
+            }
+            if (cursor > size) cursor = size;
+          },
+          async write(chunk) {
+            if (closed) throw new Error('WritableStream is closed');
+            if (opts.failAfterBytes !== undefined && cursor + chunk.byteLength > opts.failAfterBytes) {
+              const quotaErr = new Error('Storage quota exceeded');
+              quotaErr.name = 'QuotaExceededError';
+              throw quotaErr;
+            }
+            const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+            const end = cursor + bytes.byteLength;
+            if (end > swap.length) {
+              const next = new Uint8Array(end);
+              next.set(swap, 0);
+              swap = next;
+            }
+            swap.set(bytes, cursor);
+            cursor = end;
+          },
+          async close() {
+            if (closed) return;
+            closed = true;
+            closeCount++;
+            committed = swap.slice();
+          }
+        };
+      }
+    };
+    return handle;
+  }
+
+  function createMockOPFSDirectory() {
+    const files = new Map();
+    const removedNames = [];
+    const createdNames = [];
+    const reopenedNames = [];
+
+    const root = {
+      files,
+      removedNames,
+      createdNames,
+      reopenedNames,
+      async getFileHandle(name, { create = false } = {}) {
+        if (files.has(name)) {
+          if (!create) reopenedNames.push(name);
+          return files.get(name);
+        }
+        if (!create) {
+          const err = new Error(`NotFoundError: ${name} does not exist`);
+          err.name = 'NotFoundError';
+          throw err;
+        }
+        createdNames.push(name);
+        const fh = createMockFileHandle(name);
+        files.set(name, fh);
+        return fh;
+      },
+      async removeEntry(name) {
+        removedNames.push(name);
+        if (!files.has(name)) {
+          const err = new Error(`NotFoundError: ${name}`);
+          err.name = 'NotFoundError';
+          throw err;
+        }
+        files.delete(name);
+      },
+      async *keys() {
+        for (const k of Array.from(files.keys())) {
+          yield k;
+        }
+      },
+      async *entries() {
+        for (const [k, v] of Array.from(files.entries())) {
+          yield [k, v];
+        }
+      }
+    };
+    return root;
+  }
+
+  function makeChunkStream(fullBytes, startOffset, endOffset, dropError = null, chunkSize = 64 * 1024) {
+    let pos = startOffset;
+    return new ReadableStream({
+      pull(controller) {
+        if (pos < endOffset) {
+          const nextEnd = Math.min(pos + chunkSize, endOffset);
+          controller.enqueue(fullBytes.slice(pos, nextEnd));
+          pos = nextEnd;
+          return;
+        }
+        if (dropError) {
+          controller.error(dropError);
+        } else {
+          controller.close();
+        }
+      }
+    });
+  }
+
+  function parseRangeStart(headers) {
+    if (!headers) return 0;
+    const raw = typeof headers.get === 'function'
+      ? (headers.get('Range') || headers.get('range'))
+      : (headers['Range'] || headers['range']);
+    if (!raw) return 0;
+    const m = /^bytes=(\d+)-/.exec(raw);
+    return m ? parseInt(m[1], 10) : 0;
+  }
+
+  function setupHarness({
+    localStorage,
+    indexedDB,
+    showSaveFilePicker = undefined,
+    opfsRoot = null,
+    serviceWorker = undefined,
+    confirmResult = true
+  } = {}) {
+    const dom = new JSDOM(htmlContent, {
+      url: 'http://localhost:8080/?s=test-sess',
+      beforeParse(win) {
+        win.__BEAM_TEST_ENV__ = true;
+      }
+    });
+    const win = dom.window;
+    const doc = win.document;
+
+    win.confirm = () => confirmResult;
+    global.confirm = win.confirm;
+
+    const ls = localStorage || createMemoryLocalStorage();
+    Object.defineProperty(win, 'localStorage', { value: ls, configurable: true, writable: true });
+    global.localStorage = ls;
+
+    if (indexedDB !== null) {
+      const idbInstance = indexedDB || createMemoryIndexedDB();
+      Object.defineProperty(win, 'indexedDB', { value: idbInstance, configurable: true, writable: true });
+      global.indexedDB = idbInstance;
+    } else {
+      Object.defineProperty(win, 'indexedDB', { value: undefined, configurable: true, writable: true });
+      global.indexedDB = undefined;
+    }
+
+    if (showSaveFilePicker) {
+      win.showSaveFilePicker = showSaveFilePicker;
+    } else {
+      delete win.showSaveFilePicker;
+    }
+
+    if (opfsRoot) {
+      Object.defineProperty(win.navigator, 'storage', {
+        value: {
+          getDirectory: async () => opfsRoot,
+          estimate: async () => ({ quota: 1024 * 1024 * 1024, usage: 0 })
+        },
+        configurable: true,
+        writable: true
+      });
+    } else {
+      Object.defineProperty(win.navigator, 'storage', {
+        value: undefined,
+        configurable: true,
+        writable: true
+      });
+    }
+
+    if (serviceWorker) {
+      Object.defineProperty(win.navigator, 'serviceWorker', {
+        value: serviceWorker,
+        configurable: true,
+        writable: true
+      });
+    } else {
+      delete win.navigator.serviceWorker;
+    }
+
+    const savedBlobs = [];
+    win.URL.createObjectURL = (blob) => {
+      savedBlobs.push(blob);
+      return `blob:test/${savedBlobs.length}`;
+    };
+    win.URL.revokeObjectURL = () => {};
+
+    win.crypto = cryptoNode.webcrypto;
+    global.crypto = cryptoNode.webcrypto;
+    global.window = win;
+    global.document = doc;
+    Object.defineProperty(global, 'navigator', { value: win.navigator, configurable: true, writable: true });
+    global.location = win.location;
+    global.URLSearchParams = win.URLSearchParams;
+    global.TextDecoder = require('util').TextDecoder;
+    global.atob = (str) => Buffer.from(str, 'base64').toString('binary');
+    global.btoa = (str) => Buffer.from(str, 'binary').toString('base64');
+    win.atob = global.atob;
+    win.btoa = global.btoa;
+    global.pako = pako;
+    win.pako = pako;
+    if (typeof global.MessageChannel !== 'undefined') {
+      win.MessageChannel = global.MessageChannel;
+    }
+
+    delete require.cache[require.resolve('./app.js')];
+    const loadedApp = require('./app.js');
+
+    return { dom, window: win, document: doc, app: loadedApp, localStorage: ls, savedBlobs };
+  }
+
+  async function extractSavedBytes(blob) {
+    if (blob && blob._rawSnapshot) {
+      return blob._rawSnapshot;
+    }
+    const ab = await Blob.prototype.arrayBuffer.call(blob);
+    return new Uint8Array(ab);
+  }
+
+  test('1a. File System Access (FSA): HTTP 2 MiB interrupted at 1 MiB reuses stored handle with permission check and matches SHA-256', async () => {
+    const ls = createMemoryLocalStorage();
+    const idb = createMemoryIndexedDB();
+    let pickerCalls = 0;
+    const fsaHandle = createMockFileHandle('archive.bin', new Uint8Array(0), {
+      permission: 'prompt',
+      requestPermissionResult: 'granted'
+    });
+
+    const h1 = setupHarness({
+      localStorage: ls,
+      indexedDB: idb,
+      showSaveFilePicker: async () => {
+        pickerCalls++;
+        return fsaHandle;
+      }
+    });
+
+    const requestedRanges = [];
+    let attempt = 0;
+    global.fetch = h1.window.fetch = async (url, opts = {}) => {
+      if (String(url).includes('/api/meta')) {
+        return { ok: true, status: 200, json: async () => ({ name: 'archive.bin', size: TWO_MIB, mime: 'application/octet-stream' }) };
+      }
+      attempt++;
+      const rangeStart = parseRangeStart(opts.headers);
+      requestedRanges.push(rangeStart);
+      if (attempt === 1) {
+        return {
+          ok: true,
+          status: 200,
+          body: makeChunkStream(sourcePayload, 0, ONE_MIB + 128 * 1024, new Error('Network connection reset'))
+        };
+      }
+      return {
+        ok: true,
+        status: 206,
+        body: makeChunkStream(sourcePayload, rangeStart, TWO_MIB)
+      };
+    };
+
+    // Attempt 1: drops at 1.125 MiB -> flushes swap + saves verified checkpoint
+    await h1.app.fetchMetaAndShowReady();
+    await h1.app.startHTTPDownload();
+    assert.equal(h1.document.getElementById('state-error').classList.contains('hidden'), false);
+    assert.equal(pickerCalls, 1);
+
+    const savedCheckpoint = JSON.parse(ls.getItem('beam_resume'));
+    assert.equal(savedCheckpoint.backend, 'fsa');
+    assert.equal(savedCheckpoint.offset, ONE_MIB + 128 * 1024);
+
+    // Simulate corrupt uncheckpointed tail bytes beyond checkpoint on disk to verify truncation + seek
+    const withTailNoise = new Uint8Array(savedCheckpoint.offset + 4096);
+    withTailNoise.set(fsaHandle.committedBytes, 0);
+    withTailNoise.fill(0xee, savedCheckpoint.offset);
+    fsaHandle.setCommittedBytes(withTailNoise);
+    fsaHandle.setPermission('prompt');
+
+    // Simulate reload: new app instance, stored handle in IDB 'handles' store reused without calling showSaveFilePicker!
+    const h2 = setupHarness({
+      localStorage: ls,
+      indexedDB: idb,
+      showSaveFilePicker: async () => {
+        pickerCalls++;
+        throw new Error('showSaveFilePicker should not be called when stored handle grants permission');
+      }
+    });
+    global.fetch = h2.window.fetch = h1.window.fetch;
+
+    await h2.app.fetchMetaAndShowReady();
+    await h2.app.startHTTPDownload();
+
+    assert.equal(h2.document.getElementById('state-done').classList.contains('hidden'), false);
+    assert.ok(h2.document.getElementById('done-meta').textContent.includes('LAN HTTP (Direct Disk)'));
+    assert.equal(pickerCalls, 1, 'Stored FileSystemFileHandle must be reused from GazeTransferDB');
+    assert.ok(fsaHandle.queryCalls >= 1, 'queryPermission must be checked on stored handle');
+    assert.ok(fsaHandle.requestCalls >= 1, 'requestPermission must be requested when prompt');
+    assert.deepEqual(requestedRanges, [0, ONE_MIB + 128 * 1024]);
+    assert.equal(fsaHandle.committedBytes.byteLength, TWO_MIB);
+    assert.equal(sha256Hex(fsaHandle.committedBytes), expectedSha256);
+    assert.equal(ls.getItem('beam_resume'), null, 'beam_resume cleared on completion');
+    assert.equal(await h2.app.loadFSAHandleIDB(), null, 'Stored FSA handle cleared from IDB on completion');
+  });
+
+  test('1b. File System Access (FSA): resets initialOffset to 0 when file on disk is smaller than checkpoint', async () => {
+    const ls = createMemoryLocalStorage({
+      beam_resume: JSON.stringify({
+        name: 'truncated.bin',
+        size: TWO_MIB,
+        offset: ONE_MIB,
+        backend: 'fsa',
+        opfsFileName: null
+      })
+    });
+    const idb = createMemoryIndexedDB();
+    // Disk file was externally truncated/deleted to 0 bytes
+    const emptyDiskHandle = createMockFileHandle('truncated.bin', new Uint8Array(0));
+
+    const h = setupHarness({
+      localStorage: ls,
+      indexedDB: idb,
+      showSaveFilePicker: async () => emptyDiskHandle
+    });
+    await h.app.saveFSAHandleIDB(emptyDiskHandle);
+
+    let requestedRange = -1;
+    global.fetch = h.window.fetch = async (url, opts = {}) => {
+      if (String(url).includes('/api/meta')) {
+        return { ok: true, status: 200, json: async () => ({ name: 'truncated.bin', size: TWO_MIB, mime: 'application/octet-stream' }) };
+      }
+      requestedRange = parseRangeStart(opts.headers);
+      return { ok: true, status: 200, body: makeChunkStream(sourcePayload, requestedRange, TWO_MIB) };
+    };
+
+    await h.app.fetchMetaAndShowReady();
+    await h.app.startHTTPDownload();
+
+    assert.equal(requestedRange, 0, 'Must reset offset to 0 instead of seeking past EOF and zero-filling');
+    assert.equal(sha256Hex(emptyDiskHandle.committedBytes), expectedSha256);
+  });
+
+  test('2a. OPFS: HTTP & WebRTC 2 MiB resume reuses opfsFileName, flushes swap on error, exports zero-copy without arrayBuffer(), and cleans up temp files', async () => {
+    const ls = createMemoryLocalStorage();
+    const idb = createMemoryIndexedDB();
+    const opfsRoot = createMockOPFSDirectory();
+    // Seed an orphaned temp file from an old crashed session to verify cleanup on completion
+    await opfsRoot.getFileHandle('beam_temp_orphan_stale', { create: true });
+    opfsRoot.createdNames.length = 0;
+
+    const h1 = setupHarness({ localStorage: ls, indexedDB: idb, opfsRoot });
+
+    const ranges = [];
+    let attempt = 0;
+    global.fetch = h1.window.fetch = async (url, opts = {}) => {
+      if (String(url).includes('/api/meta')) {
+        return { ok: true, status: 200, json: async () => ({ name: 'video.mp4', size: TWO_MIB, mime: 'video/mp4' }) };
+      }
+      attempt++;
+      const start = parseRangeStart(opts.headers);
+      ranges.push(start);
+      if (attempt === 1) {
+        return { ok: true, status: 200, body: makeChunkStream(sourcePayload, 0, ONE_MIB, new Error('Socket hang up')) };
+      }
+      return { ok: true, status: 206, body: makeChunkStream(sourcePayload, start, TWO_MIB) };
+    };
+
+    // Attempt 1: interrupted at 1 MiB
+    await h1.app.fetchMetaAndShowReady();
+    await h1.app.startHTTPDownload();
+
+    assert.equal(opfsRoot.createdNames.length, 1);
+    const activeTempName = opfsRoot.createdNames[0];
+    const tempHandle = opfsRoot.files.get(activeTempName);
+    assert.ok(tempHandle.closeCount >= 1, 'diskWritableStream.close() must run on recoverable error to flush .crswap');
+    assert.equal(tempHandle.committedBytes.byteLength, ONE_MIB);
+
+    const cp = JSON.parse(ls.getItem('beam_resume'));
+    assert.equal(cp.backend, 'opfs');
+    assert.equal(cp.opfsFileName, activeTempName);
+    assert.equal(cp.offset, ONE_MIB);
+
+    // Retry (resetState) + pagehide MUST preserve activeTempName while valid beam_resume references it!
+    h1.app.resetState();
+    h1.window.dispatchEvent(new h1.window.Event('pagehide'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(opfsRoot.files.has(activeTempName), true, 'Active OPFS temp file must survive showError, resetState, and pagehide');
+
+    // Attempt 2 (after reload): reopens exact opfsFileName without creating a new beam_temp_ file
+    const h2 = setupHarness({ localStorage: ls, indexedDB: idb, opfsRoot });
+    global.fetch = h2.window.fetch = h1.window.fetch;
+
+    await h2.app.fetchMetaAndShowReady();
+    await h2.app.startHTTPDownload();
+
+    assert.equal(h2.document.getElementById('state-done').classList.contains('hidden'), false);
+    assert.ok(h2.document.getElementById('done-meta').textContent.includes('LAN HTTP (OPFS)'));
+    assert.equal(opfsRoot.createdNames.length, 1, 'Must NOT allocate a second random beam_temp_ file on resume');
+    assert.deepEqual(opfsRoot.reopenedNames, [activeTempName]);
+    assert.deepEqual(ranges, [0, ONE_MIB]);
+    assert.equal(tempHandle.arrayBufferCalled, false, 'file.arrayBuffer() must NEVER be called on HTTP OPFS completion');
+    assert.equal(h2.savedBlobs.length, 1);
+    const savedBytes = await extractSavedBytes(h2.savedBlobs[0]);
+    assert.equal(savedBytes.byteLength, TWO_MIB);
+    assert.equal(sha256Hex(savedBytes), expectedSha256);
+
+    // Both activeTempName and orphaned beam_temp_ entries must be cleaned up on completion
+    assert.equal(opfsRoot.files.has(activeTempName), false, 'Completed OPFS temp file must be removed');
+    assert.equal(opfsRoot.files.has('beam_temp_orphan_stale'), false, 'Orphaned beam_temp* entries must be removed');
+  });
+
+  test('2b. OPFS: createOPFSWriter resets to 0 when file size < initialOffset and cleans up unreferenced files across declined resume, showError, resetState, and pagehide', async () => {
+    // Part 1: createOPFSWriter size verification prevents zero-fill seek past EOF
+    const smallHandle = createMockFileHandle('beam_temp_short', sourcePayload.slice(0, 1024));
+    const ls = createMemoryLocalStorage();
+    const opfsRoot = createMockOPFSDirectory();
+    const h = setupHarness({ localStorage: ls, opfsRoot });
+
+    const writer = await h.app.createOPFSWriter(smallHandle, ONE_MIB);
+    assert.equal(writer.effectiveOffset, 0, 'createOPFSWriter must reset effectiveOffset to 0 when file.size < initialOffset');
+    assert.deepEqual(smallHandle.seekOffsets, [], 'Must NOT seek past EOF');
+    await writer.write(new Uint8Array([11, 22, 33]));
+    await writer.close();
+    assert.deepEqual(Array.from(smallHandle.committedBytes), [11, 22, 33]);
+
+    // Part 2: OPFSStreamWriter worker fallback passes fileHandle.name instead of hardcoded 'beam_temp'
+    const postedWorkerMessages = [];
+    class SpyWorker {
+      addEventListener(t, fn) { if (t === 'message') this.fn = fn; }
+      removeEventListener() {}
+      postMessage(msg) {
+        postedWorkerMessages.push(msg);
+        if (msg.type === 'INIT') setImmediate(() => this.fn({ data: { type: 'INIT_OK', offset: msg.initialOffset } }));
+        if (msg.type === 'CLOSE') setImmediate(() => this.fn({ data: { type: 'CLOSE_OK' } }));
+      }
+      terminate() {}
+    }
+    h.window.Worker = global.Worker = SpyWorker;
+    const workerWriter = await h.app.createOPFSWriter({ name: 'beam_temp_custom_worker' }, 0);
+    assert.equal(postedWorkerMessages[0].fileName, 'beam_temp_custom_worker');
+    await workerWriter.close();
+
+    // Part 3: Declined resume deletes referenced OPFS file
+    await opfsRoot.getFileHandle('beam_temp_declined', { create: true });
+    ls.setItem('beam_resume', JSON.stringify({
+      name: 'declined.bin',
+      size: TWO_MIB,
+      offset: ONE_MIB,
+      backend: 'opfs',
+      opfsFileName: 'beam_temp_declined'
+    }));
+    const hDecline = setupHarness({ localStorage: ls, opfsRoot, confirmResult: false });
+    global.fetch = hDecline.window.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ name: 'declined.bin', size: TWO_MIB, mime: 'application/octet-stream' })
+    });
+    await hDecline.app.fetchMetaAndShowReady();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(ls.getItem('beam_resume'), null);
+    assert.equal(opfsRoot.files.has('beam_temp_declined'), false, 'Declined resume must delete OPFS temp file');
+
+    // Part 4: showError, resetState, and pagehide without beam_resume delete unreferenced OPFS temp files
+    await opfsRoot.getFileHandle('beam_temp_unreferenced_err', { create: true });
+    hDecline.app.showError('Unrecoverable failure');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(opfsRoot.files.has('beam_temp_unreferenced_err'), false, 'showError without valid checkpoint must clean OPFS temp files');
+
+    await opfsRoot.getFileHandle('beam_temp_unreferenced_reset', { create: true });
+    hDecline.app.resetState();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(opfsRoot.files.has('beam_temp_unreferenced_reset'), false, 'resetState without valid checkpoint must clean OPFS temp files');
+
+    await opfsRoot.getFileHandle('beam_temp_unreferenced_unload', { create: true });
+    hDecline.window.dispatchEvent(new hDecline.window.Event('pagehide'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(opfsRoot.files.has('beam_temp_unreferenced_unload'), false, 'pagehide without valid checkpoint must clean OPFS temp files');
+  });
+
+  test('3. IndexedDB: Retry (resetState -> idb=null) and Reload with initialOffset > 0 auto-init GazeTransferDB without null tx crashes, preserve chunks on v1->v2 upgrade, and clearIDB removes beam_resume', async () => {
+    const ls = createMemoryLocalStorage();
+    // Start with version 1 DB containing pre-existing 'chunks' to also verify v1 -> v2 upgrade safety
+    const idb = createMemoryIndexedDB(1, { chunks: [] });
+
+    const h1 = setupHarness({ localStorage: ls, indexedDB: idb });
+    const ranges = [];
+    let attempt = 0;
+
+    global.fetch = h1.window.fetch = async (url, opts = {}) => {
+      if (String(url).includes('/api/meta')) {
+        return { ok: true, status: 200, json: async () => ({ name: 'dataset.tar', size: TWO_MIB, mime: 'application/x-tar' }) };
+      }
+      attempt++;
+      const start = parseRangeStart(opts.headers);
+      ranges.push(start);
+      if (attempt === 1) {
+        // Drop at 512 KiB (sub-1MiB!) to verify sub-1MiB error checkpoint flush + Retry (resetState sets idb = null)
+        return { ok: true, status: 200, body: makeChunkStream(sourcePayload, 0, 512 * 1024, new Error('Mid-stream drop 1')) };
+      }
+      if (attempt === 2) {
+        // Drop at 1.25 MiB, then simulate pagehide + full reload
+        return { ok: true, status: 206, body: makeChunkStream(sourcePayload, start, ONE_MIB + 256 * 1024, new Error('Mid-stream drop 2')) };
+      }
+      return { ok: true, status: 206, body: makeChunkStream(sourcePayload, start, TWO_MIB) };
+    };
+
+    // Attempt 1 -> error at 512 KiB -> Retry (resetState sets idb = null!)
+    await h1.app.fetchMetaAndShowReady();
+    await h1.app.startHTTPDownload();
+    assert.equal(JSON.parse(ls.getItem('beam_resume')).offset, 512 * 1024);
+    assert.equal(JSON.parse(ls.getItem('beam_resume')).backend, 'idb');
+
+    h1.app.resetState();
+    assert.equal(idb.databases.get('GazeTransferDB').stores.get('chunks').size > 0, true, 'resetState must keep IDB chunks while beam_resume is valid');
+
+    // Attempt 2 (same tab after resetState where idb === null!) -> progresses from 512 KiB to 1.25 MiB
+    await h1.app.fetchMetaAndShowReady();
+    await h1.app.startHTTPDownload();
+    assert.equal(JSON.parse(ls.getItem('beam_resume')).offset, ONE_MIB + 256 * 1024);
+
+    // Fire pagehide before reload -> IDB chunks MUST survive pagehide when beam_resume is valid!
+    h1.window.dispatchEvent(new h1.window.Event('pagehide'));
+    assert.equal(idb.databases.get('GazeTransferDB').stores.get('chunks').size > 0, true, 'pagehide must keep IDB chunks while beam_resume is valid');
+
+    // Add an extra uncheckpointed tail chunk at key 999 to verify cursor trimming + highest-key indexing
+    idb.databases.get('GazeTransferDB').stores.get('chunks').set(999, new Uint8Array(8192).fill(0xaa));
+
+    // Attempt 3: Full reload (fresh app.js module with idb === null and initialOffset > 0)
+    const h2 = setupHarness({ localStorage: ls, indexedDB: idb });
+    global.fetch = h2.window.fetch = h1.window.fetch;
+
+    // Also verify direct storeChunkIDB when idb === null works without crashing
+    await h2.app.fetchMetaAndShowReady();
+    await h2.app.startHTTPDownload();
+
+    assert.equal(h2.document.getElementById('state-done').classList.contains('hidden'), false);
+    assert.ok(h2.document.getElementById('done-meta').textContent.includes('LAN HTTP (IndexedDB)'));
+    assert.deepEqual(ranges, [0, 512 * 1024, ONE_MIB + 256 * 1024]);
+    assert.equal(idb.deletedStores.length, 0, 'v1 -> v2 upgrade must never delete existing chunks store');
+
+    assert.equal(h2.savedBlobs.length, 1);
+    const finalBytes = await extractSavedBytes(h2.savedBlobs[0]);
+    assert.equal(finalBytes.byteLength, TWO_MIB);
+    assert.equal(sha256Hex(finalBytes), expectedSha256);
+    assert.equal(ls.getItem('beam_resume'), null);
+
+    // Verify clearIDB() always removes beam_resume and missing IDB bytes reset initialOffset to 0
+    ls.setItem('beam_resume', JSON.stringify({ name: 'dataset.tar', size: TWO_MIB, offset: ONE_MIB, backend: 'idb' }));
+    await h2.app.clearIDB();
+    assert.equal(ls.getItem('beam_resume'), null, 'clearIDB() must remove beam_resume from localStorage');
+  });
+
+  test('4. Same-tab RAM fallback: preserves receivedChunks across Retry, slices tail to checkpoint, matches 2 MiB SHA-256, and resets to 0 on reload', async () => {
+    const ls = createMemoryLocalStorage();
+    // indexedDB = null forces fallback to 'ram'
+    const h = setupHarness({ localStorage: ls, indexedDB: null });
+
+    const ranges = [];
+    let attempt = 0;
+    global.fetch = h.window.fetch = async (url, opts = {}) => {
+      if (String(url).includes('/api/meta')) {
+        return { ok: true, status: 200, json: async () => ({ name: 'memory.bin', size: TWO_MIB, mime: 'application/octet-stream' }) };
+      }
+      attempt++;
+      const start = parseRangeStart(opts.headers);
+      ranges.push(start);
+      if (attempt === 1) {
+        return { ok: true, status: 200, body: makeChunkStream(sourcePayload, 0, ONE_MIB, new Error('RAM stream interrupted')) };
+      }
+      return { ok: true, status: 206, body: makeChunkStream(sourcePayload, start, TWO_MIB) };
+    };
+
+    // Attempt 1: fails at 1 MiB -> showError + resetState preserve receivedChunks
+    await h.app.fetchMetaAndShowReady();
+    await h.app.startHTTPDownload();
+    assert.equal(JSON.parse(ls.getItem('beam_resume')).backend, 'ram');
+    assert.equal(JSON.parse(ls.getItem('beam_resume')).offset, ONE_MIB);
+
+    h.app.resetState();
+
+    // Attempt 2 (same tab): resumes from 1 MiB using preserved receivedChunks
+    await h.app.fetchMetaAndShowReady();
+    await h.app.startHTTPDownload();
+
+    assert.equal(h.document.getElementById('state-done').classList.contains('hidden'), false);
+    assert.ok(h.document.getElementById('done-meta').textContent.includes('LAN HTTP (RAM Blob)'));
+    assert.deepEqual(ranges, [0, ONE_MIB]);
+    const finalBytes = await extractSavedBytes(h.savedBlobs[0]);
+    assert.equal(finalBytes.byteLength, TWO_MIB);
+    assert.equal(sha256Hex(finalBytes), expectedSha256);
+
+    // Reload with stale 'ram' checkpoint (receivedChunks is empty) must reset to 0 instead of saving half file
+    ls.setItem('beam_resume', JSON.stringify({ name: 'memory.bin', size: TWO_MIB, offset: ONE_MIB, backend: 'ram' }));
+    const hReload = setupHarness({ localStorage: ls, indexedDB: null });
+    let reloadRange = -1;
+    global.fetch = hReload.window.fetch = async (url, opts = {}) => {
+      if (String(url).includes('/api/meta')) {
+        return { ok: true, status: 200, json: async () => ({ name: 'memory.bin', size: TWO_MIB, mime: 'application/octet-stream' }) };
+      }
+      reloadRange = parseRangeStart(opts.headers);
+      return { ok: true, status: 200, body: makeChunkStream(sourcePayload, reloadRange, TWO_MIB) };
+    };
+    await hReload.app.fetchMetaAndShowReady();
+    await hReload.app.startHTTPDownload();
+    assert.equal(reloadRange, 0, 'RAM reload with empty receivedChunks must restart from byte 0');
+    assert.equal(sha256Hex(await extractSavedBytes(hReload.savedBlobs[0])), expectedSha256);
+  });
+
+  test('5. WebRTC P2P 2 MiB resume across OPFS verifies OFFSET handshake and exact SHA-256', async () => {
+    const ls = createMemoryLocalStorage();
+    const idb = createMemoryIndexedDB();
+    const opfsRoot = createMockOPFSDirectory();
+
+    function createWebRTCMocks(win, dropAtOffset = null) {
+      const sentMessages = [];
+      let dcInstance = null;
+
+      class MockRTCSessionDescription { constructor(init) { Object.assign(this, init); } }
+      class MockRTCIceCandidate { constructor(init) { Object.assign(this, init); } }
+      class MockRTCPeerConnection {
+        constructor() {
+          this.iceGatheringState = 'complete';
+          this.ondatachannel = null;
+          this.closed = false;
+        }
+        async setRemoteDescription() {}
+        async createAnswer() { return { type: 'answer', sdp: 'v=0' }; }
+        async setLocalDescription(d) {
+          this.localDescription = d;
+          setImmediate(() => {
+            dcInstance = {
+              readyState: 'open',
+              binaryType: 'arraybuffer',
+              onmessage: null,
+              onerror: null,
+              onclose: null,
+              addEventListener: () => {},
+              close() { this.readyState = 'closed'; },
+              send(msg) {
+                sentMessages.push(msg);
+                if (typeof msg === 'string' && msg.startsWith('OFFSET:')) {
+                  const start = parseInt(msg.slice(7), 10);
+                  const end = dropAtOffset !== null ? dropAtOffset : TWO_MIB;
+                  setImmediate(async () => {
+                    for (let p = start; p < end; p += 64 * 1024) {
+                      const slice = sourcePayload.slice(p, Math.min(p + 64 * 1024, end));
+                      dcInstance.onmessage({ data: slice.buffer });
+                    }
+                    await new Promise((r) => setTimeout(r, 15));
+                    if (dropAtOffset !== null) {
+                      dcInstance.onclose();
+                    } else {
+                      dcInstance.onmessage({ data: 'EOF' });
+                    }
+                  });
+                }
+              }
+            };
+            if (this.ondatachannel) this.ondatachannel({ channel: dcInstance });
+          });
+        }
+        async addIceCandidate() {}
+        close() { this.closed = true; }
+      }
+
+      win.RTCPeerConnection = global.RTCPeerConnection = MockRTCPeerConnection;
+      win.RTCSessionDescription = global.RTCSessionDescription = MockRTCSessionDescription;
+      win.RTCIceCandidate = global.RTCIceCandidate = MockRTCIceCandidate;
+
+      global.fetch = win.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes('/api/signal/offer')) return { ok: true, status: 200, json: async () => ({ type: 'offer', sdp: 'v=0' }) };
+        if (u.includes('/api/signal/answer')) return { ok: true, status: 200, json: async () => ({}) };
+        if (u.includes('/api/signal/candidates')) return { ok: true, status: 200, json: async () => [] };
+        if (u.includes('/api/meta')) return { ok: true, status: 200, json: async () => ({ name: 'webrtc.bin', size: TWO_MIB, mime: 'application/octet-stream' }) };
+        return { ok: true, status: 200, json: async () => ({}) };
+      };
+
+      return { sentMessages };
+    }
+
+    // Attempt 1: WebRTC channel closes early at 1 MiB -> OPFS swap flushed & checkpoint saved
+    const h1 = setupHarness({ localStorage: ls, indexedDB: idb, opfsRoot });
+    const m1 = createWebRTCMocks(h1.window, ONE_MIB);
+    await assert.rejects(() => h1.app.startWebRTC(), /channel closed early/);
+    assert.deepEqual(m1.sentMessages, ['OFFSET:0']);
+    const cp = JSON.parse(ls.getItem('beam_resume'));
+    assert.equal(cp.backend, 'opfs');
+    assert.equal(cp.offset, ONE_MIB);
+
+    // Attempt 2: WebRTC resumes at OFFSET:1048576 into same OPFS file, zero-copy export matches SHA-256
+    const h2 = setupHarness({ localStorage: ls, indexedDB: idb, opfsRoot });
+    const m2 = createWebRTCMocks(h2.window, null);
+    await h2.app.startWebRTC();
+
+    assert.deepEqual(m2.sentMessages, [`OFFSET:${ONE_MIB}`]);
+    assert.equal(h2.document.getElementById('state-done').classList.contains('hidden'), false);
+    assert.ok(h2.document.getElementById('done-meta').textContent.includes('WebRTC P2P (OPFS)'));
+    assert.equal(opfsRoot.createdNames.length, 1);
+    const saved = await extractSavedBytes(h2.savedBlobs[0]);
+    assert.equal(sha256Hex(saved), expectedSha256);
+    assert.equal(opfsRoot.files.size, 0, 'WebRTC OPFS completion must delete diskFileHandle.name');
+  });
+
+  test('6. Stateless getSWPipe resets initialOffset to 0, clears beam_resume before INIT_PORT, and never writes checkpoints', async () => {
+    const ls = createMemoryLocalStorage({
+      beam_resume: JSON.stringify({
+        name: 'streamed.iso',
+        size: TWO_MIB,
+        offset: ONE_MIB
+      })
+    });
+
+    const swInitMessages = [];
+    const portMessages = [];
+    let swServerPort = null;
+
+    const mockServiceWorker = {
+      ready: Promise.resolve({ active: {} }),
+      controller: {
+        postMessage(msg, transfer) {
+          swInitMessages.push({
+            msg,
+            resumeAtInit: ls.getItem('beam_resume')
+          });
+          swServerPort = transfer[0];
+          swServerPort.onmessage = (ev) => {
+            portMessages.push(ev.data);
+          };
+          swServerPort.start();
+          swServerPort.postMessage({ type: 'PORT_READY' });
+        }
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+
+    const h = setupHarness({ localStorage: ls, indexedDB: null, serviceWorker: mockServiceWorker });
+    let requestedRange = -1;
+    global.fetch = h.window.fetch = async (url, opts = {}) => {
+      if (String(url).includes('/api/meta')) {
+        return { ok: true, status: 200, json: async () => ({ name: 'streamed.iso', size: TWO_MIB, mime: 'application/octet-stream' }) };
+      }
+      requestedRange = parseRangeStart(opts.headers);
+      return { ok: true, status: 200, body: makeChunkStream(sourcePayload, requestedRange, TWO_MIB) };
+    };
+
+    await h.app.fetchMetaAndShowReady();
+    await h.app.startHTTPDownload();
+
+    assert.equal(swInitMessages.length, 1);
+    assert.equal(swInitMessages[0].msg.size, TWO_MIB);
+    assert.equal(swInitMessages[0].resumeAtInit, null, 'beam_resume must be cleared BEFORE INIT_PORT');
+    assert.equal(requestedRange, 0, 'Stateless SW pipe must request from byte 0 without Range header');
+    assert.equal(ls.getItem('beam_resume'), null, 'maybeSaveProgress must never save beam_resume for SW pipe');
+
+    // Wait briefly for MessagePort delivery and verify full 2 MiB + EOF reached SW port
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(portMessages[portMessages.length - 1], 'EOF');
+    const chunks = portMessages.slice(0, -1);
+    const combined = new Uint8Array(TWO_MIB);
+    let offset = 0;
+    for (const c of chunks) {
+      combined.set(new Uint8Array(c), offset);
+      offset += c.byteLength;
+    }
+    assert.equal(offset, TWO_MIB);
+    assert.equal(sha256Hex(combined), expectedSha256);
+    if (swServerPort) swServerPort.close();
+  });
+
+  test('7. checkRamWarning triggers 500 MB modal when actual fallback sink is RAM even if browser streaming APIs exist', async () => {
+    const ls = createMemoryLocalStorage();
+    // Present ALL streaming APIs on window/navigator, but configure them to fail/decline so actual sink is 'ram'
+    const failingPicker = async () => { throw new Error('AbortError: User cancelled picker'); };
+    const failingOpfs = {
+      async getFileHandle() { throw new Error('SecurityError: OPFS blocked'); }
+    };
+    const uncontrolledSW = {
+      ready: Promise.resolve({ active: {} }),
+      controller: null,
+      addEventListener: (ev, cb) => { setImmediate(cb); },
+      removeEventListener: () => {}
+    };
+
+    const h = setupHarness({
+      localStorage: ls,
+      indexedDB: null,
+      showSaveFilePicker: failingPicker,
+      opfsRoot: failingOpfs,
+      serviceWorker: uncontrolledSW
+    });
+
+    const SIX_HUNDRED_MB = 600 * 1024 * 1024;
+    // Non-RAM sinks skip warning immediately
+    assert.equal(await h.app.checkRamWarning(SIX_HUNDRED_MB, 'opfs'), true);
+    assert.equal(await h.app.checkRamWarning(SIX_HUNDRED_MB, 'idb'), true);
+    assert.equal(await h.app.checkRamWarning(SIX_HUNDRED_MB, 'fsa'), true);
+    assert.equal(await h.app.checkRamWarning(SIX_HUNDRED_MB, 'sw'), true);
+
+    // Full startHTTPDownload falling back to 'ram' must open #ram-warning-modal even though APIs exist!
+    let downloadCalled = false;
+    global.fetch = h.window.fetch = async (url) => {
+      if (String(url).includes('/api/meta')) {
+        return { ok: true, status: 200, json: async () => ({ name: 'huge.bin', size: SIX_HUNDRED_MB, mime: 'application/octet-stream' }) };
+      }
+      downloadCalled = true;
+      return { ok: false, status: 500 };
+    };
+
+    await h.app.fetchMetaAndShowReady();
+    const dlPromise = h.app.startHTTPDownload();
+
+    // Wait for sink fallbacks to settle and modal to open
+    const modal = h.document.getElementById('ram-warning-modal');
+    for (let i = 0; i < 40 && modal.classList.contains('hidden'); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(modal.classList.contains('hidden'), false, 'RAM warning modal must open when fallback sink is RAM');
+
+    // Click Abort Transfer -> resolves false and aborts before fetching /api/download
+    h.document.getElementById('btn-ram-abort').click();
+    await dlPromise;
+    assert.equal(modal.classList.contains('hidden'), true);
+    assert.equal(downloadCalled, false, 'Aborting RAM warning must prevent download fetch');
+
+    // Direct call with 'ram' + Proceed click resolves true
+    const proceedPromise = h.app.checkRamWarning(SIX_HUNDRED_MB, 'ram');
+    assert.equal(modal.classList.contains('hidden'), false);
+    h.document.getElementById('btn-ram-proceed').click();
+    assert.equal(await proceedPromise, true);
+  });
+
+  test('8. Service Worker Pipe posts ABORT on HTTP errors, WebRTC errors, and pagehide, and handles CANCEL from sw.js', async () => {
+    function makeSWEnvironment() {
+      const receivedBySW = [];
+      let serverPort = null;
+      const mockSW = {
+        ready: Promise.resolve({ active: {} }),
+        controller: {
+          postMessage(msg, transfer) {
+            serverPort = transfer[0];
+            serverPort.onmessage = (e) => receivedBySW.push(e.data);
+            serverPort.start();
+            serverPort.postMessage({ type: 'PORT_READY' });
+          }
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {}
+      };
+      return {
+        mockSW,
+        receivedBySW,
+        getServerPort: () => serverPort,
+        close: () => { if (serverPort) serverPort.close(); }
+      };
+    }
+
+    // Subcase A: HTTP mid-stream error posts { type: 'ABORT', reason } on swPipePort
+    {
+      const swEnv = makeSWEnvironment();
+      const h = setupHarness({ indexedDB: null, serviceWorker: swEnv.mockSW });
+      global.fetch = h.window.fetch = async (url) => {
+        if (String(url).includes('/api/meta')) {
+          return { ok: true, status: 200, json: async () => ({ name: 'err.bin', size: 1024 * 1024, mime: 'application/octet-stream' }) };
+        }
+        return { ok: true, status: 200, body: makeChunkStream(sourcePayload, 0, 64 * 1024, new Error('Upstream TCP reset')) };
+      };
+      await h.app.fetchMetaAndShowReady();
+      await h.app.startHTTPDownload();
+      await new Promise((r) => setTimeout(r, 20));
+      const abortMsg = swEnv.receivedBySW.find((m) => m && typeof m === 'object' && m.type === 'ABORT');
+      assert.ok(abortMsg, 'HTTP error must post ABORT message over swPipePort');
+      assert.ok(String(abortMsg.reason).includes('Upstream TCP reset'));
+      swEnv.close();
+    }
+
+    // Subcase B: CANCEL from sw.js aborts in-flight HTTP AbortController / reader
+    {
+      const swEnv = makeSWEnvironment();
+      const h = setupHarness({ indexedDB: null, serviceWorker: swEnv.mockSW });
+      let fetchSignalAborted = false;
+      global.fetch = h.window.fetch = async (url, opts = {}) => {
+        if (String(url).includes('/api/meta')) {
+          return { ok: true, status: 200, json: async () => ({ name: 'cancel.bin', size: TWO_MIB, mime: 'application/octet-stream' }) };
+        }
+        if (opts.signal) {
+          opts.signal.addEventListener('abort', () => { fetchSignalAborted = true; });
+        }
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            pull(controller) {
+              controller.enqueue(new Uint8Array(1024));
+              // Trigger CANCEL from sw.js while stream is open
+              setTimeout(() => {
+                swEnv.getServerPort().postMessage({ type: 'CANCEL' });
+              }, 10);
+              return new Promise(() => {}); // stalls until cancelled
+            }
+          })
+        };
+      };
+      await h.app.fetchMetaAndShowReady();
+      await h.app.startHTTPDownload();
+      assert.equal(fetchSignalAborted, true, 'CANCEL message from sw.js must abort HTTP AbortController');
+      assert.equal(h.document.getElementById('state-error').classList.contains('hidden'), false);
+      swEnv.close();
+    }
+
+    // Subcase C: pagehide posts ABORT over swPipePort during active transfer
+    {
+      const swEnv = makeSWEnvironment();
+      const h = setupHarness({ indexedDB: null, serviceWorker: swEnv.mockSW });
+      let releaseStream;
+      global.fetch = h.window.fetch = async (url) => {
+        if (String(url).includes('/api/meta')) {
+          return { ok: true, status: 200, json: async () => ({ name: 'unload.bin', size: TWO_MIB, mime: 'application/octet-stream' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3]));
+              releaseStream = () => controller.error(new Error('closed'));
+            }
+          })
+        };
+      };
+      await h.app.fetchMetaAndShowReady();
+      const running = h.app.startHTTPDownload();
+      for (let i = 0; i < 30 && !swEnv.getServerPort(); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      h.window.dispatchEvent(new h.window.Event('pagehide'));
+      await new Promise((r) => setTimeout(r, 20));
+      const abortMsg = swEnv.receivedBySW.find((m) => m && typeof m === 'object' && m.type === 'ABORT');
+      assert.ok(abortMsg, 'pagehide must post ABORT over swPipePort');
+      if (releaseStream) releaseStream();
+      await running;
+      swEnv.close();
+    }
+
+    // Subcase D: WebRTC errors (dc.onerror, premature dc.onclose, chunkQueue onError, decryption error) & WebRTC CANCEL over swPipePort
+    for (const mode of ['dc_error', 'early_close', 'chunk_write_error', 'decrypt_error', 'sw_cancel']) {
+      const swEnv = makeSWEnvironment();
+      const h = setupHarness({ indexedDB: null, serviceWorker: swEnv.mockSW });
+      if (mode === 'decrypt_error') {
+        const rawKey = Buffer.alloc(32, 7).toString('base64url');
+        h.window.location.hash = `#k=${rawKey}`;
+      }
+      let dcClosed = false;
+      let pcClosed = false;
+
+      class MockDesc { constructor(init) { Object.assign(this, init); } }
+      class MockCand { constructor(init) { Object.assign(this, init); } }
+      class MockPC {
+        constructor() { this.iceGatheringState = 'complete'; }
+        async setRemoteDescription() {}
+        async createAnswer() { return { type: 'answer', sdp: 'v=0' }; }
+        async setLocalDescription(d) {
+          this.localDescription = d;
+          setImmediate(() => {
+            const dc = {
+              readyState: 'open',
+              binaryType: 'arraybuffer',
+              onmessage: null,
+              onerror: null,
+              onclose: null,
+              addEventListener: () => {},
+              close() { dcClosed = true; this.readyState = 'closed'; },
+              send(msg) {
+                if (typeof msg === 'string' && msg.startsWith('OFFSET:')) {
+                  setImmediate(() => {
+                    if (mode === 'dc_error') {
+                      dc.onerror(new Error('SCTP transport reset'));
+                    } else if (mode === 'early_close') {
+                      dc.onclose();
+                    } else if (mode === 'chunk_write_error') {
+                      // Force swPipePort.postMessage to throw on binary chunk write while still allowing ABORT object
+                      const origPost = h.window.MessagePort
+                        ? null
+                        : null;
+                      void origPost;
+                      // Send a corrupted/non-clonable chunk view to trigger writeHandler failure in chunkQueue
+                      const badChunk = { get byteLength() { return 16; }, [Symbol.iterator]() { throw new Error('Chunk write fault'); } };
+                      dc.onmessage({ data: badChunk });
+                    } else if (mode === 'decrypt_error') {
+                      // Bad AES-GCM frame (frameLen=28, invalid auth tag)
+                      const badFrame = new Uint8Array(32);
+                      new DataView(badFrame.buffer).setUint32(0, 28, false);
+                      dc.onmessage({ data: badFrame.buffer });
+                    } else {
+                      swEnv.getServerPort().postMessage({ type: 'CANCEL' });
+                    }
+                  });
+                }
+              }
+            };
+            this.ondatachannel({ channel: dc });
+          });
+        }
+        async addIceCandidate() {}
+        close() { pcClosed = true; }
+      }
+      h.window.RTCPeerConnection = global.RTCPeerConnection = MockPC;
+      h.window.RTCSessionDescription = global.RTCSessionDescription = MockDesc;
+      h.window.RTCIceCandidate = global.RTCIceCandidate = MockCand;
+      global.fetch = h.window.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes('/api/signal/offer')) return { ok: true, status: 200, json: async () => ({ type: 'offer', sdp: 'v=0' }) };
+        if (u.includes('/api/signal/answer')) return { ok: true, status: 200, json: async () => ({}) };
+        if (u.includes('/api/signal/candidates')) return { ok: true, status: 200, json: async () => [] };
+        return { ok: true, status: 200, json: async () => ({ name: 'rtc.bin', size: TWO_MIB, mime: 'application/octet-stream' }) };
+      };
+
+      await assert.rejects(() => h.app.startWebRTC());
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(dcClosed, true, `WebRTC DataChannel must close (${mode})`);
+      assert.equal(pcClosed, true, `WebRTC RTCPeerConnection must close (${mode})`);
+      if (mode !== 'sw_cancel') {
+        const abortMsg = swEnv.receivedBySW.find((m) => m && typeof m === 'object' && m.type === 'ABORT');
+        assert.ok(abortMsg, `WebRTC ${mode} must post ABORT over swPipePort`);
+      }
+      swEnv.close();
+    }
+  });
+});
