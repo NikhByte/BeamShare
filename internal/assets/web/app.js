@@ -4483,7 +4483,9 @@ async function startSenderSharing() {
     setMode('sender', 'P2P Sender Mode');
     setState('send-sharing');
 
-    startSenderPolling(backend);
+    if (!(typeof window !== 'undefined' && window.__BEAM_TEST_ENV__)) {
+      startSenderPolling(backend);
+    }
 
   } catch (err) {
     console.error("startSenderSharing error:", err);
@@ -4493,12 +4495,19 @@ async function startSenderSharing() {
 
 let senderPaused = false;
 
-function setupSenderDataChannel() {
-  senderDataChannel.onopen = () => {
+function setupSenderDataChannel(dc = senderDataChannel) {
+  if (dc) {
+    senderDataChannel = dc;
+  }
+  if (!senderDataChannel) return;
+  const channel = senderDataChannel;
+
+  channel.onopen = () => {
     console.log("WebRTC data channel is open!");
-    document.getElementById('send-link-section').classList.add('hidden');
-    document.getElementById('send-progress-section').classList.remove('hidden');
-    document.getElementById('send-status-label').textContent = "Connecting to peer…";
+    document.getElementById('send-link-section')?.classList.add('hidden');
+    document.getElementById('send-progress-section')?.classList.remove('hidden');
+    const statusLabel = document.getElementById('send-status-label');
+    if (statusLabel) statusLabel.textContent = "Connecting to peer…";
   };
 
   let reverseStream = null;
@@ -4508,15 +4517,32 @@ function setupSenderDataChannel() {
   let reverseName = "";
   let reverseChunks = [];
 
-  senderDataChannel.onmessage = async (e) => {
+  channel.onmessage = async (e) => {
     if (typeof e.data === 'string') {
       if (e.data.startsWith('OFFSET:')) {
-        const offset = parseInt(e.data.split(':')[1], 10);
-        document.getElementById('send-status-label').textContent = "Uploading file…";
+        const rawOffset = e.data.slice('OFFSET:'.length).trim();
+        const offset = /^\d+$/.test(rawOffset) ? Number(rawOffset) : NaN;
         try {
-          await sendWebRTCFile(offset);
+          if (!senderFile) {
+            throw new Error('No file selected for transfer');
+          }
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > senderFile.size) {
+            throw new Error(`Invalid transfer offset: ${rawOffset || e.data}`);
+          }
+          const statusLabel = document.getElementById('send-status-label');
+          if (statusLabel) statusLabel.textContent = "Uploading file…";
+          await sendWebRTCFile(offset, channel);
         } catch (err) {
           console.error("WebRTC streaming failed:", err);
+          if (senderDataChannel) {
+            try { senderDataChannel.close(); } catch (_) {}
+          }
+          if (channel && channel !== senderDataChannel) {
+            try { channel.close(); } catch (_) {}
+          }
+          if (!senderAborted) {
+            showError(`WebRTC transfer failed: ${err.message || String(err)}`);
+          }
         }
       } else if (e.data === 'PAUSE') {
         senderPaused = true;
@@ -4575,14 +4601,23 @@ function setupSenderDataChannel() {
     }
   };
 
-  senderDataChannel.onclose = () => {
+  channel.onclose = () => {
     console.log("Data channel closed");
   };
 }
 
-async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
+async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel, pc = senderPeerConnection) {
   senderPaused = false;
-  const chunkSize = 65536;
+  const WEBRTC_FRAME_OVERHEAD = 32;
+  let chunkSize = 32768;
+  const activePC = pc || senderPeerConnection;
+  const maxMessageSize = activePC && activePC.sctp ? activePC.sctp.maxMessageSize : undefined;
+  if (typeof maxMessageSize === 'number' && Number.isFinite(maxMessageSize) && maxMessageSize > 0) {
+    if (maxMessageSize <= WEBRTC_FRAME_OVERHEAD) {
+      throw new Error(`SCTP maxMessageSize (${maxMessageSize}) is too small for encrypted frames`);
+    }
+    chunkSize = Math.min(chunkSize, Math.floor(maxMessageSize) - WEBRTC_FRAME_OVERHEAD);
+  }
   let offset = initialOffset;
   const total = senderFile.size;
 
@@ -4648,14 +4683,49 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
 
   if (dc) {
     await waitForBufferedAmountLow(dc, 0);
+    if (senderAborted) return;
     dc.send("EOF");
   }
   const statusLabel = document.getElementById('send-status-label');
   if (statusLabel) statusLabel.textContent = "Transfer Complete!";
 }
 
-async function startSenderPolling(backend) {
-  if (isSenderPolling || (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__)) return;
+function unwrapSenderAnswer(rawAnswer) {
+  if (!rawAnswer) return null;
+  if (typeof rawAnswer === 'string') {
+    const trimmed = rawAnswer.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') {
+        return parsed.trim() ? { type: 'answer', sdp: parsed } : null;
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (typeof parsed.sdp === 'string' && parsed.sdp.trim()) {
+          return { type: parsed.type || 'answer', sdp: parsed.sdp };
+        }
+      }
+      return null;
+    } catch (parseErr) {
+      if (trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"')) {
+        return null;
+      }
+      return { type: 'answer', sdp: rawAnswer };
+    }
+  }
+  if (typeof rawAnswer === 'object' && !Array.isArray(rawAnswer)) {
+    if (typeof rawAnswer.sdp === 'string' && rawAnswer.sdp.trim()) {
+      return { type: rawAnswer.type || 'answer', sdp: rawAnswer.sdp };
+    }
+  }
+  return null;
+}
+
+async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConnection) {
+  if (isSenderPolling) return;
+  if (pc) {
+    senderPeerConnection = pc;
+  }
   isSenderPolling = true;
 
   while (isSenderPolling && !senderAborted) {
@@ -4671,10 +4741,21 @@ async function startSenderPolling(backend) {
 
       const data = await pollRes.json();
       if (data.action === 'answer') {
-        await senderPeerConnection.setRemoteDescription(new RTCSessionDescription({
-          type: 'answer',
-          sdp: data.answer
-        }));
+        try {
+          const answerDesc = unwrapSenderAnswer(data.answer);
+          if (!answerDesc || !answerDesc.sdp || !answerDesc.sdp.trim()) {
+            throw new Error('Missing or empty SDP in WebRTC answer');
+          }
+          if (!senderPeerConnection) {
+            throw new Error('Sender peer connection is not initialized');
+          }
+          const remoteDesc = typeof RTCSessionDescription === 'function'
+            ? new RTCSessionDescription(answerDesc)
+            : answerDesc;
+          await senderPeerConnection.setRemoteDescription(remoteDesc);
+        } catch (answerErr) {
+          console.warn("Invalid WebRTC answer:", answerErr);
+        }
       } else if (data.action === 'download') {
         document.getElementById('send-link-section').classList.add('hidden');
         document.getElementById('send-progress-section').classList.remove('hidden');
@@ -5395,6 +5476,9 @@ if (typeof module !== 'undefined' && module.exports) {
     showDone,
     handleSenderFileSelect,
     startSenderSharing,
+    setupSenderDataChannel,
+    startSenderPolling,
+    stopSenderSharing,
     get_senderEncryptionKey: () => senderEncryptionKey,
     OPFSStreamWriter,
     createOPFSWriter,

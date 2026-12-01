@@ -1657,6 +1657,266 @@ describe('Gaze Web Sender Test Suite', () => {
     global.location = dom.window.location;
     global.URLSearchParams = dom.window.URLSearchParams;
   });
+
+  test('startSenderPolling unwraps JSON string, object, and raw SDP answers before setRemoteDescription', async () => {
+    const receivedDescriptions = [];
+    global.RTCSessionDescription = window.RTCSessionDescription = class RTCSessionDescription {
+      constructor(init) {
+        this.type = init.type;
+        this.sdp = init.sdp;
+      }
+    };
+
+    const mockPC = {
+      async setRemoteDescription(desc) {
+        receivedDescriptions.push({ type: desc.type, sdp: desc.sdp });
+      }
+    };
+
+    const pollResponses = [
+      {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          action: 'answer',
+          answer: JSON.stringify({ type: 'answer', sdp: 'v=0\r\no=- 111 2 IN IP4 127.0.0.1\r\n' })
+        })
+      },
+      {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          action: 'answer',
+          answer: { type: 'answer', sdp: 'v=0\r\no=- 222 2 IN IP4 127.0.0.1\r\n' }
+        })
+      },
+      {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          action: 'answer',
+          answer: 'v=0\r\no=- 333 2 IN IP4 127.0.0.1\r\n'
+        })
+      },
+      { ok: false, status: 404 }
+    ];
+
+    global.fetch = window.fetch = async (url) => {
+      if (url.toString().includes('/relay/poll')) {
+        return pollResponses.shift() || { ok: false, status: 404 };
+      }
+      return { ok: true, status: 200, json: async () => ({ session: 'sess-poll-test' }) };
+    };
+
+    await app.startSenderPolling('http://localhost:8080', mockPC);
+
+    assert.equal(receivedDescriptions.length, 3);
+    assert.deepEqual(receivedDescriptions[0], {
+      type: 'answer',
+      sdp: 'v=0\r\no=- 111 2 IN IP4 127.0.0.1\r\n'
+    });
+    assert.deepEqual(receivedDescriptions[1], {
+      type: 'answer',
+      sdp: 'v=0\r\no=- 222 2 IN IP4 127.0.0.1\r\n'
+    });
+    assert.deepEqual(receivedDescriptions[2], {
+      type: 'answer',
+      sdp: 'v=0\r\no=- 333 2 IN IP4 127.0.0.1\r\n'
+    });
+  });
+
+  test('startSenderPolling ignores malformed or empty SDP answers and stays active for HTTP download fallback', async () => {
+    global.FileReader = window.FileReader;
+    const fileBytes = new Uint8Array([10, 20, 30, 40]);
+    const mockFile = new window.File([fileBytes], 'fallback.bin', { type: 'application/octet-stream' });
+    app.handleSenderFileSelect(mockFile);
+
+    let remoteDescCalls = 0;
+    let relayDataUploaded = false;
+
+    class MockPC {
+      constructor() {}
+      createDataChannel() { return { onopen: () => {}, onmessage: () => {}, onclose: () => {} }; }
+      async createOffer() { return { sdp: 'v=0...' }; }
+      async setLocalDescription(d) { this.localDescription = d; }
+      async setRemoteDescription() { remoteDescCalls++; }
+    }
+    global.RTCPeerConnection = window.RTCPeerConnection = MockPC;
+
+    const pollQueue = [
+      { ok: true, status: 200, json: async () => ({ action: 'answer', answer: '{broken-json' }) },
+      { ok: true, status: 200, json: async () => ({ action: 'answer', answer: JSON.stringify({ type: 'answer', sdp: '   ' }) }) },
+      { ok: true, status: 200, json: async () => ({ action: 'answer', answer: null }) },
+      { ok: true, status: 200, json: async () => ({ action: 'download' }) }
+    ];
+
+    global.fetch = window.fetch = async (url, opts) => {
+      const urlStr = url.toString();
+      if (urlStr.includes('/relay/register')) {
+        return { ok: true, status: 200, json: async () => ({ session: 'sess-fallback-1' }) };
+      }
+      if (urlStr.includes('/relay/state')) {
+        return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+      }
+      if (urlStr.includes('/relay/poll')) {
+        return pollQueue.shift() || { ok: false, status: 404 };
+      }
+      if (urlStr.includes('/relay/data')) {
+        relayDataUploaded = true;
+        if (opts && opts.body && typeof opts.body.getReader === 'function') {
+          const reader = opts.body.getReader();
+          while (true) {
+            const { done } = await reader.read();
+            if (done) break;
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    await app.startSenderSharing();
+    await app.startSenderPolling('http://localhost:8080');
+
+    assert.equal(remoteDescCalls, 0, 'Malformed or empty SDP answers must not call setRemoteDescription');
+    assert.equal(relayDataUploaded, true, 'Polling must remain active and process fallback HTTP download action');
+    assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
+  });
+
+  test('sendWebRTCFile caps encrypted frames at 32,800 bytes and clamps to sctp.maxMessageSize', async () => {
+    global.FileReader = window.FileReader;
+    const plainBytes = new Uint8Array(70 * 1024);
+    for (let i = 0; i < plainBytes.length; i++) {
+      plainBytes[i] = i % 251;
+    }
+    const mockFile = new window.File([plainBytes], 'encrypted.bin', { type: 'application/octet-stream' });
+    app.handleSenderFileSelect(mockFile);
+
+    await app.startSenderSharing();
+    const encKey = app.get_senderEncryptionKey();
+    assert.notEqual(encKey, null);
+
+    // 1. Default 32,768-byte plaintext chunks -> 32,800-byte encrypted frames
+    const sentDefault = [];
+    const mockDCDefault = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      addEventListener() {},
+      removeEventListener() {},
+      send(payload) { sentDefault.push(payload); }
+    };
+    const defaultPC = { sctp: { maxMessageSize: 65536 } };
+
+    await app.sendWebRTCFile(0, mockDCDefault, defaultPC);
+
+    assert.equal(sentDefault.length, 4, '70 KiB file should produce 3 encrypted frames + EOF');
+    assert.equal(sentDefault[0].byteLength, 32800, 'Full encrypted frame must be 32,800 bytes (32,768 + 32)');
+    assert.equal(sentDefault[1].byteLength, 32800, 'Second full encrypted frame must be 32,800 bytes');
+    assert.equal(sentDefault[2].byteLength, (70 * 1024 - 65536) + 32);
+    assert.equal(sentDefault[3], 'EOF');
+
+    // Verify encrypted frame decrypts back to original bytes
+    const decryptedChunks = [];
+    for (let i = 0; i < 3; i++) {
+      const frame = sentDefault[i];
+      const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+      const frameLen = dv.getUint32(0, false);
+      assert.equal(frameLen, frame.byteLength - 4);
+      const nonce = frame.subarray(4, 16);
+      const ciphertext = frame.subarray(16);
+      const plain = await global.crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, encKey, ciphertext);
+      decryptedChunks.push(new Uint8Array(plain));
+    }
+    const reconstructed = Buffer.concat(decryptedChunks.map(c => Buffer.from(c)));
+    assert.equal(Buffer.compare(reconstructed, Buffer.from(plainBytes)), 0);
+
+    // 2. Constrained sctp.maxMessageSize (16,384 bytes) clamps encrypted frames <= 16,384 bytes
+    const sentClamped = [];
+    const mockDCClamped = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      addEventListener() {},
+      removeEventListener() {},
+      send(payload) { sentClamped.push(payload); }
+    };
+    const constrainedPC = { sctp: { maxMessageSize: 16384 } };
+
+    await app.sendWebRTCFile(0, mockDCClamped, constrainedPC);
+
+    const binaryFrames = sentClamped.slice(0, -1);
+    assert.equal(sentClamped[sentClamped.length - 1], 'EOF');
+    assert.equal(binaryFrames[0].byteLength, 16384, 'Clamped encrypted frame must match sctp.maxMessageSize (16,384)');
+    for (const frame of binaryFrames) {
+      assert.ok(frame.byteLength <= 16384, `Frame ${frame.byteLength} exceeded maxMessageSize`);
+    }
+  });
+
+  test('setupSenderDataChannel validates OFFSET, surfaces sendWebRTCFile failures via showError, and skips showError on abort', async () => {
+    global.FileReader = window.FileReader;
+    const mockFile = new window.File([new Uint8Array(1024).fill(7)], 'stream.bin', { type: 'application/octet-stream' });
+    app.handleSenderFileSelect(mockFile);
+
+    // 1. Invalid OFFSET is rejected before streaming, closes channel, and shows error UI
+    let closedInvalid = false;
+    let sendCalledInvalid = false;
+    const invalidOffsetDC = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      send() { sendCalledInvalid = true; },
+      close() { closedInvalid = true; }
+    };
+
+    app.setState('send-sharing');
+    document.getElementById('send-status-label').textContent = 'Connecting to peer…';
+    app.setupSenderDataChannel(invalidOffsetDC);
+    await invalidOffsetDC.onmessage({ data: 'OFFSET:not-a-number' });
+
+    assert.equal(sendCalledInvalid, false, 'sendWebRTCFile must not send frames for invalid OFFSET');
+    assert.equal(closedInvalid, true, 'Data channel should close on invalid OFFSET');
+    assert.equal(document.getElementById('state-error').classList.contains('hidden'), false, 'Error state should be visible');
+    assert.match(document.getElementById('error-msg').textContent, /Invalid transfer offset/i);
+
+    // 2. Streaming error in sendWebRTCFile closes channel and transitions UI out of Uploading file… to error state
+    let closedFailure = false;
+    const failingDC = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      send() {
+        throw new TypeError("Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize");
+      },
+      close() { closedFailure = true; }
+    };
+
+    app.setState('send-sharing');
+    app.setupSenderDataChannel(failingDC);
+    await failingDC.onmessage({ data: 'OFFSET:0' });
+
+    assert.equal(closedFailure, true, 'Data channel should close when sendWebRTCFile fails');
+    assert.equal(document.getElementById('state-error').classList.contains('hidden'), false, 'Error state should be shown');
+    assert.equal(document.getElementById('state-send-sharing').classList.contains('hidden'), true, 'Send sharing view should be hidden');
+    assert.match(document.getElementById('error-msg').textContent, /Message size exceeds maxMessageSize/);
+
+    // 3. Intentional cancellation via stopSenderSharing sets senderAborted and skips showError
+    const abortDC = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      send() {
+        app.stopSenderSharing();
+        throw new Error('Data channel is closed or closing');
+      },
+      close() {}
+    };
+
+    app.handleSenderFileSelect(mockFile);
+    app.setState('send-sharing');
+    app.setupSenderDataChannel(abortDC);
+    await abortDC.onmessage({ data: 'OFFSET:0' });
+
+    assert.equal(document.getElementById('state-error').classList.contains('hidden'), true, 'showError must be skipped when senderAborted is true');
+    assert.equal(document.getElementById('state-send-home').classList.contains('hidden'), false, 'UI should remain on send-home after stopSenderSharing');
+  });
 });
 
 describe('WebRTC Buffer Backpressure Suite', () => {
@@ -1940,8 +2200,8 @@ describe('WebRTC Backpressure & Flow Control Suite', () => {
 
     await testApp.sendWebRTCFile(0, mockDC);
 
-    assert.equal(sent.length, 4, 'Should send 3 chunks and EOF');
-    assert.equal(sent[3], 'EOF');
+    assert.equal(sent.length, 6, 'Should send 5 chunks (32 KiB max) and EOF');
+    assert.equal(sent[5], 'EOF');
   });
 
   test('getToken reads beam-token meta tag fallback and apiPath preserves both s and token', () => {
