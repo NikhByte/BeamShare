@@ -1764,27 +1764,52 @@ class VirtualLogViewer {
 let virtualViewer = null;
 let liveBacklogText  = "";
 
-let initialOffset    = 0;
-let lastSavedOffset  = 0;
+let initialOffset      = 0;
+let lastSavedOffset    = 0;
+let resumeOPFSFileName = "";
+let activeOPFSFileName = "";
 
-function checkResumeState() {
+function getSavedResumeRecord() {
+  if (typeof localStorage === 'undefined' || !localStorage || typeof localStorage.getItem !== 'function') {
+    return null;
+  }
   try {
     const saved = localStorage.getItem('beam_resume');
-    if (saved) {
-      const data = JSON.parse(saved);
-      if (data.name === currentFile.name && data.size === currentFile.size) {
-        if (confirm(`Resume partial download of ${currentFile.name} from ${formatBytes(data.offset)}?`)) {
-          initialOffset = data.offset;
-          receivedBytes = initialOffset;
-          lastSavedOffset = initialOffset;
-          return;
-        }
-      }
-    }
-  } catch (e) {}
-  if (typeof localStorage !== 'undefined' && typeof localStorage.removeItem === 'function') { localStorage.removeItem('beam_resume'); }
+    return saved ? JSON.parse(saved) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function clearSavedResumeState() {
+  if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.removeItem === 'function') {
+    try { localStorage.removeItem('beam_resume'); } catch (_) {}
+  }
   initialOffset = 0;
   lastSavedOffset = 0;
+  resumeOPFSFileName = "";
+}
+
+function removeOPFSTempFile(fileName) {
+  if (!fileName || typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return;
+  navigator.storage.getDirectory().then(root => root.removeEntry(fileName).catch(() => {})).catch(() => {});
+}
+
+function checkResumeState() {
+  const data = getSavedResumeRecord();
+  if (data && data.name === currentFile.name && data.size === currentFile.size && data.offset > 0) {
+    if (confirm(`Resume partial download of ${currentFile.name} from ${formatBytes(data.offset)}?`)) {
+      initialOffset = data.offset;
+      receivedBytes = initialOffset;
+      lastSavedOffset = initialOffset;
+      resumeOPFSFileName = typeof data.opfsFileName === 'string' ? data.opfsFileName : "";
+      return;
+    }
+  }
+  if (data && data.opfsFileName) {
+    removeOPFSTempFile(data.opfsFileName);
+  }
+  clearSavedResumeState();
 }
 
 function maybeSaveProgress() {
@@ -1793,7 +1818,8 @@ function maybeSaveProgress() {
     localStorage.setItem('beam_resume', JSON.stringify({
       name: currentFile.name,
       size: currentFile.size,
-      offset: receivedBytes
+      offset: receivedBytes,
+      opfsFileName: activeOPFSFileName || ""
     }));
     lastSavedOffset = receivedBytes;
   }
@@ -2135,8 +2161,9 @@ class WebRTCStreamDecrypter {
       const dv = new DataView(this.buffer.buffer, this.buffer.byteOffset, this.buffer.byteLength);
       const frameLen = dv.getUint32(0, false);
 
-      if (frameLen < 12) {
-        const err = new Error(`Invalid AES-GCM frame length header: ${frameLen} bytes (minimum 12 bytes required)`);
+      const maxFrameSize = 1024 * 1024;
+      if (frameLen < 28 || frameLen > maxFrameSize) {
+        const err = new Error(`Invalid AES-GCM frame length header: ${frameLen} bytes`);
         this.hasError = true;
         this.buffer = new Uint8Array(0);
         if (this.onError) this.onError(err);
@@ -2743,7 +2770,11 @@ function resetState() {
   currentShareURL = "";
   useIndexedDB = false;
   useOPFS = false;
-  navigator.storage?.getDirectory().then(root => root.removeEntry('beam_temp').catch(()=>{})).catch(()=>{});
+  if (activeOPFSFileName) {
+    removeOPFSTempFile(activeOPFSFileName);
+    activeOPFSFileName = "";
+  }
+  removeOPFSTempFile('beam_temp');
   if (idb) clearIDB().catch(console.error);
   idb = null;
   document.getElementById('done-share-container')?.classList.add('hidden');
@@ -2922,6 +2953,71 @@ async function parseDecryptionKeyFromHash(hash) {
   );
 }
 
+function getTransportEncryptionMode() {
+  const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
+  const mode = (params.get('enc') || '').toLowerCase();
+  if (mode === 'relay' || mode === 'webrtc' || mode === 'all') return mode;
+  const hash = (typeof window !== 'undefined' && window.location) ? window.location.hash : '';
+  return extractKeyFragment(hash) ? 'legacy' : 'none';
+}
+
+function isDirectLocalBackendActive() {
+  if (typeof window === 'undefined' || !window.location) return false;
+  const params = new URLSearchParams(window.location.search || '');
+  const local = params.get('local');
+  const active = window.GAZE_BACKEND_URL;
+  if (!local || !active) return false;
+  try {
+    return new URL(active, window.location.origin).href === new URL(local, window.location.origin).href;
+  } catch (_) {
+    return active === local;
+  }
+}
+
+function shouldDecryptTransport(transport) {
+  const mode = getTransportEncryptionMode();
+  if (mode === 'legacy' || mode === 'all') return true;
+  if (mode === 'webrtc') return transport === 'webrtc';
+  if (mode === 'relay') return transport === 'http' && !isDirectLocalBackendActive();
+  return false;
+}
+
+async function openOPFSTarget(fileSize) {
+  const root = await navigator.storage.getDirectory();
+  if (initialOffset > 0 && resumeOPFSFileName) {
+    try {
+      const existingHandle = await root.getFileHandle(resumeOPFSFileName, { create: false });
+      const existingFile = await existingHandle.getFile();
+      if (existingFile.size >= initialOffset) {
+        activeOPFSFileName = resumeOPFSFileName;
+        diskFileHandle = existingHandle;
+        diskWritableStream = await createOPFSWriter(diskFileHandle, initialOffset);
+        useOPFS = true;
+        useIndexedDB = false;
+        return;
+      }
+    } catch (_) {
+      // Missing partial OPFS file: fall back to a clean download from offset 0.
+    }
+  }
+
+  if (initialOffset > 0) {
+    clearSavedResumeState();
+    receivedBytes = 0;
+  }
+
+  const estimate = await navigator.storage.estimate();
+  if (estimate && estimate.quota && fileSize > (estimate.quota - estimate.usage)) {
+    throw new Error("Device disk is full");
+  }
+
+  activeOPFSFileName = `beam_temp_${Date.now()}_${Math.random().toString(36).substring(2)}`;
+  diskFileHandle = await root.getFileHandle(activeOPFSFileName, { create: true });
+  diskWritableStream = await createOPFSWriter(diskFileHandle, 0);
+  useOPFS = true;
+  useIndexedDB = false;
+}
+
 async function startHTTPDownload() {
   if (!currentFile) return;
 
@@ -2933,7 +3029,9 @@ async function startHTTPDownload() {
   let decryptionKey = null;
   try {
     const hash = (typeof window !== 'undefined' && window.location) ? window.location.hash : '';
-    decryptionKey = await parseDecryptionKeyFromHash(hash);
+    if (shouldDecryptTransport('http')) {
+      decryptionKey = await parseDecryptionKeyFromHash(hash);
+    }
   } catch (err) {
     console.error("Failed to import decryption key", err);
     showError("Decryption key error: " + err.message);
@@ -2961,7 +3059,10 @@ async function startHTTPDownload() {
       diskFileHandle = await window.showSaveFilePicker({
         suggestedName: currentFile.name,
       });
-      diskWritableStream = await diskFileHandle.createWritable();
+      diskWritableStream = await diskFileHandle.createWritable({ keepExistingData: initialOffset > 0 });
+      if (initialOffset > 0 && typeof diskWritableStream.seek === 'function') {
+        await diskWritableStream.seek(initialOffset);
+      }
       useIndexedDB = false;
     } catch (pickerErr) {
       console.warn("Direct-to-disk picker cancelled/failed, falling back to SW, OPFS, or IndexedDB:", pickerErr);
@@ -2971,18 +3072,7 @@ async function startHTTPDownload() {
 
   if (!diskWritableStream && opfsSupported) {
     try {
-      const root = await navigator.storage.getDirectory();
-      const opfsFileName = `beam_temp_${Date.now()}_${Math.random().toString(36).substring(2)}`;
-      
-      const estimate = await navigator.storage.estimate();
-      if (estimate && estimate.quota && currentFile.size > (estimate.quota - estimate.usage)) {
-         throw new Error("Device disk is full");
-      }
-      
-      diskFileHandle = await root.getFileHandle(opfsFileName, { create: true });
-      diskWritableStream = await createOPFSWriter(diskFileHandle, initialOffset);
-      useOPFS = true;
-      useIndexedDB = false;
+      await openOPFSTarget(currentFile.size);
     } catch (err) {
       console.error("OPFS init failed:", err);
       if (err.message === "Device disk is full") {
@@ -2992,6 +3082,12 @@ async function startHTTPDownload() {
       diskWritableStream = null;
       useOPFS = false;
     }
+  }
+
+  if (!diskWritableStream && !useOPFS && initialOffset > 0) {
+    // SW pipe / memory fallback cannot append to an earlier partial file on disk.
+    clearSavedResumeState();
+    receivedBytes = 0;
   }
 
   if (!diskWritableStream && swSupported) {
@@ -3039,7 +3135,7 @@ async function startHTTPDownload() {
             const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
             const frameLen = dv.getUint32(0, false);
             const maxFrameSize = 1024 * 1024; // 1MB maximum frame limit
-            if (frameLen < 12 || frameLen > maxFrameSize) {
+            if (frameLen < 28 || frameLen > maxFrameSize) {
               console.error("Invalid encrypted frame size:", frameLen);
               encBuffer = new Uint8Array(0);
               throw new Error("Invalid encrypted frame size: " + frameLen);
@@ -3104,10 +3200,7 @@ async function startHTTPDownload() {
       await diskWritableStream.close();
       if (useOPFS) {
         const file = await diskFileHandle.getFile();
-        const buffer = await file.arrayBuffer();
-        const blob = new Blob([buffer], { type: currentFile ? currentFile.mime : file.type });
-        try { const root = await navigator.storage.getDirectory(); await root.removeEntry(diskFileHandle.name); } catch(e){}
-        triggerSave(blob, currentFile.name);
+        triggerSave(file, currentFile.name);
       }
     } else if (swPipePort) {
       swPipePort.postMessage('EOF');
@@ -3208,7 +3301,9 @@ async function startWebRTC() {
 
   let decryptionKey = null;
   try {
-    decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    if (shouldDecryptTransport('webrtc')) {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    }
   } catch (err) {
     console.error("Failed to import decryption key", err);
     showError("Decryption key error: " + err.message);
@@ -3389,18 +3484,7 @@ async function startWebRTC() {
 
     if (!diskWritableStream && opfsSupported) {
       try {
-        const root = await navigator.storage.getDirectory();
-        const opfsFileName = `beam_temp_${Date.now()}_${Math.random().toString(36).substring(2)}`;
-        
-        const estimate = await navigator.storage.estimate();
-        if (estimate && estimate.quota && currentFile.size > (estimate.quota - estimate.usage)) {
-           throw new Error("Device disk is full");
-        }
-        
-        diskFileHandle = await root.getFileHandle(opfsFileName, { create: true });
-        diskWritableStream = await createOPFSWriter(diskFileHandle, initialOffset);
-        useOPFS = true;
-        useIndexedDB = false;
+        await openOPFSTarget(currentFile.size);
       } catch (err) {
         console.error("OPFS init failed:", err);
         if (err.message === "Device disk is full") {
@@ -3411,6 +3495,11 @@ async function startWebRTC() {
         diskWritableStream = null;
         useOPFS = false;
       }
+    }
+
+    if (!diskWritableStream && !useOPFS && initialOffset > 0) {
+      clearSavedResumeState();
+      receivedBytes = 0;
     }
 
     if (!diskWritableStream && swSupported) {
@@ -3543,8 +3632,9 @@ async function startWebRTC() {
             while (encBuffer.length >= 4) {
               const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
               const frameLen = dv.getUint32(0, false);
-              if (frameLen < 12) {
-                throw new Error("Invalid frame length: smaller than nonce size");
+              const maxFrameSize = 1024 * 1024;
+              if (frameLen < 28 || frameLen > maxFrameSize) {
+                throw new Error("Invalid encrypted frame size: " + frameLen);
               }
               if (encBuffer.length >= 4 + frameLen) {
                 const frame = encBuffer.slice(4, 4 + frameLen);
@@ -3860,9 +3950,7 @@ function appendTerminalText(text) {
 }
 
 function showDone(name, size, mode) {
-  if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.removeItem === 'function') {
-    try { localStorage.removeItem('beam_resume'); } catch (_) {}
-  }
+  clearSavedResumeState();
   const doneSub = document.getElementById('done-sub');
   if (doneSub) doneSub.textContent = `${name} · ${formatBytes(size)}`;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -3878,11 +3966,17 @@ function showDone(name, size, mode) {
   if (mode.includes("Upload")) {
     if (doneTitle) doneTitle.textContent = "File Shared Successfully!";
     
-    // Create sharing link pointing to the laptop's file server
-    let shareLink = window.location.origin;
-    if (transferMode === 'webrtc') {
-      shareLink += "?mode=webrtc";
+    // Create sharing link pointing to the active server while preserving auth params
+    const shareURLObj = new URL((window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost');
+    const curParams = new URLSearchParams((window.location && window.location.search) || '');
+    for (const key of ['token', 't', 's', 'local', 'backend']) {
+      const val = curParams.get(key);
+      if (val) shareURLObj.searchParams.set(key, val);
     }
+    if (transferMode === 'webrtc') {
+      shareURLObj.searchParams.set('mode', 'webrtc');
+    }
+    const shareLink = shareURLObj.search ? shareURLObj.toString() : shareURLObj.origin;
     currentShareURL = shareLink;
 
     // Render into the visible canvas, with the image as an automatic fallback.
@@ -3900,7 +3994,8 @@ function showDone(name, size, mode) {
 function showError(msg) {
   if (useIndexedDB) clearIDB().catch(console.error);
   if (useOPFS) {
-    navigator.storage?.getDirectory().then(root => root.removeEntry('beam_temp').catch(()=>{})).catch(()=>{});
+    removeOPFSTempFile(activeOPFSFileName || 'beam_temp');
+    activeOPFSFileName = "";
   }
   const errEl = document.getElementById('error-msg');
   if (errEl) errEl.textContent = msg;
@@ -4442,7 +4537,8 @@ async function startSenderSharing() {
         meta: {
           name: senderFile ? senderFile.name : 'file.bin',
           size: senderFile ? senderFile.size : 0,
-          mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream'
+          mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream',
+          relay_encrypted: true
         }
       })
     });
@@ -4455,6 +4551,7 @@ async function startSenderSharing() {
     shareURL.searchParams.set('s', senderSessionID);
     shareURL.searchParams.set('backend', backend);
     shareURL.searchParams.set('mode', 'webrtc');
+    shareURL.searchParams.set('enc', 'all');
 
     // Generate AES-GCM Key
     senderEncryptionKey = await crypto.subtle.generateKey(
@@ -5004,7 +5101,10 @@ if (typeof window !== 'undefined' && !window.__BEAM_TEST_ENV__) {
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => {
     if (useOPFS) {
-      navigator.storage?.getDirectory().then(root => root.removeEntry('beam_temp').catch(()=>{})).catch(()=>{});
+      if (activeOPFSFileName && activeOPFSFileName !== resumeOPFSFileName) {
+        removeOPFSTempFile(activeOPFSFileName);
+      }
+      removeOPFSTempFile('beam_temp');
     }
     if (useIndexedDB && idb) {
       // Attempt best-effort synchronous-like clear
@@ -5480,11 +5580,14 @@ if (typeof module !== 'undefined' && module.exports) {
     startSenderPolling,
     stopSenderSharing,
     get_senderEncryptionKey: () => senderEncryptionKey,
+    get_currentShareURL: () => currentShareURL,
     OPFSStreamWriter,
     createOPFSWriter,
     checkRamWarning,
     extractKeyFragment,
     parseDecryptionKeyFromHash,
+    getTransportEncryptionMode,
+    shouldDecryptTransport,
     parseSessionInput,
     getIceServers,
     renderClientQRCode

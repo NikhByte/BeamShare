@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/beamshare/beam/internal/mdns"
-	"github.com/beamshare/beam/internal/p2p"
 	"github.com/beamshare/beam/internal/relay"
 	"github.com/beamshare/beam/internal/server"
 	"github.com/beamshare/beam/internal/signaling"
@@ -615,7 +614,9 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 	}
 
 	checkReadyState := func() error {
-		if rs, ok := dc.(interface{ ReadyState() webrtc.DataChannelState }); ok {
+		if rs, ok := dc.(interface {
+			ReadyState() webrtc.DataChannelState
+		}); ok {
 			if rs.ReadyState() != webrtc.DataChannelStateOpen {
 				return fmt.Errorf("data channel is no longer open")
 			}
@@ -888,7 +889,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 	// ── Phase 3: WebRTC signaling session ─────────────────────────────────────
 	fmt.Printf("  %s\n", dimStr("Setting up WebRTC session…"))
-	streamSender := p2p.NewStreamSender()
 	session, err := signaling.NewSession(iceServers, discoveryTimeout)
 	if err == nil {
 		session.SetToken(srv.Token())
@@ -928,9 +928,10 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 				pushCtx, pushCancel := context.WithTimeout(mainCtx, 10*time.Second)
 				errPush := relClient.PushState(pushCtx, session.RawOffer(), mCands, map[string]interface{}{
-					"name": fileName,
-					"size": fileSize,
-					"mime": "application/octet-stream",
+					"name":            fileName,
+					"size":            fileSize,
+					"mime":            "application/octet-stream",
+					"relay_encrypted": len(relClient.Key) == 32,
 				}, mIceServers)
 				pushCancel()
 				if errPush != nil {
@@ -1103,7 +1104,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
 							streamCtrl.Start(mainCtx, func(ctx context.Context) {
-								streamFileP2P(ctx, dc, filePath, fileName, fileSize, reqOffset, pauseCtrl)
+								if errStream := streamFile(ctx, dc, filePath, fileName, fileSize, reqOffset, pauseCtrl); errStream != nil && ctx.Err() == nil {
+									fmt.Printf("  P2P transfer failed: %v\n", errStream)
+								}
 							})
 						}
 					} else {
@@ -1233,7 +1236,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 		baseHost = strings.TrimRight(baseHost, "/")
 
-		relayDisplayURL := fmt.Sprintf("%s/?s=%s&token=%s&local=%s", baseHost, relSessionID, token, url.QueryEscape(localURLWithToken))
+		relayDisplayURL := fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, relSessionID, token, url.QueryEscape(localURLWithToken))
 		if receiverURL != "" {
 			relayDisplayURL += "&backend=" + url.QueryEscape(relayURL)
 		}
@@ -1254,7 +1257,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 		baseHost = strings.TrimRight(baseHost, "/")
 
-		qrURL = fmt.Sprintf("%s/?s=%s&token=%s&local=%s", baseHost, relSessionID, token, url.QueryEscape(localURLWithToken))
+		qrURL = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, relSessionID, token, url.QueryEscape(localURLWithToken))
 		if receiverURL != "" {
 			qrURL += "&backend=" + url.QueryEscape(relayURL)
 		}
@@ -1308,6 +1311,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 	}
 	ui.PrintQR(qrURL)
+	if os.Getenv("BEAM_PRINT_QR_URL") == "1" {
+		fmt.Printf("    %s    (qr url)\n", qrURL)
+	}
 
 	// ── Connection mode summary ───────────────────────────────────────────────
 	if isLive {
@@ -1332,7 +1338,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	go func() {
 		<-quit
 		fmt.Println("\n  beam: shutting down…")
-		streamSender.Stop()
 		mainCancel()
 		broadcaster.Stop()
 		if session != nil {

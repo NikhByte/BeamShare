@@ -34,10 +34,10 @@ type Session struct {
 	Candidates []map[string]interface{}
 	Meta       map[string]interface{}
 
-	AnswerReady chan string
-	UploadReq   chan string
-	UploadPipeR *io.PipeReader
-	UploadPipeW *io.PipeWriter
+	AnswerReady  chan string
+	UploadReq    chan string
+	UploadPipeR  *io.PipeReader
+	UploadPipeW  *io.PipeWriter
 	uploadCancel func()
 
 	DataPipeR *io.PipeReader
@@ -1285,12 +1285,14 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 
 	sess.mu.Lock()
 	var totalSize int64
+	var relayEncrypted bool
 	if sess.Meta != nil {
 		if sVal, ok := sess.Meta["size"].(int64); ok {
 			totalSize = sVal
 		} else if fVal, ok := sess.Meta["size"].(float64); ok {
 			totalSize = int64(fVal)
 		}
+		relayEncrypted, _ = sess.Meta["relay_encrypted"].(bool)
 	}
 	sess.mu.Unlock()
 
@@ -1315,7 +1317,9 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		if totalSize > 0 && rng.end >= rng.start {
 			contentLen := rng.end - rng.start + 1
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rng.start, rng.end, totalSize))
-			if contentLen < totalSize {
+			// Encrypted relay frames are larger than their plaintext range. Setting a
+			// plaintext Content-Length makes net/http truncate the final AES-GCM frame.
+			if contentLen < totalSize && !relayEncrypted {
 				w.Header().Set("Content-Length", strconv.FormatInt(contentLen, 10))
 			}
 		} else {
@@ -1386,7 +1390,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var streamReader io.Reader = &seekingReader{pr: pr, sess: sess, ctx: r.Context()}
-	if hasRange && rng.end >= rng.start {
+	if hasRange && rng.end >= rng.start && !relayEncrypted {
 		limit := rng.end - rng.start + 1
 		streamReader = io.LimitReader(streamReader, limit)
 	}
@@ -1692,18 +1696,25 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			var closeBodyOnce sync.Once
 			abortRequestRead := func(abortErr error) {
 				closeStopReader()
-				errDeadline := rc.SetReadDeadline(time.Now())
-				if pipeBody, ok := origBody.(*io.PipeReader); ok {
-					pipeBody.CloseWithError(abortErr)
-				} else if errDeadline != nil && origBody != nil {
-					closeBodyOnce.Do(func() {
-						_ = origBody.Close()
-					})
-				}
 				bufMu.Lock()
 				stopped = true
 				bufCond.Broadcast()
 				bufMu.Unlock()
+
+				// A read deadline is the cheapest way to interrupt a blocked socket read,
+				// but it is not sufficient for every Request.Body implementation (and can
+				// race with net/http resetting connection deadlines). Closing the body is
+				// the reliable fallback. Do it asynchronously because this callback can be
+				// invoked while the session mutex is held, and Body.Close itself may wait
+				// for the in-flight Read to return.
+				_ = rc.SetReadDeadline(time.Now())
+				if pipeBody, ok := origBody.(*io.PipeReader); ok {
+					pipeBody.CloseWithError(abortErr)
+				} else if origBody != nil {
+					closeBodyOnce.Do(func() {
+						go func() { _ = origBody.Close() }()
+					})
+				}
 			}
 
 			sess.mu.Lock()
@@ -1839,7 +1850,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			// Goroutine A: Socket reader to detect TCP disconnects even while pw.Write blocks
 			go func() {
 				defer close(readerDone)
-				defer part.Close()
 				readChunk := make([]byte, 32*1024)
 				for {
 					n, readErr := part.Read(readChunk)

@@ -1,7 +1,6 @@
 import { test, expect } from '@playwright/test';
 import * as path from 'path';
 import * as fs from 'fs';
-import jsQR from 'jsqr';
 import {
   startBeamSender,
   startRelayServer,
@@ -32,7 +31,7 @@ test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
     stopAllProcesses();
   });
 
-  test('Web Sender generates QR code client-side without third-party requests', async ({ page }) => {
+  test('Web Sender generates QR code client-side without third-party requests', async ({ page }, testInfo) => {
     relayServer = await startRelayServer();
     const relayAddr = relayServer.url;
 
@@ -97,9 +96,10 @@ test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
     expect(urlInputValue).toContain('#k=');
 
     // Capture screenshot for visual verification
-    await page.screenshot({ path: '/tmp/client_qr_verification.png', fullPage: true });
+    const screenshotPath = testInfo.outputPath('client_qr_verification.png');
+    await page.screenshot({ path: screenshotPath, fullPage: true });
 
     // Validate that screenshot exists
-    expect(fs.existsSync('/tmp/client_qr_verification.png')).toBe(true);
+    expect(fs.existsSync(screenshotPath)).toBe(true);
   });
 });

@@ -1419,6 +1419,46 @@ describe('Gaze Web Sender Test Suite', () => {
     );
   });
 
+  test('transport-scoped encryption does not decrypt plaintext CLI WebRTC or local HTTP', () => {
+    const key = Buffer.alloc(32, 1).toString('base64url');
+    const local = 'http://192.168.1.20:8080/?token=local-token';
+    window.history.replaceState({}, '', `/?s=relay-session&local=${encodeURIComponent(local)}&enc=relay&mode=webrtc#k=${key}`);
+
+    assert.equal(app.getTransportEncryptionMode(), 'relay');
+    assert.equal(app.shouldDecryptTransport('webrtc'), false, 'CLI WebRTC sends plaintext');
+    assert.equal(app.shouldDecryptTransport('http'), true, 'relay HTTP uses AES-GCM framing');
+
+    window.GAZE_BACKEND_URL = local;
+    assert.equal(app.shouldDecryptTransport('http'), false, 'direct LAN HTTP sends plaintext');
+  });
+
+  test('web sender links decrypt both WebRTC and relay HTTP fallback while legacy links remain compatible', () => {
+    const key = Buffer.alloc(32, 2).toString('base64url');
+    window.history.replaceState({}, '', `/?s=web-session&enc=all&mode=webrtc#k=${key}`);
+    assert.equal(app.getTransportEncryptionMode(), 'all');
+    assert.equal(app.shouldDecryptTransport('webrtc'), true);
+    assert.equal(app.shouldDecryptTransport('http'), true);
+
+    window.history.replaceState({}, '', `/?s=webrtc-only&enc=webrtc&mode=webrtc#k=${key}`);
+    assert.equal(app.shouldDecryptTransport('webrtc'), true);
+    assert.equal(app.shouldDecryptTransport('http'), false);
+
+    window.history.replaceState({}, '', `/?s=legacy-session#k=${key}`);
+    assert.equal(app.getTransportEncryptionMode(), 'legacy');
+    assert.equal(app.shouldDecryptTransport('webrtc'), true);
+    assert.equal(app.shouldDecryptTransport('http'), true);
+  });
+
+  test('showDone preserves session authentication parameters in the post-upload share QR URL', () => {
+    window.history.replaceState({}, '', '/?token=secret-token-123');
+    app.showDone('uploaded.txt', 1024, 'HTTP Upload');
+
+    const shareInput = document.getElementById('done-url-input');
+    const shareLink = app.get_currentShareURL ? app.get_currentShareURL() : (shareInput ? shareInput.value : '');
+    assert.equal(shareLink.includes('token=secret-token-123'), true);
+    window.history.replaceState({}, '', '/');
+  });
+
   test('parseSessionInput handles full URLs, relative paths, and raw session IDs/passphrases', () => {
     const origin = (typeof window !== 'undefined' && window.location && window.location.origin) 
       ? window.location.origin 
