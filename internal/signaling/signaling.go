@@ -572,8 +572,8 @@ func minifySDP(sdp string) string {
 	candidatesInserted := false
 
 	for _, line := range lines {
-		// Remove unneeded verbosity
-		if strings.HasPrefix(line, "a=extmap") || strings.HasPrefix(line, "a=msid") || strings.HasPrefix(line, "a=ice-options") || strings.HasPrefix(line, "b=") || strings.HasPrefix(line, "a=sctp-port") {
+		// Remove unneeded verbosity (preserve a=sctp-port as required by RFC 8841 / Firefox)
+		if strings.HasPrefix(line, "a=extmap") || strings.HasPrefix(line, "a=msid") || strings.HasPrefix(line, "a=ice-options") || strings.HasPrefix(line, "b=") {
 			continue
 		}
 
