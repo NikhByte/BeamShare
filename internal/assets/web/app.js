@@ -2417,8 +2417,9 @@ class WebRTCStreamDecrypter {
       const dv = new DataView(this.buffer.buffer, this.buffer.byteOffset, this.buffer.byteLength);
       const frameLen = dv.getUint32(0, false);
 
-      if (frameLen < 12) {
-        const err = new Error(`Invalid AES-GCM frame length header: ${frameLen} bytes (minimum 12 bytes required)`);
+      const maxFrameSize = 1024 * 1024;
+      if (frameLen < 28 || frameLen > maxFrameSize) {
+        const err = new Error(`Invalid AES-GCM frame length header: ${frameLen} bytes`);
         this.hasError = true;
         this.buffer = new Uint8Array(0);
         if (this.onError) this.onError(err);
@@ -4140,13 +4141,44 @@ async function parseDecryptionKeyFromHash(hash) {
   );
 }
 
+function getTransportEncryptionMode() {
+  const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
+  const mode = (params.get('enc') || '').toLowerCase();
+  if (mode === 'relay' || mode === 'webrtc' || mode === 'all') return mode;
+  const hash = (typeof window !== 'undefined' && window.location) ? window.location.hash : '';
+  return extractKeyFragment(hash) ? 'legacy' : 'none';
+}
+
+function isDirectLocalBackendActive() {
+  if (typeof window === 'undefined' || !window.location) return false;
+  const params = new URLSearchParams(window.location.search || '');
+  const local = params.get('local');
+  const active = window.GAZE_BACKEND_URL;
+  if (!local || !active) return false;
+  try {
+    return new URL(active, window.location.origin).href === new URL(local, window.location.origin).href;
+  } catch (_) {
+    return active === local;
+  }
+}
+
+function shouldDecryptTransport(transport) {
+  const mode = getTransportEncryptionMode();
+  if (mode === 'legacy' || mode === 'all') return true;
+  if (mode === 'webrtc') return transport === 'webrtc';
+  if (mode === 'relay') return transport === 'http' && !isDirectLocalBackendActive();
+  return false;
+}
+
 async function startHTTPDownload() {
   if (!currentFile) return;
 
   let decryptionKey = null;
   try {
     const hash = (typeof window !== 'undefined' && window.location) ? window.location.hash : '';
-    decryptionKey = await parseDecryptionKeyFromHash(hash);
+    if (shouldDecryptTransport('http')) {
+      decryptionKey = await parseDecryptionKeyFromHash(hash);
+    }
   } catch (err) {
     console.error("Failed to import decryption key", err);
     showError("Decryption key error: " + err.message);
@@ -4224,7 +4256,7 @@ async function startHTTPDownload() {
             const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
             const frameLen = dv.getUint32(0, false);
             const maxFrameSize = 1024 * 1024; // 1MB maximum frame limit
-            if (frameLen < 12 || frameLen > maxFrameSize) {
+            if (frameLen < 28 || frameLen > maxFrameSize) {
               console.error("Invalid encrypted frame size:", frameLen);
               encBuffer = new Uint8Array(0);
               throw new Error("Invalid encrypted frame size: " + frameLen);
@@ -4356,7 +4388,9 @@ async function startWebRTC() {
 
   let decryptionKey = null;
   try {
-    decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    if (shouldDecryptTransport('webrtc')) {
+      decryptionKey = await parseDecryptionKeyFromHash(window.location.hash);
+    }
   } catch (err) {
     console.error("Failed to import decryption key", err);
     showError("Decryption key error: " + err.message);
@@ -4641,8 +4675,9 @@ async function startWebRTC() {
             while (encBuffer.length >= 4) {
               const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
               const frameLen = dv.getUint32(0, false);
-              if (frameLen < 12) {
-                throw new Error("Invalid frame length: smaller than nonce size");
+              const maxFrameSize = 1024 * 1024;
+              if (frameLen < 28 || frameLen > maxFrameSize) {
+                throw new Error("Invalid encrypted frame size: " + frameLen);
               }
               if (encBuffer.length >= 4 + frameLen) {
                 const frame = encBuffer.slice(4, 4 + frameLen);
@@ -4974,9 +5009,9 @@ function appendTerminalText(text) {
 }
 
 function showDone(name, size, mode) {
-  if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.removeItem === 'function') {
-    try { localStorage.removeItem('beam_resume'); } catch (_) {}
-  }
+  clearResumeCheckpoint();
+  initialOffset = 0;
+  lastSavedOffset = 0;
   const doneSub = document.getElementById('done-sub');
   if (doneSub) doneSub.textContent = `${name} · ${formatBytes(size)}`;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -4992,11 +5027,17 @@ function showDone(name, size, mode) {
   if (mode.includes("Upload")) {
     if (doneTitle) doneTitle.textContent = "File Shared Successfully!";
     
-    // Create sharing link pointing to the laptop's file server
-    let shareLink = window.location.origin;
-    if (transferMode === 'webrtc') {
-      shareLink += "?mode=webrtc";
+    // Create sharing link pointing to the active server while preserving auth params
+    const shareURLObj = new URL((window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost');
+    const curParams = new URLSearchParams((window.location && window.location.search) || '');
+    for (const key of ['token', 't', 's', 'local', 'backend']) {
+      const val = curParams.get(key);
+      if (val) shareURLObj.searchParams.set(key, val);
     }
+    if (transferMode === 'webrtc') {
+      shareURLObj.searchParams.set('mode', 'webrtc');
+    }
+    const shareLink = shareURLObj.search ? shareURLObj.toString() : shareURLObj.origin;
     currentShareURL = shareLink;
 
     // Render into the visible canvas, with the image as an automatic fallback.
@@ -5563,7 +5604,8 @@ async function startSenderSharing() {
         meta: {
           name: senderFile ? senderFile.name : 'file.bin',
           size: senderFile ? senderFile.size : 0,
-          mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream'
+          mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream',
+          relay_encrypted: true
         }
       })
     });
@@ -5576,6 +5618,7 @@ async function startSenderSharing() {
     shareURL.searchParams.set('s', senderSessionID);
     shareURL.searchParams.set('backend', backend);
     shareURL.searchParams.set('mode', 'webrtc');
+    shareURL.searchParams.set('enc', 'all');
 
     // Generate AES-GCM Key
     senderEncryptionKey = await crypto.subtle.generateKey(
@@ -5604,7 +5647,9 @@ async function startSenderSharing() {
     setMode('sender', 'P2P Sender Mode');
     setState('send-sharing');
 
-    startSenderPolling(backend);
+    if (!(typeof window !== 'undefined' && window.__BEAM_TEST_ENV__)) {
+      startSenderPolling(backend);
+    }
 
   } catch (err) {
     console.error("startSenderSharing error:", err);
@@ -5614,12 +5659,19 @@ async function startSenderSharing() {
 
 let senderPaused = false;
 
-function setupSenderDataChannel() {
-  senderDataChannel.onopen = () => {
+function setupSenderDataChannel(dc = senderDataChannel) {
+  if (dc) {
+    senderDataChannel = dc;
+  }
+  if (!senderDataChannel) return;
+  const channel = senderDataChannel;
+
+  channel.onopen = () => {
     console.log("WebRTC data channel is open!");
-    document.getElementById('send-link-section').classList.add('hidden');
-    document.getElementById('send-progress-section').classList.remove('hidden');
-    document.getElementById('send-status-label').textContent = "Connecting to peer…";
+    document.getElementById('send-link-section')?.classList.add('hidden');
+    document.getElementById('send-progress-section')?.classList.remove('hidden');
+    const statusLabel = document.getElementById('send-status-label');
+    if (statusLabel) statusLabel.textContent = "Connecting to peer…";
   };
 
   let reverseStream = null;
@@ -5629,15 +5681,32 @@ function setupSenderDataChannel() {
   let reverseName = "";
   let reverseChunks = [];
 
-  senderDataChannel.onmessage = async (e) => {
+  channel.onmessage = async (e) => {
     if (typeof e.data === 'string') {
       if (e.data.startsWith('OFFSET:')) {
-        const offset = parseInt(e.data.split(':')[1], 10);
-        document.getElementById('send-status-label').textContent = "Uploading file…";
+        const rawOffset = e.data.slice('OFFSET:'.length).trim();
+        const offset = /^\d+$/.test(rawOffset) ? Number(rawOffset) : NaN;
         try {
-          await sendWebRTCFile(offset);
+          if (!senderFile) {
+            throw new Error('No file selected for transfer');
+          }
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > senderFile.size) {
+            throw new Error(`Invalid transfer offset: ${rawOffset || e.data}`);
+          }
+          const statusLabel = document.getElementById('send-status-label');
+          if (statusLabel) statusLabel.textContent = "Uploading file…";
+          await sendWebRTCFile(offset, channel);
         } catch (err) {
           console.error("WebRTC streaming failed:", err);
+          if (senderDataChannel) {
+            try { senderDataChannel.close(); } catch (_) {}
+          }
+          if (channel && channel !== senderDataChannel) {
+            try { channel.close(); } catch (_) {}
+          }
+          if (!senderAborted) {
+            showError(`WebRTC transfer failed: ${err.message || String(err)}`);
+          }
         }
       } else if (e.data === 'PAUSE') {
         senderPaused = true;
@@ -5696,14 +5765,23 @@ function setupSenderDataChannel() {
     }
   };
 
-  senderDataChannel.onclose = () => {
+  channel.onclose = () => {
     console.log("Data channel closed");
   };
 }
 
-async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
+async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel, pc = senderPeerConnection) {
   senderPaused = false;
-  const chunkSize = 65536;
+  const WEBRTC_FRAME_OVERHEAD = 32;
+  let chunkSize = 32768;
+  const activePC = pc || senderPeerConnection;
+  const maxMessageSize = activePC && activePC.sctp ? activePC.sctp.maxMessageSize : undefined;
+  if (typeof maxMessageSize === 'number' && Number.isFinite(maxMessageSize) && maxMessageSize > 0) {
+    if (maxMessageSize <= WEBRTC_FRAME_OVERHEAD) {
+      throw new Error(`SCTP maxMessageSize (${maxMessageSize}) is too small for encrypted frames`);
+    }
+    chunkSize = Math.min(chunkSize, Math.floor(maxMessageSize) - WEBRTC_FRAME_OVERHEAD);
+  }
   let offset = initialOffset;
   const total = senderFile.size;
 
@@ -5769,14 +5847,49 @@ async function sendWebRTCFile(initialOffset = 0, dc = senderDataChannel) {
 
   if (dc) {
     await waitForBufferedAmountLow(dc, 0);
+    if (senderAborted) return;
     dc.send("EOF");
   }
   const statusLabel = document.getElementById('send-status-label');
   if (statusLabel) statusLabel.textContent = "Transfer Complete!";
 }
 
-async function startSenderPolling(backend) {
-  if (isSenderPolling || (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__)) return;
+function unwrapSenderAnswer(rawAnswer) {
+  if (!rawAnswer) return null;
+  if (typeof rawAnswer === 'string') {
+    const trimmed = rawAnswer.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') {
+        return parsed.trim() ? { type: 'answer', sdp: parsed } : null;
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (typeof parsed.sdp === 'string' && parsed.sdp.trim()) {
+          return { type: parsed.type || 'answer', sdp: parsed.sdp };
+        }
+      }
+      return null;
+    } catch (parseErr) {
+      if (trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"')) {
+        return null;
+      }
+      return { type: 'answer', sdp: rawAnswer };
+    }
+  }
+  if (typeof rawAnswer === 'object' && !Array.isArray(rawAnswer)) {
+    if (typeof rawAnswer.sdp === 'string' && rawAnswer.sdp.trim()) {
+      return { type: rawAnswer.type || 'answer', sdp: rawAnswer.sdp };
+    }
+  }
+  return null;
+}
+
+async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConnection) {
+  if (isSenderPolling) return;
+  if (pc) {
+    senderPeerConnection = pc;
+  }
   isSenderPolling = true;
 
   while (isSenderPolling && !senderAborted) {
@@ -5792,10 +5905,21 @@ async function startSenderPolling(backend) {
 
       const data = await pollRes.json();
       if (data.action === 'answer') {
-        await senderPeerConnection.setRemoteDescription(new RTCSessionDescription({
-          type: 'answer',
-          sdp: data.answer
-        }));
+        try {
+          const answerDesc = unwrapSenderAnswer(data.answer);
+          if (!answerDesc || !answerDesc.sdp || !answerDesc.sdp.trim()) {
+            throw new Error('Missing or empty SDP in WebRTC answer');
+          }
+          if (!senderPeerConnection) {
+            throw new Error('Sender peer connection is not initialized');
+          }
+          const remoteDesc = typeof RTCSessionDescription === 'function'
+            ? new RTCSessionDescription(answerDesc)
+            : answerDesc;
+          await senderPeerConnection.setRemoteDescription(remoteDesc);
+        } catch (answerErr) {
+          console.warn("Invalid WebRTC answer:", answerErr);
+        }
       } else if (data.action === 'download') {
         document.getElementById('send-link-section').classList.add('hidden');
         document.getElementById('send-progress-section').classList.remove('hidden');
@@ -5841,8 +5965,9 @@ async function streamFileToHTTP(backend) {
       }
     };
 
-    // Prefer streaming fetch with ReadableStream (constant memory for 1.1 GB+ files)
-    if (typeof ReadableStream !== 'undefined' && typeof fetch === 'function') {
+    // ReadableStream support alone does not imply streamed request-body support
+    // (notably in Safari and older Firefox/Chromium releases).
+    if (supportsStreamingRequestBodies() && typeof fetch === 'function') {
       let offset = 0;
       const stream = new ReadableStream({
         async pull(controller) {
@@ -5875,14 +6000,21 @@ async function streamFileToHTTP(backend) {
         }
       });
 
-      const res = await fetch(`${backend}/relay/data?session=${senderSessionID}`, {
-        method: 'POST',
-        body: stream,
-        duplex: 'half'
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      document.getElementById('send-status-label').textContent = "Transfer Complete!";
-      return;
+      try {
+        const res = await fetch(`${backend}/relay/data?session=${senderSessionID}`, {
+          method: 'POST',
+          body: stream,
+          duplex: 'half'
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        document.getElementById('send-status-label').textContent = "Transfer Complete!";
+        return;
+      } catch (err) {
+        if (!(err instanceof TypeError)) throw err;
+        console.warn('Streaming request bodies unavailable; using XHR fallback', err);
+        uploadedBytes = 0;
+        updateUploadUI(0, totalSize);
+      }
     }
 
     // Fallback for browsers without ReadableStream request body support
@@ -5931,6 +6063,24 @@ async function streamFileToHTTP(backend) {
 
   } catch (err) {
     showError(`HTTP upload failed: ${err.message}`);
+  }
+}
+
+function supportsStreamingRequestBodies() {
+  if (typeof ReadableStream === 'undefined' || typeof Request === 'undefined') return false;
+  try {
+    let duplexAccessed = false;
+    const request = new Request((typeof window !== 'undefined' && window.location) ? window.location.href : 'http://localhost/', {
+      method: 'POST',
+      body: new ReadableStream(),
+      get duplex() {
+        duplexAccessed = true;
+        return 'half';
+      }
+    });
+    return duplexAccessed && !request.headers.has('Content-Type');
+  } catch (_) {
+    return false;
   }
 }
 
@@ -6544,7 +6694,11 @@ if (typeof module !== 'undefined' && module.exports) {
     showDone,
     handleSenderFileSelect,
     startSenderSharing,
+    setupSenderDataChannel,
+    startSenderPolling,
+    stopSenderSharing,
     get_senderEncryptionKey: () => senderEncryptionKey,
+    get_currentShareURL: () => currentShareURL,
     OPFSStreamWriter,
     createOPFSWriter,
     TransferStorageSink,
@@ -6567,6 +6721,9 @@ if (typeof module !== 'undefined' && module.exports) {
     showError,
     extractKeyFragment,
     parseDecryptionKeyFromHash,
+    getTransportEncryptionMode,
+    shouldDecryptTransport,
+    supportsStreamingRequestBodies,
     parseSessionInput,
     getIceServers,
     renderClientQRCode

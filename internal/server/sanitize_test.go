@@ -1,10 +1,40 @@
 package server
 
 import (
+	"fmt"
+	"io"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestCreateReceivedFileNeverClobbersExistingUpload(t *testing.T) {
+	name := fmt.Sprintf("collision_%d.txt", time.Now().UnixNano())
+	first, firstPath, err := CreateReceivedFile(name)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(firstPath) })
+	_, err = first.WriteString("first")
+	require.NoError(t, err)
+	require.NoError(t, first.Close())
+
+	second, secondPath, err := CreateReceivedFile(name)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(secondPath) })
+	require.NotEqual(t, firstPath, secondPath)
+	_, err = second.WriteString("second")
+	require.NoError(t, err)
+	require.NoError(t, second.Close())
+
+	firstFile, err := os.Open(firstPath)
+	require.NoError(t, err)
+	defer firstFile.Close()
+	contents, err := io.ReadAll(firstFile)
+	require.NoError(t, err)
+	require.Equal(t, "first", string(contents))
+}
 
 func TestSanitizeFilename(t *testing.T) {
 	tests := []struct {

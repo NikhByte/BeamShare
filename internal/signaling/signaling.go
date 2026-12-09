@@ -50,6 +50,8 @@ var ICEServers = []webrtc.ICEServer{
 	{URLs: []string{"stun:stun1.l.google.com:19302"}},
 }
 
+const maxSignalAnswerBytes int64 = 1 << 20
+
 // Signaler defines the interface for WebRTC signaling sessions.
 type Signaler interface {
 	CreateOffer(ctx context.Context) (string, error)
@@ -270,8 +272,17 @@ func (s *Session) RegisterHandlers(mux *http.ServeMux) {
 			return
 		}
 
+		if r.ContentLength > maxSignalAnswerBytes {
+			http.Error(w, "answer too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxSignalAnswerBytes)
 		var answer webrtc.SessionDescription
 		if err := json.NewDecoder(r.Body).Decode(&answer); err != nil {
+			if strings.Contains(err.Error(), "request body too large") {
+				http.Error(w, "answer too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}

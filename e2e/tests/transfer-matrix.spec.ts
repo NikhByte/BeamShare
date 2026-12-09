@@ -85,7 +85,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     stopAllProcesses();
   });
 
-  test('Mode 1: Direct WebRTC P2P Transfer', async ({ page }) => {
+  test('Mode 1: Direct WebRTC P2P Transfer', async ({ page }, testInfo) => {
     let beamInstance: BeamSenderInstance | null = null;
     try {
       beamInstance = startBeamSender({ filePath: testFilePath });
@@ -104,7 +104,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // WebRTC mode starts at loading/webrtc -> downloading -> done
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
       await expect(page.locator('#done-title')).toHaveText(/Transfer complete|File Shared/i);
-      await page.screenshot({ path: '/tmp/webrtc_transfer_done.png' });
+      await page.screenshot({ path: testInfo.outputPath('webrtc_transfer_done.png') });
 
       const download = await downloadPromise;
       const downloadPath = await download.path();
@@ -122,7 +122,33 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
-  test('Mode 2: Direct LAN HTTP Streaming Fallback', async ({ page }) => {
+  test('Mode 1b: Relay-enabled QR still uses plaintext direct WebRTC correctly', async ({ page }) => {
+    const relayInstance = await startRelayServer();
+    const beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
+    try {
+      const parsed = await beamInstance.parsedPromise;
+      const url = new URL(parsed.webrtcURL);
+      expect(url.searchParams.get('enc')).toBe('relay');
+      expect(url.searchParams.get('sdp')).toBeTruthy();
+      url.searchParams.set('no_stun', '1');
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.goto(url.toString());
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+    } finally {
+      await beamInstance.stop();
+      await relayInstance.stop();
+    }
+  });
+
+  test('Mode 2: Direct LAN HTTP Streaming Fallback', async ({ page }, testInfo) => {
     let beamInstance: BeamSenderInstance | null = null;
     try {
       beamInstance = startBeamSender({ filePath: testFilePath });
@@ -138,7 +164,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#file-name')).toHaveText(path.basename(testFilePath));
       await waitForServiceWorkerReady(page);
 
-      await page.screenshot({ path: '/tmp/transfer-matrix-sw-ready.png' });
+      await page.screenshot({ path: testInfo.outputPath('transfer-matrix-sw-ready.png') });
 
       const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
 
@@ -149,7 +175,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
       await expect(page.locator('#done-title')).toHaveText(/Transfer complete|File Shared/i);
 
-      await page.screenshot({ path: '/tmp/transfer-matrix-done.png' });
+      await page.screenshot({ path: testInfo.outputPath('transfer-matrix-done.png') });
 
       const download = await downloadPromise;
       const downloadPath = await download.path();
@@ -164,6 +190,32 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       if (beamInstance) {
         await beamInstance.stop();
       }
+    }
+  });
+
+  test('Mode 2b: Relay share link prefers plaintext LAN HTTP without decrypting it', async ({ page }) => {
+    const relayInstance = await startRelayServer();
+    const beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
+    try {
+      const parsed = await beamInstance.parsedPromise;
+      const relayURL = new URL(parsed.relayDisplayURL!);
+      expect(relayURL.searchParams.get('enc')).toBe('relay');
+
+      await page.goto(relayURL.toString());
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+    } finally {
+      await beamInstance.stop();
+      await relayInstance.stop();
     }
   });
 

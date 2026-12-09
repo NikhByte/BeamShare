@@ -9,6 +9,7 @@ export const BEAM_BIN = path.join(BIN_DIR, 'beam');
 export const RELAY_BIN = path.join(BIN_DIR, 'relay');
 
 const activeProcesses = new Set<ChildProcess>();
+let binariesBuiltThisProcess = false;
 
 function cleanupAllProcesses() {
   for (const proc of activeProcesses) {
@@ -32,10 +33,11 @@ export function ensureBinariesExist(): void {
     fs.mkdirSync(BIN_DIR, { recursive: true });
   }
 
-  if (!fs.existsSync(BEAM_BIN) || !fs.existsSync(RELAY_BIN)) {
+  if (!binariesBuiltThisProcess || !fs.existsSync(BEAM_BIN) || !fs.existsSync(RELAY_BIN)) {
     console.log('Building beam and relay Go binaries...');
     execSync(`go build -o ${BEAM_BIN} ./cmd/beam`, { cwd: ROOT_DIR, stdio: 'inherit' });
     execSync(`go build -o ${RELAY_BIN} ./cmd/relay`, { cwd: ROOT_DIR, stdio: 'inherit' });
+    binariesBuiltThisProcess = true;
   }
 }
 
@@ -152,7 +154,7 @@ export function startBeamSender(options: {
 
   const proc = spawn(BEAM_BIN, args, {
     cwd: ROOT_DIR,
-    env: { ...process.env, ...options.env },
+    env: { ...process.env, BEAM_PRINT_QR_URL: '1', ...options.env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -183,15 +185,15 @@ export function startBeamSender(options: {
     );
     const rawLocalURL = directLineMatch ? directLineMatch[1] : (directFallbackMatch ? directFallbackMatch[0] : undefined);
 
-    const webrtcMatch = cleanOutput.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
+    const qrLineMatch = cleanOutput.match(/(http:\/\/[^\s]+)\s+\(qr url\)/);
+    const webrtcMatch = qrLineMatch ? [qrLineMatch[1]] : cleanOutput.match(/http:\/\/[^\s]+[\?&]mode=webrtc[^\s]*/);
     const relayLineMatch = cleanOutput.match(/(http:\/\/[^\s]+)\s+\(global relay\)/);
     const relayFallbackMatch = cleanOutput.match(/http:\/\/[^\s]+(?:[\?&]local=[^\s]*|[\?&]s=[^&\s#]+[^\s]*#k=[^\s]+)/);
     const rawRelayURL = relayLineMatch ? relayLineMatch[1] : (relayFallbackMatch ? relayFallbackMatch[0] : undefined);
 
     const isRelayRequested = options.relayURL && options.relayURL !== 'none' && options.relayURL !== 'disabled';
-    const hasCompleteOutput = isRelayRequested
-      ? !!rawRelayURL
-      : (cleanOutput.includes('Waiting for receiver') || cleanOutput.includes('sdp='));
+    const hasCompleteOutput = (isRelayRequested ? !!rawRelayURL : true) &&
+      (cleanOutput.includes('Waiting for receiver') || !!qrLineMatch || cleanOutput.includes('sdp='));
 
     if (rawLocalURL && hasCompleteOutput) {
       isCheckingPort = true;
