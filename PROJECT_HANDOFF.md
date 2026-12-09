@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 0/1 transition. Verified hardening and the canonical recovery plan are pushed through `e2496f63`; next priority is protected branch/worktree discipline followed by the truthful capability matrix.
+- **Current Phase:** Recovery Phase 1 on `codex/recovery-phase1-capability-matrix`. Phase 0 repository controls are in place; the capability matrix is drafted and the next correctness blocker is Firefox direct WebRTC failing in GitHub E2E.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -36,6 +36,7 @@
 - **Project Drag Assessment (2026-12-09):** Reviewed the current handoff and repository state. The dominant delivery bottlenecks are uncontrolled autonomous PR intake, excessive transport/state duplication, protocol semantics encoded in URL flags rather than one shared contract, missing cross-browser/failure-path E2E gates, unresolved relay security/lifecycle debt, oversized entry-point files, Git/workspace ownership drift, and an active backlog that exceeds the team’s demonstrated review capacity.
 - **Recovery System (2026-12-09):** Added `RECOVERY_PLAN.md` with ordered P0–P2 phases, phase exit gates, a recursive fix loop, Codex/Antigravity switching protocol, a seven-day execution sequence, final recovery criteria, and a separate parking lot for ambitious alternatives. Updated agent instructions so every run reads and maintains both handoff documents.
 - **Repository Recovery Commit & Push (2026-12-09):** After the user repaired `.git` ownership, verified no foreign-owned Git metadata remained, confirmed `origin/main` had not advanced, committed the staged recovery batch as `e2496f63`, and pushed `39a75037..e2496f63` to `origin/main`.
+- **Protected Workflow & Capability Truth (2026-12-09):** Protected `main` with strict OS, Docker, and Playwright checks; admin enforcement; linear history; resolved conversations; and no force-push/deletion. Added recovery branch/worktree rules, feature freeze, and `docs/CAPABILITY_MATRIX.md`. Latest CI evidence shows Chromium green but Firefox direct WebRTC modes failing (26/28 E2E tests pass).
 - **Key Decisions Made:**
   - Keep CLI WebRTC and LAN HTTP plaintext while encrypting remote relay HTTP (`enc=relay`), and encrypt both WebRTC + relay HTTP fallback for Web Sender (`enc=all`), preserving compatibility with `#k=`-only `legacy` links.
   - Use `.playwright.local.config.ts` pointing to `/usr/bin/google-chrome` for local Chromium E2E runs without breaking `playwright.config.ts` for CI.
@@ -51,7 +52,8 @@
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
   - Continuation working tree: `npm test` — 75/75; `npx tsc --noEmit` — clean; `go test -race -count=1 ./...` — all packages pass; local Chromium Playwright matrix — 7/7 pass.
 - **Broken / In-Progress:**
-  - No known Git ownership or push blocker remains. Phase 0 still requires branch/worktree convention and branch protection before autonomous recovery work resumes.
+  - Latest GitHub E2E runs `48289700240` and `48289773791` fail Firefox Mode 1 and Mode 1b after 45-second download/done-state timeouts. Chromium passes all seven scenarios; 26/28 cross-browser tests pass overall.
+  - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
   - **File permissions:** Cross-user `.git` ownership is repaired. Continue checking staged diffs for accidental file-mode changes because an earlier recursive `chmod 777` affected the workspace.
@@ -64,7 +66,7 @@
 `RECOVERY_PLAN.md` is now the canonical detailed checklist. This section remains the short current-work view and must agree with that plan.
 
 ### Phase A — Git Hygiene & Push Readiness
-- [ ] **Finish repository recovery:** `[x]` ownership repaired, `[x]` diff checked, `[x]` committed as `e2496f63`, `[x]` pushed through `e2496f63`, `[ ]` establish recovery branch/worktree convention and branch protection, then verify a clean synchronized checkout.
+- [x] **Finish repository recovery:** Ownership, clean history, commit/push, recovery branch convention, feature freeze, and protected `main` are established. Recovery work now proceeds only through isolated branches and PR checks.
 - [x] **Ignore local Playwright config:** Added `/.playwright.local.config.ts` to `.gitignore`.
 
 ### Phase B — P1 Security, Auth & Reliability Fixes (Active Jules P1 Insights + Audit)
@@ -103,6 +105,22 @@
 - `internal/assets/web/app.test.js` - Node/jsdom unit test suites for Gaze sender/receiver/backpressure/crypto
 - `e2e/harness/cli-runner.ts` - Playwright process harness building and driving `bin/beam` and `bin/relay`
 - `e2e/tests/transfer-matrix.spec.ts` - Full Chromium network matrix E2E suite (Modes 1, 1b, 2, 2b, 3, 4)
+- `docs/RECOVERY_WORKFLOW.md` - Recovery branch/worktree ownership, feature freeze, and protected-PR process
+- `docs/CAPABILITY_MATRIX.md` - Conservative verified/broken/untested capability inventory and evidence gaps
 - `.github/workflows/ci.yml` & `.github/workflows/e2e.yml` - GitHub Actions CI & Playwright E2E workflows
 - `Dockerfile` / `render.yaml` / `vercel.json` - Relay container & deployment configs
 - `.playwright.local.config.ts` - Machine-local Playwright Chromium config using `/usr/bin/google-chrome` (untracked)
+
+## Active Switching Block
+
+Active item: Phase 1 capability truth and Firefox direct-WebRTC blocker
+Status: verifying
+Branch and HEAD: `codex/recovery-phase1-capability-matrix` at `d7ab06b2` plus documentation changes
+Files changed: `AGENTS.md`, `GEMINI.md`, `RECOVERY_PLAN.md`, `PROJECT_HANDOFF.md`, `docs/RECOVERY_WORKFLOW.md`, `docs/CAPABILITY_MATRIX.md`
+Invariant being protected: only verified capabilities are represented as working; `main` cannot receive unchecked autonomous changes
+Evidence/reproducer: GitHub E2E runs `48289700240` and `48289773791`; Firefox Mode 1/1b time out waiting for download and `#state-done`, while Chromium passes
+Tests already run and exact results: documentation diff check passes; GitHub CI unit matrix green; latest E2E 26/28 with two Firefox failures
+Tests still required: PR required checks; targeted Firefox reproduction/fix on the next recovery branch
+Blocker, if any: current documentation PR will inherit the known red Firefox required check until that defect is fixed or checks are split by supported capability
+Exact next command or edit: commit/push this branch, open PR, then create `codex/recovery-phase1-firefox-webrtc` from the protected baseline to reproduce Firefox with traces
+Do not touch: do not merge the active autonomous storage PR or add new transports/storage paths during the freeze
