@@ -3294,6 +3294,34 @@ async function decompressOffer(base64Str) {
   return new TextDecoder().decode(decompressed);
 }
 
+function captureIncomingDataChannel(peerConnection) {
+  let capturedChannel = null;
+  let resolveCaptured;
+  const captured = new Promise((resolve) => {
+    resolveCaptured = resolve;
+  });
+
+  peerConnection.ondatachannel = (event) => {
+    if (capturedChannel) return;
+    capturedChannel = event.channel;
+    resolveCaptured(capturedChannel);
+  };
+
+  return {
+    wait(timeoutMs = 30000) {
+      if (capturedChannel) return Promise.resolve(capturedChannel);
+
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('data channel timeout')), timeoutMs);
+        captured.then((channel) => {
+          clearTimeout(timer);
+          resolve(channel);
+        });
+      });
+    }
+  };
+}
+
 // ── WebRTC P2P mode ───────────────────────────────────────────────────────────
 async function startWebRTC() {
   setState('webrtc');
@@ -3340,6 +3368,9 @@ async function startWebRTC() {
   // 2. Create peer connection and set remote description.
   const iceServers = params.get('no_stun') ? [] : getIceServers(offer);
   const pc = new RTCPeerConnection({ iceServers });
+  // Register before applying the remote description. Fast implementations can
+  // emit `datachannel` while answer/candidate requests are still in flight.
+  const incomingDataChannel = captureIncomingDataChannel(pc);
 
   // Also fetch file meta in parallel.
   const metaPromise = authFetch(apiPath('/api/meta')).then(r => r.json());
@@ -3394,13 +3425,7 @@ async function startWebRTC() {
 
   // 6. Wait for data channel from sender.
   setWebRTCSub('Waiting for data channel…');
-  const dc = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('data channel timeout')), 30000);
-    pc.ondatachannel = (e) => {
-      clearTimeout(timer);
-      resolve(e.channel);
-    };
-  });
+  const dc = await incomingDataChannel.wait();
   markStep('step-open');
   webrtcDataChannel = dc;
 
@@ -5617,6 +5642,7 @@ if (typeof module !== 'undefined' && module.exports) {
     supportsStreamingRequestBodies,
     parseSessionInput,
     getIceServers,
-    renderClientQRCode
+    renderClientQRCode,
+    captureIncomingDataChannel
   };
 }

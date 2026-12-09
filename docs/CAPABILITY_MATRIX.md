@@ -59,8 +59,8 @@ This document is intentionally conservative. A capability is not “verified” 
 |---|---|---|
 | Chromium on local system Chrome | Seven network-matrix scenarios passed with exact-hash checks where applicable | **Verified** |
 | Chromium in GitHub Actions | Required E2E workflow configured; latest protected-branch run must remain green | **Verified** when required check passes |
-| Firefox | Restoring the mandatory `a=sctp-port` SDP attribute fixes both direct WebRTC modes; the complete local Firefox suite passes 7/7 with exact-hash checks | **Verified locally**; protected CI confirmation pending |
-| WebKit/Mobile Safari in GitHub Actions | Included in Playwright configuration, but request-stream, download, and storage behavior need targeted tests | **Untested** per capability |
+| Firefox | Restoring the mandatory `a=sctp-port` SDP attribute fixes both direct WebRTC modes; the complete local Firefox suite passes 7/7 and protected run `48293315088` passes | **Verified** for the current network matrix |
+| WebKit/Mobile Safari in GitHub Actions | Earlier run `48293315088` required a WebKit Mode 1b retry. After early `ondatachannel` capture, PR #277 run `48295800582` passes 28/28 without retry; targeted storage/request-stream coverage remains incomplete. | **Verified** for the current network matrix; untested for uncovered storage/request-stream cells |
 | Real external WAN/TURN | README states local-loopback-only stress evidence | **Untested** |
 | Public receiver origin → private LAN | Code path exists | **Untested**; PNA/CORS audit required |
 
@@ -70,7 +70,7 @@ This document is intentionally conservative. A capability is not “verified” 
 - UI claims complete zero-cloud end-to-end encryption, while local HTTP is plaintext and reverse relay uploads are readable by the relay.
 - “Always gets through” fallback language is stronger than the verified browser/network matrix.
 - Cross-browser workflow success does not yet prove every storage, upload, resume, and cancellation path in each browser.
-- Earlier GitHub runs `48289700240` and `48289773791` were red because QR SDP minification removed Firefox's mandatory `a=sctp-port` attribute. The corrected producer passes the complete local Firefox suite; protected CI confirmation is pending.
+- Earlier GitHub runs `48289700240` and `48289773791` were red because QR SDP minification removed Firefox's mandatory `a=sctp-port` attribute. Protected run `48293315088` confirms the corrected producer, with one separately tracked WebKit retry.
 
 These claims must be corrected or the implementations upgraded before the recovery freeze ends.
 
