@@ -36,7 +36,7 @@
 - **Project Drag Assessment (2026-12-09):** Reviewed the current handoff and repository state. The dominant delivery bottlenecks are uncontrolled autonomous PR intake, excessive transport/state duplication, protocol semantics encoded in URL flags rather than one shared contract, missing cross-browser/failure-path E2E gates, unresolved relay security/lifecycle debt, oversized entry-point files, Git/workspace ownership drift, and an active backlog that exceeds the team’s demonstrated review capacity.
 - **Recovery System (2026-12-09):** Added `RECOVERY_PLAN.md` with ordered P0–P2 phases, phase exit gates, a recursive fix loop, Codex/Antigravity switching protocol, a seven-day execution sequence, final recovery criteria, and a separate parking lot for ambitious alternatives. Updated agent instructions so every run reads and maintains both handoff documents.
 - **Repository Recovery Commit & Push (2026-12-09):** After the user repaired `.git` ownership, verified no foreign-owned Git metadata remained, confirmed `origin/main` had not advanced, committed the staged recovery batch as `e2496f63`, and pushed `39a75037..e2496f63` to `origin/main`.
-- **Protected Workflow & Capability Truth (2026-12-09):** Protected `main` with strict OS, Docker, and Playwright checks; admin enforcement; linear history; resolved conversations; and no force-push/deletion. Added recovery branch/worktree rules, feature freeze, and `docs/CAPABILITY_MATRIX.md`. Latest CI evidence shows Chromium green but Firefox direct WebRTC modes failing (26/28 E2E tests pass).
+- **Protected Workflow & Capability Truth (2026-12-09):** Protected `main` with strict OS, Docker, and Playwright checks; admin enforcement; linear history; resolved conversations; and no force-push/deletion. Added recovery branch/worktree rules, feature freeze, and `docs/CAPABILITY_MATRIX.md`. Commit `ab339518` is pushed in [PR #275](https://github.com/NikhByte/BeamShare/pull/275). Latest CI evidence shows Chromium green but Firefox direct WebRTC modes failing (26/28 E2E tests pass).
 - **Key Decisions Made:**
   - Keep CLI WebRTC and LAN HTTP plaintext while encrypting remote relay HTTP (`enc=relay`), and encrypt both WebRTC + relay HTTP fallback for Web Sender (`enc=all`), preserving compatibility with `#k=`-only `legacy` links.
   - Use `.playwright.local.config.ts` pointing to `/usr/bin/google-chrome` for local Chromium E2E runs without breaking `playwright.config.ts` for CI.
@@ -115,12 +115,12 @@
 
 Active item: Phase 1 capability truth and Firefox direct-WebRTC blocker
 Status: verifying
-Branch and HEAD: `codex/recovery-phase1-capability-matrix` at `d7ab06b2` plus documentation changes
+Branch and HEAD: `codex/recovery-phase1-capability-matrix` at `ab339518`; pushed in PR #275
 Files changed: `AGENTS.md`, `GEMINI.md`, `RECOVERY_PLAN.md`, `PROJECT_HANDOFF.md`, `docs/RECOVERY_WORKFLOW.md`, `docs/CAPABILITY_MATRIX.md`
 Invariant being protected: only verified capabilities are represented as working; `main` cannot receive unchecked autonomous changes
 Evidence/reproducer: GitHub E2E runs `48289700240` and `48289773791`; Firefox Mode 1/1b time out waiting for download and `#state-done`, while Chromium passes
-Tests already run and exact results: documentation diff check passes; GitHub CI unit matrix green; latest E2E 26/28 with two Firefox failures
-Tests still required: PR required checks; targeted Firefox reproduction/fix on the next recovery branch
-Blocker, if any: current documentation PR will inherit the known red Firefox required check until that defect is fixed or checks are split by supported capability
-Exact next command or edit: commit/push this branch, open PR, then create `codex/recovery-phase1-firefox-webrtc` from the protected baseline to reproduce Firefox with traces
+Tests already run and exact results: documentation diff check passes; GitHub CI unit matrix green; latest completed E2E 26/28 with two Firefox failures; PR #275 checks started and protection attached all five required contexts
+Tests still required: wait for PR #275 required checks; targeted Firefox reproduction/fix on the next recovery branch
+Blocker, if any: PR #275 is currently blocked while checks run and is expected to inherit the known red Firefox required check until that defect is fixed
+Exact next command or edit: inspect PR #275 check results, then create `codex/recovery-phase1-firefox-webrtc` from this branch so the stacked fix includes the recovery documentation and can satisfy the protected gate
 Do not touch: do not merge the active autonomous storage PR or add new transports/storage paths during the freeze
