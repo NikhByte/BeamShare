@@ -584,6 +584,26 @@ func TestMinifySDPMultiTransportRelayCandidate(t *testing.T) {
 	assert.Contains(t, decompressed, "1 TLS 150995711 198.51.100.1 5349 typ relay")
 }
 
+func TestMinifySDPPreservesSCTPPortForFirefox(t *testing.T) {
+	rawSDP := "v=0\r\n" +
+		"o=- 123456 2 IN IP4 127.0.0.1\r\n" +
+		"s=-\r\n" +
+		"t=0 0\r\n" +
+		"m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" +
+		"c=IN IP4 0.0.0.0\r\n" +
+		"a=setup:actpass\r\n" +
+		"a=mid:0\r\n" +
+		"a=sctp-port:5000\r\n" +
+		"a=max-message-size:262144\r\n"
+
+	compressed, err := CompressSDP(rawSDP)
+	require.NoError(t, err)
+
+	decompressed, err := DecompressSDP(compressed)
+	require.NoError(t, err)
+	assert.Contains(t, decompressed, "a=sctp-port:5000")
+}
+
 func BenchmarkDecompressSDP(b *testing.B) {
 	sampleSDP := "v=0\r\n" +
 		"o=- 1234567890 2 IN IP4 127.0.0.1\r\n" +
