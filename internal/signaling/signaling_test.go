@@ -20,6 +20,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSignalAnswerRejectsOversizedBody(t *testing.T) {
+	session, err := NewSession([]webrtc.ICEServer{}, 10*time.Second)
+	require.NoError(t, err)
+	defer session.Close()
+
+	mux := http.NewServeMux()
+	session.RegisterHandlers(mux)
+	req := httptest.NewRequest(http.MethodPost, "/api/signal/answer", strings.NewReader(strings.Repeat("x", int(maxSignalAnswerBytes)+1)))
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusRequestEntityTooLarge, recorder.Code)
+}
+
 func TestLocalHTTPSignaling(t *testing.T) {
 	// Create signaling session with empty iceServers for offline execution
 	session, err := NewSession([]webrtc.ICEServer{}, 10*time.Second)

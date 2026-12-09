@@ -994,8 +994,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 								continue
 							}
 
-							outName := "received_" + cleanName
-							outFile, err := os.Create(outName)
+							outFile, outName, err := server.CreateReceivedFile(cleanName, "upload.bin")
 							if err != nil {
 								fmt.Printf("  Error creating file: %v\n", err)
 								rc.Close()
@@ -1017,7 +1016,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									elapsed.Seconds(),
 									ui.FormatBytes(int64(speed)),
 								)
-								srv.UpdateSharedFile(outName, cleanName, copied)
 							}
 						}
 					}
@@ -1063,13 +1061,12 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 								size, _ := strconv.ParseInt(parts[2], 10, 64)
 
 								cleanBase := server.SanitizeFilename(name, "upload.bin")
-								uploadName = "received_" + cleanBase
 								uploadSize = size
 								uploaded = 0
 								uploadStat = time.Now()
 
 								var errCreate error
-								uploadFile, errCreate = os.OpenFile(uploadName, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+								uploadFile, uploadName, errCreate = server.CreateReceivedFile(cleanBase, "upload.bin")
 								if errCreate != nil {
 									fmt.Printf("\n  Error creating upload file: %v\n", errCreate)
 									uploadFile = nil
@@ -1087,7 +1084,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 									elapsed.Seconds(),
 									ui.FormatSpeed(uploaded, elapsed),
 								)
-								srv.UpdateSharedFile(uploadName, filepath.Base(uploadName), uploaded)
 								uploadFile = nil
 							}
 						} else if strings.HasPrefix(dataStr, "OFFSET:") {

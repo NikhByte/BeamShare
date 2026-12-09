@@ -3,7 +3,10 @@
 # Mandatory Project Handoff & Context Maintenance
 
 - **Check First on Every Run:** At the very start of every session/run in BeamShare, read `PROJECT_HANDOFF.md` before exploring code or taking any action.
-- **Maintain & Update on Every Run:** Before ending every session/run, update `PROJECT_HANDOFF.md` so all 5 sections (Project Overview, Completed Work, Current State & Blockers, Next Steps, File Map) accurately reflect all changes made, verified test results, and current TODOs.
+- **Read the Recovery Plan:** Immediately after the handoff, read `RECOVERY_PLAN.md`. Select work only from the highest-priority unblocked checklist item and follow its Recursive Fix Loop.
+- **Maintain & Update on Every Run:** Before ending every session/run, update `PROJECT_HANDOFF.md` so all 5 sections (Project Overview, Completed Work, Current State & Blockers, Section 4 Continuous Checklist, File Map) accurately reflect all changes made, verified test results, checked-off `[x]` items, and newly discovered `[ ]` TODOs.
+- **Update After Every Change:** Update `RECOVERY_PLAN.md` after every completed fix, failed verification, newly discovered blocker, priority change, or intentionally deferred alternative.
+- **Keep Momentum:** When continuing work, pick the highest-priority unchecked `[ ]` items in Section 4 of `PROJECT_HANDOFF.md` (and verify against `/home/nikhil/.local/bin/jules insights list`), test thoroughly, and add any follow-up gaps discovered during implementation.
 
 # Critical Project Rules: Jules v2 (Jitro) Usage
 

@@ -1,0 +1,261 @@
+# BeamShare Recovery Plan
+
+This is the canonical execution checklist for restoring BeamShare to a reliable, understandable, and maintainable state. Codex, Antigravity, Jules, and human contributors must update this file after every completed change, failed attempt, newly discovered blocker, or priority change.
+
+`PROJECT_HANDOFF.md` answers **where the last run stopped**. This file answers **what must be done, in what order, and what “done” means**.
+
+## 1. Recovery Objective
+
+Restore a trustworthy release where:
+
+- Every advertised transfer path is either verified or explicitly disabled.
+- File bytes are never silently corrupted, truncated, dropped, decrypted incorrectly, or overwritten.
+- Relay control routes are authenticated and resource-bounded.
+- One documented protocol defines encryption, offsets, resume, fallback, and compatibility behavior.
+- Production uses the same implementations exercised by tests.
+- Switching agents never loses the active task, evidence, commands, or next action.
+- New features remain frozen until the recovery exit gate passes.
+
+## 2. Non-Negotiable Operating Rules
+
+- [ ] Read `PROJECT_HANDOFF.md`, then this file, before inspecting or modifying code.
+- [ ] Run `git status -sb` and record the active branch, staged changes, unstaged changes, and ownership blockers before work.
+- [ ] Run `/home/nikhil/.local/bin/jules insights list -w 8fdf6848-6cd4-4aa1-9182-58024e5d82e4` before selecting new work.
+- [ ] Keep exactly one primary recovery item in progress. Small independent checks may be delegated, but agents must not edit overlapping files concurrently.
+- [ ] Do not merge autonomous PRs directly into `main`. Review them against this plan and the full release gate first.
+- [ ] Do not add features, redesign UI, rename the product, change protocols, or perform broad rewrites while a P0/P1 recovery item remains open.
+- [ ] Every bug fix starts with a reproducer or failing regression test when practical.
+- [ ] Every change ends with focused tests, the appropriate full gate, documentation updates, and a small commit.
+- [ ] Never claim a task is complete when verification was skipped, flaky, unavailable, or only mocked.
+- [ ] Keep `PROJECT_HANDOFF.md` concise and current; keep durable execution detail and checklists here.
+
+## 3. Recursive Fix Loop
+
+Use this loop for every checklist item. If any step fails, stop advancing and create a sub-item describing the failure.
+
+- [ ] **Select:** Take the highest-priority unchecked item whose prerequisites are complete.
+- [ ] **Inspect:** Identify the production call path, duplicate implementations, current tests, protocol assumptions, and failure boundaries.
+- [ ] **Reproduce:** Produce the failure with the smallest realistic test or command. Record exact evidence.
+- [ ] **Specify:** Write the invariant that must remain true, such as “resume offsets are plaintext byte offsets” or “reverse uploads never replace the active share.”
+- [ ] **Fix minimally:** Change the smallest authoritative implementation. Avoid parallel implementations and compatibility guessing.
+- [ ] **Focused verification:** Run the directly affected unit, integration, race, or browser tests.
+- [ ] **Adversarial verification:** Test cancellation, malformed input, zero bytes, large files, retry, timeout, and concurrency where relevant.
+- [ ] **Full verification:** Run the release gate required for the phase.
+- [ ] **Document:** Update this file and `PROJECT_HANDOFF.md` with results, commit, open risks, and the exact next item.
+- [ ] **Commit:** Create one reviewable commit. Do not mix unrelated cleanup.
+- [ ] **Reassess:** Re-run Jules insights and check whether the fix exposed a higher-priority issue.
+
+## 4. Agent Switching and Pause Protocol
+
+Before pausing or switching between Codex and Antigravity, the active agent must leave this block in `PROJECT_HANDOFF.md`:
+
+```text
+Active item:
+Status: not-started | reproducing | fixing | verifying | blocked | complete
+Branch and HEAD:
+Files changed:
+Invariant being protected:
+Evidence/reproducer:
+Tests already run and exact results:
+Tests still required:
+Blocker, if any:
+Exact next command or edit:
+Do not touch:
+```
+
+Rules:
+
+- [ ] The incoming agent verifies Git state before trusting the handoff.
+- [ ] The incoming agent continues the active item instead of restarting the audit.
+- [ ] If the handoff and repository disagree, repository evidence wins and the discrepancy is documented.
+- [ ] Agents may not amend, reset, discard, or overwrite another agent’s uncommitted changes.
+- [ ] Subagents report findings to the primary agent; only the primary agent integrates overlapping changes.
+
+## 5. Ordered Recovery Checklist
+
+### Phase 0 — Regain Control of the Repository (P0, do first)
+
+- [x] Fix `.git` ownership so the normal project user can create objects, commits, branches, and refs. Verified 2026-12-09: no `.git` entries remain owned by another user.
+- [x] Remove accidental `chmod 777`/file-mode drift without losing content changes. Verified 2026-12-09: staged diff contains no unexplained mode-only changes.
+- [x] Verify staged and unstaged changes line by line; preserve the already verified continuation fixes. Verified 2026-12-09: unstaged tree clean, staged diff passes `git diff --cached --check`.
+- [ ] Commit the staged recovery batch with a clear message.
+- [ ] Push the known-good commits only after confirming the remote has not advanced unexpectedly.
+- [ ] Create a recovery branch/worktree convention: `codex/recovery-*` or `antigravity/recovery-*`; stop direct multi-agent edits on `main`.
+- [ ] Add branch protection or a documented equivalent: required CI, no force-push, reviewed PRs, and no autonomous merge bypass.
+
+**Exit gate:** clean writable repository, no unexplained mode changes, all recovery work committed, local and remote history understood.
+
+### Phase 1 — Freeze Scope and Establish the Truth (P0/P1)
+
+- [ ] Announce a feature freeze until Phase 8 passes.
+- [ ] Inventory every advertised capability from README, CLI help, UI, deployment files, and release notes.
+- [ ] Build a transfer matrix covering sender, receiver, transport, encryption, fallback, resume, reverse upload, storage target, and browser.
+- [ ] Mark each matrix cell `verified`, `broken`, `untested`, or `not supported`.
+- [ ] Disable or clearly label broken paths instead of leaving silent fallback behavior.
+- [ ] Identify production implementations that are not exercised by tests and tests that target unused implementations.
+- [ ] Reconcile active Jules insights with this checklist; close stale items only with evidence.
+
+**Exit gate:** one truthful capability matrix and no unsupported capability presented as working.
+
+### Phase 2 — Define One Transfer Protocol (P1)
+
+- [ ] Write `docs/PROTOCOL.md` describing protocol version, roles, session creation, signaling, data framing, fallback, and termination.
+- [ ] Define encryption per transport. State exactly which paths are plaintext, encrypted, or unsupported.
+- [ ] Define byte domains: plaintext offsets, ciphertext frames, HTTP ranges, progress counters, and total sizes.
+- [ ] Define AES-GCM framing once: frame header, nonce, tag, maximum frame size, EOF behavior, and malformed-frame handling.
+- [ ] Define resume semantics for WebRTC, LAN HTTP, relay HTTP, OPFS, Service Worker, IndexedDB, and file-picker targets.
+- [ ] Replace inference from scattered URL flags with a validated transfer manifest/capability object where feasible.
+- [ ] Define compatibility behavior for legacy `#k=` links and a retirement date or migration path.
+- [ ] Add protocol conformance tests shared across browser and Go implementations.
+
+**Exit gate:** the browser, CLI, relay, tests, and documentation agree on the same bytes and state transitions.
+
+### Phase 3 — Secure and Bound the Relay (P1)
+
+- [ ] Add a cryptographically random sender-control token during `/relay/register`.
+- [ ] Require sender authentication for `/relay/state`, `/relay/poll`, `/relay/data`, and `/relay/pull`.
+- [ ] Keep receiver access separate from sender-control authority.
+- [ ] Enforce HTTP methods on every relay route.
+- [ ] Add a maximum active-session count with deterministic expired/LRU eviction.
+- [ ] Add per-session limits for pending downloads, reverse uploads, pipes, buffered bytes, and concurrent handlers.
+- [ ] Add registration and failed-lookup rate limits suitable for public deployment.
+- [ ] Encrypt browser-to-CLI reverse relay uploads end to end or temporarily disable that path and correct the documentation.
+- [ ] Prevent concurrent reverse uploads from pairing one filename with another upload’s bytes.
+- [ ] Add abuse, authentication, exhaustion, and session-isolation tests.
+
+**Exit gate:** knowing a session ID alone cannot control the sender, and an unauthenticated client cannot exhaust relay memory indefinitely.
+
+### Phase 4 — Eliminate Data Loss and Corruption (P1)
+
+- [x] Fix encrypted relay resume truncation caused by plaintext lengths being applied to ciphertext frames.
+- [x] Scope decryption to the actual transport so relay-enabled QR links do not decrypt plaintext WebRTC/LAN transfers.
+- [x] Prevent reverse uploads from clobbering files or silently replacing an active share.
+- [x] Preserve and validate OPFS resume identity instead of seeking into a new empty file.
+- [ ] Serialize reverse WebRTC writes and EOF so close cannot race pending writes.
+- [ ] Flush or reject chunks that arrive while the save picker is pending; never strand buffered chunks.
+- [ ] Remove unbounded `reverseChunks` buffering and sanitize all browser-provided filenames.
+- [ ] Make cancellation delete or retain partial files according to an explicit resume policy.
+- [ ] Verify exact hashes after normal, resumed, retried, cancelled, and fallback transfers.
+- [ ] Fix live-stream silent drops with backpressure or sequence-aware buffering.
+- [ ] Track absolute live-stream offsets after ring-buffer wrap and reject offsets older than retained data.
+
+**Exit gate:** every supported path either delivers the exact source hash or returns an explicit failure without presenting a corrupt file as complete.
+
+### Phase 5 — Make Lifecycle and Concurrency Explicit (P1/P2)
+
+- [ ] Document relay session states and allowed transitions: registered, waiting, signaling, transferring, cancelling, complete, expired, closed.
+- [ ] Replace loosely coupled filename channels and data pipes with atomic request objects where identity must stay paired.
+- [ ] Make session expiry refresh while an authenticated transfer is active.
+- [ ] Make sweeper start/stop restart-safe and idempotent.
+- [ ] Ensure every long poll, request body, pipe, goroutine, and data channel has one owner and a cancellation path.
+- [ ] Abort stale browser sender polls and prevent an old session from mutating a newer share.
+- [ ] Add repeated race/stress tests for expiry, replacement, cancellation, slow readers, and simultaneous requests.
+
+**Exit gate:** no known goroutine leaks, deadlocks, stale-session mutations, silent drops, or identity mismatches under stress.
+
+### Phase 6 — Remove Duplicate Implementations (P2)
+
+- [ ] Keep one production CLI WebRTC file streamer; migrate tests and delete `streamFileP2P` or the redundant alternative.
+- [ ] Keep one browser WebRTC upload implementation and make all call sites use it.
+- [ ] Keep one AES-GCM frame parser with the same limits for HTTP and WebRTC.
+- [ ] Keep one QR generation path used by both production and tests.
+- [ ] Extract browser modules for protocol, crypto framing, storage, WebRTC, relay HTTP, sender state, receiver state, and UI.
+- [ ] Split CLI orchestration from transfer engines and persistence concerns.
+- [ ] Split relay routing, session state, control plane, and streaming plane.
+- [ ] Delete dead code only after production-call and coverage evidence confirms it is unused.
+
+**Exit gate:** each core behavior has one authoritative implementation and tests exercise that implementation.
+
+### Phase 7 — Build a Test Gate That Matches Reality (P1/P2)
+
+- [ ] Keep the current direct WebRTC, relay-enabled WebRTC, LAN HTTP, relay HTTP, and fallback Chromium tests.
+- [ ] Add Web Sender `enc=all` HTTP relay fallback with exact hash verification.
+- [ ] Add encrypted reverse relay upload or explicit-disabled-path tests.
+- [ ] Add resume tests at offsets before, at, and after AES-GCM frame boundaries.
+- [ ] Add cancellation tests for OPFS, Service Worker, IndexedDB, file picker, HTTP, relay, and WebRTC.
+- [ ] Add standalone `relay` binary startup/shutdown/integration tests.
+- [ ] Add `beam receive` encrypted relay integration tests.
+- [ ] Run the transfer matrix in Chromium, Firefox, and WebKit; document genuine platform exclusions.
+- [ ] Add large-file tests that prove bounded memory rather than allocating the full payload.
+- [ ] Add protocol fuzzing for ranges, frame lengths, SDP answers, filenames, tokens, and state transitions.
+
+**Exit gate:** all supported matrix cells are tested at the appropriate layer, including failure and recovery behavior.
+
+### Phase 8 — Make CI and Releases Boring (P1/P2)
+
+- [ ] Require `gofmt`, `go vet ./...`, `go test -race -count=1 ./...`, `npm test`, and `npx tsc --noEmit`.
+- [ ] Require Chromium E2E for every PR touching transfer code.
+- [ ] Run Firefox/WebKit on scheduled and release workflows until stable enough for every PR.
+- [ ] Validate `Dockerfile`, `render.yaml`, `vercel.json`, and public health endpoints automatically.
+- [ ] Prevent stale prebuilt binaries from being reused by E2E.
+- [ ] Fail on skipped required tests, swallowed exit codes, dirty generated artifacts, and undocumented protocol changes.
+- [ ] Add a release checklist with version, changelog, protocol compatibility, security claims, and rollback instructions.
+
+**Exit gate:** a green protected branch means the supported product matrix is genuinely releasable.
+
+### Phase 9 — Performance and UX Recovery (P2, only after correctness)
+
+- [ ] Measure QR-ready time, connection time, first-byte time, throughput, memory, and fallback delay for each supported path.
+- [ ] Remove unnecessary preflights and duplicate authentication headers without weakening security.
+- [ ] Tune ICE publishing and fallback deadlines using measured results, not fixed delays or intuition.
+- [ ] Verify backpressure keeps memory bounded on slow networks and multi-gigabyte files.
+- [ ] Make UI states explain the actual path: connecting, direct, relay, resuming, retrying, cancelled, or failed.
+- [ ] Ensure QR display never waits on optional relay or ICE work longer than the documented budget.
+
+**Exit gate:** performance targets are documented, reproducible, and regression-tested without weakening integrity.
+
+### Phase 10 — Documentation and Claim Audit (P2)
+
+- [ ] Make README security and encryption claims match verified behavior exactly.
+- [ ] Document supported browsers, transports, resume limitations, storage behavior, and deployment requirements.
+- [ ] Document operator limits and abuse protections for public relays.
+- [ ] Document troubleshooting using observable symptoms and exact checks.
+- [ ] Remove stale screenshots, duplicated setup paths, and claims not backed by tests.
+
+**Exit gate:** a new contributor or user can predict BeamShare behavior without reading implementation code.
+
+## 6. Suggested Multi-Day Execution Order
+
+This is an order, not a promise that each group fits exactly into one day.
+
+- [ ] **Day 1:** Phase 0 repository repair; commit/push known-good work; establish freeze and capability matrix.
+- [ ] **Day 2:** Protocol document and conformance tests; resolve encryption, offsets, resume, and legacy-link rules.
+- [ ] **Day 3:** Relay sender authentication, session/resource bounds, and reverse relay encryption decision.
+- [ ] **Day 4:** Data-integrity and lifecycle fixes; cancellation, reverse WebRTC sequencing, live-stream correctness, stress tests.
+- [ ] **Day 5:** Deduplication of production paths and browser/CLI module boundaries without behavior changes.
+- [ ] **Day 6:** Complete browser/failure-path E2E matrix and strengthen CI/release gates.
+- [ ] **Day 7:** Performance measurement, UX clarity, documentation audit, and recovery exit review.
+
+## 7. Recovery Exit Gate
+
+Do not end the freeze until all are true:
+
+- [ ] Repository is clean, writable, committed, pushed, and protected.
+- [ ] All P0 and P1 items above are complete or an unsupported feature is disabled.
+- [ ] Protocol and capability matrix match production behavior.
+- [ ] Relay control plane is authenticated and resource-bounded.
+- [ ] Supported transfers pass exact hash verification, including resume and fallback.
+- [ ] Full Go race suite, JS tests, TypeScript, and required Playwright projects pass from a clean checkout.
+- [ ] No production path depends on an untested duplicate implementation.
+- [ ] README and security claims match verified behavior.
+- [ ] `PROJECT_HANDOFF.md` contains no unknown ownership, uncommitted, or unpushed recovery work.
+
+## 8. Ambitious Alternatives — Parked Until Recovery Completes
+
+These may improve the project substantially, but implementing them during recovery would increase risk and delay stabilization.
+
+- [ ] **Protocol v2 manifest:** Replace scattered query flags with one signed/versioned transfer manifest and explicit capability negotiation.
+- [ ] **Frontend TypeScript rewrite:** Split the monolithic browser app into typed protocol, transport, crypto, storage, and UI state-machine modules.
+- [ ] **Formal state machines:** Generate or validate relay and browser state transitions from one state-machine definition.
+- [ ] **Content-addressed integrity:** Add streaming BLAKE3/SHA-256 manifests, per-chunk verification, and safe deduplication.
+- [ ] **WebTransport/QUIC path:** Evaluate only after WebRTC/HTTP behavior is stable and measured.
+- [ ] **Separate control and data services:** Isolate signaling/session coordination from relay byte transport for independent scaling and security.
+- [ ] **Production relay fleet:** Regional relays, authenticated quotas, observability, health-based selection, and abuse management.
+- [ ] **Rust/WASM shared framing core:** One crypto/frame parser shared by browser and native code; high potential but substantial build and maintenance cost.
+
+When choosing one later, first create an architecture decision record explaining what existing complexity it removes. Do not add an ambitious alternative if it merely creates another parallel path.
+
+## 9. Change Log
+
+- [x] **2026-12-09:** Created the recovery plan from the post-PR regression audit, Jules backlog, browser/relay findings, and current Git blocker. No product behavior changed in this documentation step.
+- [x] **2026-12-09:** User repaired `.git` ownership. Verified ownership, a clean unstaged tree, staged diff integrity, and that `origin/main` had not advanced beyond `39a75037` before committing.

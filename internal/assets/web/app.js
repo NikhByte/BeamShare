@@ -4898,8 +4898,9 @@ async function streamFileToHTTP(backend) {
       }
     };
 
-    // Prefer streaming fetch with ReadableStream (constant memory for 1.1 GB+ files)
-    if (typeof ReadableStream !== 'undefined' && typeof fetch === 'function') {
+    // ReadableStream support alone does not imply streamed request-body support
+    // (notably in Safari and older Firefox/Chromium releases).
+    if (supportsStreamingRequestBodies() && typeof fetch === 'function') {
       let offset = 0;
       const stream = new ReadableStream({
         async pull(controller) {
@@ -4932,14 +4933,21 @@ async function streamFileToHTTP(backend) {
         }
       });
 
-      const res = await fetch(`${backend}/relay/data?session=${senderSessionID}`, {
-        method: 'POST',
-        body: stream,
-        duplex: 'half'
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      document.getElementById('send-status-label').textContent = "Transfer Complete!";
-      return;
+      try {
+        const res = await fetch(`${backend}/relay/data?session=${senderSessionID}`, {
+          method: 'POST',
+          body: stream,
+          duplex: 'half'
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        document.getElementById('send-status-label').textContent = "Transfer Complete!";
+        return;
+      } catch (err) {
+        if (!(err instanceof TypeError)) throw err;
+        console.warn('Streaming request bodies unavailable; using XHR fallback', err);
+        uploadedBytes = 0;
+        updateUploadUI(0, totalSize);
+      }
     }
 
     // Fallback for browsers without ReadableStream request body support
@@ -4988,6 +4996,24 @@ async function streamFileToHTTP(backend) {
 
   } catch (err) {
     showError(`HTTP upload failed: ${err.message}`);
+  }
+}
+
+function supportsStreamingRequestBodies() {
+  if (typeof ReadableStream === 'undefined' || typeof Request === 'undefined') return false;
+  try {
+    let duplexAccessed = false;
+    const request = new Request((typeof window !== 'undefined' && window.location) ? window.location.href : 'http://localhost/', {
+      method: 'POST',
+      body: new ReadableStream(),
+      get duplex() {
+        duplexAccessed = true;
+        return 'half';
+      }
+    });
+    return duplexAccessed && !request.headers.has('Content-Type');
+  } catch (_) {
+    return false;
   }
 }
 
@@ -5588,6 +5614,7 @@ if (typeof module !== 'undefined' && module.exports) {
     parseDecryptionKeyFromHash,
     getTransportEncryptionMode,
     shouldDecryptTransport,
+    supportsStreamingRequestBodies,
     parseSessionInput,
     getIceServers,
     renderClientQRCode

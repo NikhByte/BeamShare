@@ -1449,6 +1449,31 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(app.shouldDecryptTransport('http'), true);
   });
 
+  test('streaming upload capability probe requires duplex request-body support', () => {
+    const originalRequest = global.Request;
+    const originalReadableStream = global.ReadableStream;
+    try {
+      global.ReadableStream = class {};
+      global.Request = class {
+        constructor(_url, options) {
+          this.headers = { has: () => false };
+          void options.duplex;
+        }
+      };
+      assert.equal(app.supportsStreamingRequestBodies(), true);
+
+      global.Request = class {
+        constructor() {
+          this.headers = { has: () => false };
+        }
+      };
+      assert.equal(app.supportsStreamingRequestBodies(), false);
+    } finally {
+      global.Request = originalRequest;
+      global.ReadableStream = originalReadableStream;
+    }
+  });
+
   test('showDone preserves session authentication parameters in the post-upload share QR URL', () => {
     window.history.replaceState({}, '', '/?token=secret-token-123');
     app.showDone('uploaded.txt', 1024, 'HTTP Upload');

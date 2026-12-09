@@ -560,8 +560,6 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-
-
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.downloads++
@@ -803,8 +801,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 		if part.FormName() == "file" {
 			cleanBase := SanitizeFilename(part.FileName(), "upload.bin")
-			outName := "received_" + cleanBase
-			outFile, err := os.OpenFile(outName, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+			outFile, outName, err := CreateReceivedFile(cleanBase, "upload.bin")
 			if err != nil {
 				part.Close()
 				http.Error(w, "create file error: "+err.Error(), http.StatusInternalServerError)
@@ -823,6 +820,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 					if errWrite != nil {
 						outFile.Close()
 						part.Close()
+						_ = os.Remove(outName)
 						http.Error(w, "write file error: "+errWrite.Error(), http.StatusInternalServerError)
 						return
 					}
@@ -867,8 +865,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 				elapsed.Seconds(),
 				formatBytes(int64(speed)),
 			)
-
-			s.UpdateSharedFile(outName, cleanBase, totalReceived)
+			s.AdoptUploadedFileIfIdle(outName, cleanBase, totalReceived)
 
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "filename": outName})
@@ -908,6 +905,22 @@ func (s *Server) UpdateSharedFile(filePath string, fileName string, fileSize int
 		close(ch)
 	}
 	s.liveClients = nil
+}
+
+// AdoptUploadedFileIfIdle preserves the receive-only workflow without letting
+// a reverse upload replace an active file share or live stream.
+func (s *Server) AdoptUploadedFileIfIdle(filePath string, fileName string, fileSize int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.filePath != "" || len(s.liveClients) != 0 || s.downloads != 0 || (s.liveBuf != nil && len(s.liveBuf.Bytes()) != 0) {
+		return false
+	}
+	s.filePath = filePath
+	s.fileName = fileName
+	s.fileSize = fileSize
+	s.isLivePipe = false
+	s.liveFinished = true
+	return true
 }
 
 func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {

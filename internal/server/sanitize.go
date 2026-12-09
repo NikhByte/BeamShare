@@ -1,7 +1,11 @@
 package server
 
 import (
+	"errors"
+	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -32,4 +36,27 @@ func SanitizeFilename(name string, fallback ...string) string {
 	}
 
 	return clean
+}
+
+// CreateReceivedFile atomically creates a private, non-clobbering destination
+// for an incoming upload. Concurrent uploads with the same name receive a
+// numeric suffix instead of overwriting one another.
+func CreateReceivedFile(name string, fallback ...string) (*os.File, string, error) {
+	cleanBase := SanitizeFilename(name, fallback...)
+	ext := filepath.Ext(cleanBase)
+	stem := strings.TrimSuffix(cleanBase, ext)
+	for i := 0; i < 10_000; i++ {
+		candidate := "received_" + cleanBase
+		if i > 0 {
+			candidate = fmt.Sprintf("received_%s_%d%s", stem, i, ext)
+		}
+		file, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err == nil {
+			return file, candidate, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", fmt.Errorf("too many existing uploads named %q", cleanBase)
 }

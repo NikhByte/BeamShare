@@ -4,62 +4,96 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Post-PR regression audit, reliability hardening, and local verification (fixes committed locally on `main`; push to `origin/main` pending authorization).
+- **Current Phase:** Post-PR regression audit & continuous hardening (`main` is 1 commit ahead of `origin/main` at `f8c15afd`; working through remaining P1/P2 audit and Jules backlog items).
+- **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
 
-- **QR Display & Share Speedup (pushed to `origin/main`, commit `7b8c684` in prior session, now behind `39a75037`):** Replaced the unconditional 2-second WebRTC offer delay with candidate-aware signaling + incremental ICE candidate publishing, embedded `qrious.min.js` properly in `internal/assets/assets.go`, and fixed `showDone()` post-upload QR visibility in `internal/assets/web/app.js`.
+- **QR Display & Share Speedup (pushed to `origin/main`, commit `7b8c6842`, prior to `39a75037`):** Replaced the unconditional 2-second WebRTC offer delay with candidate-aware signaling + incremental ICE candidate publishing, embedded `qrious.min.js` in `internal/assets/assets.go`, and fixed `showDone()` post-upload QR visibility in `internal/assets/web/app.js`.
 - **Relay Teardown & Encrypted Range Resume (`internal/relay/server.go`, `internal/relay/relay_test.go`, `cmd/beam/main.go`):**
-  - Prevented session-expiry deadlocks during active multipart uploads/pulls by broadcasting `bufCond` under `stopped = true`, triggering asynchronous `origBody.Close()` in `abortRequestRead`, and removing `defer part.Close()` inside Goroutine A (which risked draining a stalled body on abort).
-  - Added `relay_encrypted` session metadata from `beam send` and skipped plaintext `Content-Length` / `io.LimitReader` truncation in `handleDownload` when `relayEncrypted` is true, preventing mid-frame truncation on AES-GCM resumed relay downloads (`TestEncryptedRelayResumeUsesPlaintextOffsetWithoutTruncatingFrames`).
+  - Prevented session-expiry deadlocks during active multipart uploads/pulls by broadcasting `bufCond` under `stopped = true`, calling asynchronous `origBody.Close()` in `abortRequestRead`, and removing `defer part.Close()` inside Goroutine A.
+  - Added `relay_encrypted` session metadata from `beam send` and skipped plaintext `Content-Length` / `io.LimitReader` truncation in `handleDownload` when `relayEncrypted` is true (`TestEncryptedRelayResumeUsesPlaintextOffsetWithoutTruncatingFrames`).
 - **Transport-Scoped Encryption & Streaming Safety (`cmd/beam/main.go`, `internal/assets/web/app.js`, `internal/assets/web/app.test.js`):**
   - Switched `runSend` P2P streaming from `streamFileP2P` to `streamFile` (which checks `ReadyState()` and enforces a 5-second flush timeout) and removed unused `streamSender` / `p2p` import in `cmd/beam/main.go`.
   - Added `getTransportEncryptionMode()` and `shouldDecryptTransport()` with explicit `enc=relay` (CLI relay HTTP only; plaintext CLI WebRTC & LAN HTTP), `enc=all` (Web Sender: encrypts both WebRTC and HTTP relay fallback), `enc=webrtc`, and `legacy` modes.
   - Bounded AES-GCM frame length validation to `[28, 1024*1024]` across `WebRTCStreamDecrypter`, `startHTTPDownload()`, and `startWebRTC()`.
   - Removed the full-file `await file.arrayBuffer()` RAM copy on OPFS completion (`triggerSave(file, currentFile.name)`).
-  - Consolidated OPFS resume handling via `openOPFSTarget()` and `removeOPFSTempFile()`, storing `opfsFileName` in `beam_resume` and resetting `initialOffset` if no valid partial prefix exists (preventing zero-padded/corrupted resumes), plus `keepExistingData` + `seek(initialOffset)` for `showSaveFilePicker` in `startHTTPDownload()`.
+  - Consolidated OPFS resume handling via `openOPFSTarget()` and `removeOPFSTempFile()`, storing `opfsFileName` in `beam_resume` and resetting `initialOffset` if no valid partial prefix exists, plus `keepExistingData` + `seek(initialOffset)` for `showSaveFilePicker` in `startHTTPDownload()`.
   - Updated `showDone()` to preserve session auth query parameters (`token`, `t`, `s`, `local`, `backend`) in the post-upload share QR URL.
 - **E2E Harness & Matrix Coverage (`e2e/harness/cli-runner.ts`, `e2e/tests/transfer-matrix.spec.ts`, `e2e/tests/client-qr.spec.ts`):**
   - Updated `ensureBinariesExist()` to rebuild `bin/beam` and `bin/relay` once per test-runner run instead of testing stale binaries.
-  - Added `BEAM_PRINT_QR_URL=1` support in `cmd/beam/main.go` and `(qr url)` parsing in `startBeamSender` so E2E WebRTC tests (`Mode 1` and `Mode 1b`) exercise the real QR URL (`enc=relay`, `sdp=...`, `#k=...`).
+  - Added `BEAM_PRINT_QR_URL=1` support in `cmd/beam/main.go` and `(qr url)` parsing in `startBeamSender` so `Mode 1` and `Mode 1b` exercise the real QR URL (`enc=relay`, `sdp=...`, `#k=...`).
   - Added `Mode 1b` (relay-enabled QR plaintext direct WebRTC) and `Mode 2b` (relay share link plaintext LAN HTTP preference) in `e2e/tests/transfer-matrix.spec.ts`; removed unused `jsqr` import from `e2e/tests/client-qr.spec.ts`.
-  - Changed E2E screenshots to use Playwright `testInfo.outputPath()`, avoiding collisions with unwritable stale files under `/tmp`.
+  - Updated E2E screenshots (`client-qr.spec.ts`, `transfer-matrix.spec.ts`) to write under Playwright `testInfo.outputPath()` instead of `/tmp/...` to avoid permission collisions with stale `/tmp` artifacts.
+- **Last Agent Stop Point (`irfan` session, `2026-12-09 01:29–01:32 IST`):**
+  - Rebuilt `bin/beam` & `bin/relay`, verified `npx tsc --noEmit` and `npx playwright test --config=.playwright.local.config.ts --output=/tmp/beamshare-playwright-results-3` (7/7 Chromium tests passed), and committed all changes locally on `main` as `f8c15afd` (`Harden BeamShare transfers and local E2E coverage`, 11 files, `+481 / -102`).
+  - **Where it stopped:** Did not push `f8c15afd` to `origin/main`; amended commit so `HEAD` changed from `69fb4ea6` to `f8c15afd` (leaving the old hash in `PROJECT_HANDOFF.md` until fixed here); left `bin/beam`, `bin/relay`, and `.git/{config,index,refs/heads/main,objects/*}` objects from that commit owned by `irfan:irfan`; did not yet start the remaining P1/P2 audit items or Jules active insights.
+- **Continuation P1 Hardening (working tree after `f8c15afd`, 2026-12-09):**
+  - Added atomic, non-clobbering reverse-upload destinations so HTTP, relay, and WebRTC uploads cannot overwrite existing `received_*` files. Reverse uploads preserve an active share; only an idle receive-only HTTP server adopts the uploaded file.
+  - Limited `/api/signal/answer` bodies to 1 MiB with HTTP 413 handling.
+  - Added a real streamed-request capability probe and TypeError-only XHR fallback for browsers that expose `ReadableStream` but reject streamed fetch request bodies.
+  - Added `.playwright.local.config.ts` to `.gitignore` and regression tests for each change.
+- **Project Drag Assessment (2026-12-09):** Reviewed the current handoff and repository state. The dominant delivery bottlenecks are uncontrolled autonomous PR intake, excessive transport/state duplication, protocol semantics encoded in URL flags rather than one shared contract, missing cross-browser/failure-path E2E gates, unresolved relay security/lifecycle debt, oversized entry-point files, Git/workspace ownership drift, and an active backlog that exceeds the team’s demonstrated review capacity.
+- **Recovery System (2026-12-09):** Added `RECOVERY_PLAN.md` with ordered P0–P2 phases, phase exit gates, a recursive fix loop, Codex/Antigravity switching protocol, a seven-day execution sequence, final recovery criteria, and a separate parking lot for ambitious alternatives. Updated agent instructions so every run reads and maintains both handoff documents.
 - **Key Decisions Made:**
   - Keep CLI WebRTC and LAN HTTP plaintext while encrypting remote relay HTTP (`enc=relay`), and encrypt both WebRTC + relay HTTP fallback for Web Sender (`enc=all`), preserving compatibility with `#k=`-only `legacy` links.
   - Use `.playwright.local.config.ts` pointing to `/usr/bin/google-chrome` for local Chromium E2E runs without breaking `playwright.config.ts` for CI.
 
 ## 3. Current State & Blockers
 
-- **Working:**
+- **Working (verified as of commit `f8c15afd`):**
   - `go vet ./...`
-  - `npm test` (74/74 JS unit tests passing across 5 suites)
-  - `go test -race -count=1 ./...` (all 11 testable Go packages passing uncached; `cmd/relay` has no test files)
-  - `npx tsc --noEmit`
-  - `npx playwright test --config=.playwright.local.config.ts --output=/tmp/beamshare-playwright-results-3` (7/7 Chromium E2E scenarios passed)
-- **Local verification note (2026-12-09):** The initial local Playwright run was blocked in 3 scenarios by unwritable stale `/tmp` screenshots. The tests now write screenshots under Playwright's per-test output path; the clean rerun passed all 7 scenarios. `npx tsc --noEmit` also passed after the change.
+  - `npm test` — 74/74 JS unit tests passing across 5 suites
+  - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
+  - `npx tsc --noEmit` — clean
+  - `npx playwright test --config=.playwright.local.config.ts --output=/tmp/beamshare-playwright-results-3` — 7/7 Chromium E2E scenarios passing (Client QR, Mode 1, Mode 1b, Mode 2, Mode 2b, Mode 3, Mode 4)
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
+  - Continuation working tree: `npm test` — 75/75; `npx tsc --noEmit` — clean; `go test -race -count=1 ./...` — all packages pass; local Chromium Playwright matrix — 7/7 pass.
 - **Broken / In-Progress:**
-  - Verified changes are committed locally as `69fb4ea6` (`Harden BeamShare transfers and local E2E coverage`); only the intentionally untracked `.playwright.local.config.ts` remains. Push to `origin/main` is pending explicit authorization.
-  - No dedicated Playwright E2E test yet for Web Sender HTTP relay fallback (`enc=all` + `streamFileToHTTP` + `startHTTPDownload`) or live stdin pipe mode in Chromium.
+  - Local `main` (`f8c15afd`) is 1+ commit ahead of `origin/main`; pushing to GitHub is pending user confirmation.
+  - Continuation changes are verified and staged for commit; `.git` ownership is now repaired and `origin/main` was fetched without divergence.
+  - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
-  - **File permissions / Git filemode:** `sudo chmod -R 777 /home/nikhil/BeamShare` was run locally, marking every tracked file's executable mode as changed in `git status`. Use `git -c core.filemode=false status` / `git -c core.filemode=false diff` (or decide whether to restore modes / set `git config core.filemode false`) before staging/committing so mode-only changes are not committed across the repo.
-  - **Playwright local browsers:** `playwright.config.ts` expects Playwright-managed Chromium/Firefox/WebKit (`npx playwright install`); locally use `--config=.playwright.local.config.ts` (uses `/usr/bin/google-chrome`) and keep `.playwright.local.config.ts` untracked or gitignored.
+  - **File permissions:** Cross-user `.git` ownership is repaired. Continue checking staged diffs for accidental file-mode changes because an earlier recursive `chmod 777` affected the workspace.
+  - **Playwright local browsers:** `playwright.config.ts` expects Playwright-managed browsers (`npx playwright install`); locally use `--config=.playwright.local.config.ts` (uses `/usr/bin/google-chrome`) and keep `.playwright.local.config.ts` untracked or gitignored.
   - **Jules v2 rule:** Always use `/home/nikhil/.local/bin/jules` (workspace ID `8fdf6848-6cd4-4aa1-9182-58024e5d82e4`), never legacy Jules v1 alpha `create_session` MCP tools.
-  - **Duplicate legacy helper:** `streamFileP2P` in `cmd/beam/main.go` is still referenced by older unit tests in `cmd/beam/main_test.go`; production `runSend` uses `streamFile`.
+  - **Agent engagement loop:** On every run, pick the highest-priority unchecked `[ ]` items in Section 4, verify each fix with tests, mark `[x]` with commit hash/notes, and append any newly found bugs or `/home/nikhil/.local/bin/jules insights list` items so the backlog never goes stale.
 
-## 4. Next Steps (Immediate TODOs)
+## 4. Next Steps (Continuous Engagement Checklist)
 
-1. Push local commit `69fb4ea6` to `origin/main` after explicit authorization.
-2. Add an E2E test (or integration test) covering Web Sender -> HTTP relay fallback (`enc=all` end-to-end encryption through `streamFileToHTTP` -> `startHTTPDownload`) and `beam receive <code>` against an encrypted relay session.
-3. Audit `internal/server/server.go` (`AuthMiddleware` vs `s.authMiddleware` double-wrapping and `Access-Control-Allow-Private-Network` behavior for cross-origin `--receiver` / public relay -> LAN HTTP requests) and unify `streamFileP2P` / `streamFile` tests in `cmd/beam/main_test.go`.
+`RECOVERY_PLAN.md` is now the canonical detailed checklist. This section remains the short current-work view and must agree with that plan.
+
+### Phase A — Git Hygiene & Push Readiness
+- [ ] **Finish repository recovery:** `[x]` `.git` ownership repaired, `[x]` staged diff checked with no unexplained mode-only changes, `[ ]` commit and push `f8c15afd` plus the staged recovery batch, then verify a clean synchronized checkout.
+- [x] **Ignore local Playwright config:** Added `/.playwright.local.config.ts` to `.gitignore`.
+
+### Phase B — P1 Security, Auth & Reliability Fixes (Active Jules P1 Insights + Audit)
+- [x] **Guard reverse uploads against hijacking/clobbering (`internal/server/server.go`, `cmd/beam/main.go`):** Atomic `O_EXCL` creation adds numeric suffixes on collisions; relay/WebRTC uploads preserve the active share, while HTTP adopts a file only for an idle receive-only server.
+- [ ] **Authenticate relay sender control routes & bound sessions (`internal/relay/server.go`, `internal/relay/client.go`):** `/relay/state`, `/relay/poll`, `/relay/data`, `/relay/pull` currently authorize only by `?session=<id>` with no sender secret, and `createSession()` has no max-session cap. Add a per-session sender secret/token (`X-Relay-Sender-Token` / `?sender_token=`) for sender-only endpoints, bound `s.sessions` capacity with LRU/expired eviction, and cap active connections/memory per session.
+- [ ] **Bound WebRTC signaling & reverse-upload memory (`internal/signaling/signaling.go`, `internal/assets/web/app.js`):** `[x]` `/api/signal/answer` now has a tested 1 MiB limit. `[ ]` Sanitize `reverseName`, remove unbounded `reverseChunks` buffering, and finish auditing encrypted buffer accumulation.
+- [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
+- [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage and verify reverse relay upload encryption/error handling.
+
+### Phase C — P2 Code Deduplication & Server Lifecycle Hardening
+- [ ] **Harden standalone relay server lifecycle (`cmd/relay/main.go`, `internal/relay/server.go`):** Replace bare `http.ListenAndServe` in `cmd/relay/main.go` with an `http.Server` with `ReadHeaderTimeout` / `IdleTimeout` and graceful `SIGINT`/`SIGTERM` shutdown calling `srv.Stop()`. In `internal/relay/server.go`, make `Stop()` + `startSweeperLocked()` restart-safe (don't reuse a closed `stopChan`) and refresh `sess.expiresAt` while an active transfer is streaming so long transfers aren't aborted by `sessionTTL`.
+- [ ] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Make `handleUploadFile()` in `app.js` delegate its WebRTC branch to `uploadFileP2P()` (respecting SCTP chunk size limits and `try/catch` error UI) instead of duplicating the chunk loop; unify `streamFileP2P` + `cmd/beam/main_test.go` onto `streamFile` (or `internal/p2p.StreamSender`) so only one battle-tested P2P file streamer exists.
+- [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
+
+### Phase D — Testing & CI/CD Hardening
+- [ ] **Add E2E test for Web Sender `enc=all` HTTP relay fallback:** Verify in Playwright Chromium that a Web Sender session falling back to `streamFileToHTTP` -> `startHTTPDownload` transfers encrypted chunks and saves an exact hash-matched file.
+- [ ] **Add integration tests for `cmd/relay` and `beam receive <code>`:** Test the standalone `relay` binary end-to-end (startup, `/relay/*` + `/api/*`, graceful shutdown) and test `beam receive <relay-url>` against an AES-GCM encrypted relay session.
+- [ ] **Add E2E stream cancellation, resume & multi-browser tests:** Add Playwright tests covering aborted/cancelled downloads (verifying Service Worker / OPFS cleanup and zero leaked goroutines) and verify `webkit` / `firefox` E2E compatibility when Playwright browsers are installed.
+- [ ] **Upgrade CI workflows (`.github/workflows/ci.yml`, `.github/workflows/e2e.yml`):** Enable `go test -race ./...` (on Linux/macOS), `go vet ./...`, `npx tsc --noEmit`, fail-fast exit code propagation, and automated validation of `Dockerfile` / `render.yaml` / `vercel.json`.
 
 ## 5. File Map (Important Files Only)
 
-- `PROJECT_HANDOFF.md` - Persistent handoff context checked first and updated on every agent run
+- `PROJECT_HANDOFF.md` - Persistent handoff context & continuous checklist checked first and updated on every agent run
+- `RECOVERY_PLAN.md` - Canonical ordered recovery checklist, recursive execution loop, agent-switch protocol, phase gates, and deferred alternatives
 - `GEMINI.md` / `AGENTS.md` - Workspace rules (Jules v2 directives + mandatory handoff read/update protocol)
 - `cmd/beam/main.go` - CLI entry point (`beam send`, live stdin pipe, `beam receive`, WebRTC/relay orchestration)
 - `cmd/relay/main.go` - Standalone relay server binary entry point
 - `internal/server/server.go` - Local HTTP server, session token auth, CORS, range download, upload, SSE live stream
+- `internal/server/sanitize.go` - Filename sanitization and atomic non-clobbering reverse-upload file creation
 - `internal/relay/server.go` - Relay session broker, long-poll control plane, upload/pull & data/download pipes
 - `internal/relay/client.go` - CLI relay client with exponential backoff polling and offset-resumable encrypted uploads
 - `internal/relay/crypto.go` - Bounded AES-256-GCM frame stream encryption/decryption (`MaxFrameSize = 1MB`)
@@ -69,4 +103,6 @@
 - `internal/assets/web/app.test.js` - Node/jsdom unit test suites for Gaze sender/receiver/backpressure/crypto
 - `e2e/harness/cli-runner.ts` - Playwright process harness building and driving `bin/beam` and `bin/relay`
 - `e2e/tests/transfer-matrix.spec.ts` - Full Chromium network matrix E2E suite (Modes 1, 1b, 2, 2b, 3, 4)
+- `.github/workflows/ci.yml` & `.github/workflows/e2e.yml` - GitHub Actions CI & Playwright E2E workflows
+- `Dockerfile` / `render.yaml` / `vercel.json` - Relay container & deployment configs
 - `.playwright.local.config.ts` - Machine-local Playwright Chromium config using `/usr/bin/google-chrome` (untracked)
