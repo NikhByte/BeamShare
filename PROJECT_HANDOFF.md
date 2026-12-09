@@ -37,7 +37,7 @@
 - **Recovery System (2026-12-09):** Added `RECOVERY_PLAN.md` with ordered P0–P2 phases, phase exit gates, a recursive fix loop, Codex/Antigravity switching protocol, a seven-day execution sequence, final recovery criteria, and a separate parking lot for ambitious alternatives. Updated agent instructions so every run reads and maintains both handoff documents.
 - **Repository Recovery Commit & Push (2026-12-09):** After the user repaired `.git` ownership, verified no foreign-owned Git metadata remained, confirmed `origin/main` had not advanced, committed the staged recovery batch as `e2496f63`, and pushed `39a75037..e2496f63` to `origin/main`.
 - **Protected Workflow & Capability Truth (2026-12-09):** Protected `main` with strict OS, Docker, and Playwright checks; admin enforcement; linear history; resolved conversations; and no force-push/deletion. Added recovery branch/worktree rules, feature freeze, and `docs/CAPABILITY_MATRIX.md`. Commit `ab339518` is pushed in [PR #275](https://github.com/NikhByte/BeamShare/pull/275). Latest CI evidence shows Chromium green but Firefox direct WebRTC modes failing (26/28 E2E tests pass).
-- **Firefox Direct-WebRTC Repair (2026-12-09):** CI trace analysis showed QR SDP minification removed the standards-required `a=sctp-port` attribute, causing Firefox to reject `setRemoteDescription` before ICE negotiation. Preserved the attribute and added a compression-boundary regression test. Focused Firefox Modes 1/1b pass 2/2 and the complete local Firefox suite passes 7/7.
+- **Firefox Direct-WebRTC Repair (2026-12-09):** CI trace analysis showed QR SDP minification removed the standards-required `a=sctp-port` attribute, causing Firefox to reject `setRemoteDescription` before ICE negotiation. Preserved the attribute and added a compression-boundary regression test. Focused Firefox Modes 1/1b pass 2/2 and the complete local Firefox suite passes 7/7. Fix commit `50454e23` is pushed in stacked [PR #276](https://github.com/NikhByte/BeamShare/pull/276).
 - **Key Decisions Made:**
   - Keep CLI WebRTC and LAN HTTP plaintext while encrypting remote relay HTTP (`enc=relay`), and encrypt both WebRTC + relay HTTP fallback for Web Sender (`enc=all`), preserving compatibility with `#k=`-only `legacy` links.
   - Use `.playwright.local.config.ts` pointing to `/usr/bin/google-chrome` for local Chromium E2E runs without breaking `playwright.config.ts` for CI.
@@ -117,12 +117,12 @@
 
 Active item: Phase 1 Firefox direct-WebRTC compatibility repair
 Status: verifying
-Branch and HEAD: `codex/recovery-phase1-firefox-webrtc` from `141ff058`, with the verified fix not yet committed
+Branch and HEAD: `codex/recovery-phase1-firefox-webrtc` at `50454e23`, pushed in stacked PR #276
 Files changed: `internal/signaling/signaling.go`, `internal/signaling/signaling_test.go`, `docs/CAPABILITY_MATRIX.md`, `RECOVERY_PLAN.md`, `PROJECT_HANDOFF.md`
 Invariant being protected: compressed optical-handshake SDP remains standards-valid across supported browsers
 Evidence/reproducer: CI trace from run `48289773791` reaches `step-offer`, then falls back before `step-answer`; minifier deleted `a=sctp-port`, which Firefox requires
 Tests already run and exact results: signaling race test passes; `npm test` 75/75; TypeScript clean; full Go race suite passes; focused Firefox WebRTC 2/2; complete Firefox suite 7/7
-Tests still required: pushed stacked PR and protected cross-browser CI
+Tests still required: PR #276 cross-browser CI, then PR #275 protected checks after folding in the fix
 Blocker, if any: none locally; protected CI confirmation pending
-Exact next command or edit: commit and push this branch, open a stacked PR against `codex/recovery-phase1-capability-matrix`, then verify the full protected matrix
+Exact next command or edit: verify PR #276 checks, merge it into `codex/recovery-phase1-capability-matrix`, then verify and merge PR #275 through the protected gate
 Do not touch: do not merge the active autonomous storage PR or add new transports/storage paths during the freeze
