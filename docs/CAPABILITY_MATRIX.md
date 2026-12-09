@@ -15,8 +15,8 @@ This document is intentionally conservative. A capability is not “verified” 
 
 | Sender | Receiver | Transport | Wire encryption | Fallback/resume | Browser evidence | Status | Main limitation |
 |---|---|---|---|---|---|---|---|
-| CLI `beam send` | Browser | Direct WebRTC | Plaintext CLI data channel | Offset resume requested by browser | Chromium local-loopback exact-hash E2E | **Verified** | External WAN/TURN and Firefox/WebKit behavior not independently isolated in current evidence. |
-| CLI with relay enabled | Browser | Direct WebRTC from relay QR | Plaintext CLI data channel; `enc=relay` prevents incorrect decrypt | Can fall back to LAN or relay | Chromium local-loopback exact-hash E2E | **Verified** | README still overstates WebRTC encryption. |
+| CLI `beam send` | Browser | Direct WebRTC | Plaintext CLI data channel | Offset resume requested by browser | Chromium and Firefox local-loopback exact-hash E2E | **Verified** | External WAN/TURN behavior is not independently isolated in current evidence. |
+| CLI with relay enabled | Browser | Direct WebRTC from relay QR | Plaintext CLI data channel; `enc=relay` prevents incorrect decrypt | Can fall back to LAN or relay | Chromium and Firefox local-loopback exact-hash E2E | **Verified** | README still overstates WebRTC encryption. |
 | CLI | Browser | Direct LAN HTTP | Plain HTTP | HTTP Range resume | Chromium local-loopback exact-hash E2E | **Verified** | LAN traffic is observable; PNA/custom-receiver behavior remains under audit. |
 | CLI with relay enabled | Browser | Preferred LAN HTTP from relay link | Plain HTTP | Falls back to encrypted relay | Chromium local-loopback exact-hash E2E | **Verified** | Public-origin-to-LAN PNA enforcement is not fully verified. |
 | CLI | Browser | Relay HTTP | AES-256-GCM framed payload | Plaintext offset control; encrypted resume regression covered | Chromium local relay exact-hash E2E plus Go encrypted-resume test | **Verified** | Public WAN stress, session-control authentication, and resource limits remain open. |
@@ -59,7 +59,7 @@ This document is intentionally conservative. A capability is not “verified” 
 |---|---|---|
 | Chromium on local system Chrome | Seven network-matrix scenarios passed with exact-hash checks where applicable | **Verified** |
 | Chromium in GitHub Actions | Required E2E workflow configured; latest protected-branch run must remain green | **Verified** when required check passes |
-| Firefox in GitHub Actions | Latest runs `48289700240` and `48289773791` fail both direct WebRTC scenarios after 45 seconds; 26/28 total tests pass | **Broken** for direct WebRTC; other paths need isolated evidence |
+| Firefox | Restoring the mandatory `a=sctp-port` SDP attribute fixes both direct WebRTC modes; the complete local Firefox suite passes 7/7 with exact-hash checks | **Verified locally**; protected CI confirmation pending |
 | WebKit/Mobile Safari in GitHub Actions | Included in Playwright configuration, but request-stream, download, and storage behavior need targeted tests | **Untested** per capability |
 | Real external WAN/TURN | README states local-loopback-only stress evidence | **Untested** |
 | Public receiver origin → private LAN | Code path exists | **Untested**; PNA/CORS audit required |
@@ -70,7 +70,7 @@ This document is intentionally conservative. A capability is not “verified” 
 - UI claims complete zero-cloud end-to-end encryption, while local HTTP is plaintext and reverse relay uploads are readable by the relay.
 - “Always gets through” fallback language is stronger than the verified browser/network matrix.
 - Cross-browser workflow success does not yet prove every storage, upload, resume, and cancellation path in each browser.
-- The latest GitHub cross-browser workflow is red: Firefox direct WebRTC and relay-enabled direct WebRTC never reach the done/download state. Chromium passes all seven scenarios.
+- Earlier GitHub runs `48289700240` and `48289773791` were red because QR SDP minification removed Firefox's mandatory `a=sctp-port` attribute. The corrected producer passes the complete local Firefox suite; protected CI confirmation is pending.
 
 These claims must be corrected or the implementations upgraded before the recovery freeze ends.
 
