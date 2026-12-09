@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 1 on `codex/recovery-phase1-webkit-webrtc-flake`, based on protected `main` at `5ca38c22`. Firefox compatibility and recovery controls are merged; the current item removes a receiver data-channel event race correlated with a WebKit CI flake.
+- **Current Phase:** Recovery Phase 1 on `codex/recovery-phase1-webkit-webrtc-flake`, based on protected `main` at `5ca38c22`. PR #277 removes the receiver data-channel event race and has a clean 28/28 protected browser run; only the final handoff-documentation rerun and merge remain.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -39,7 +39,7 @@
 - **Protected Workflow & Capability Truth (2026-12-09):** Protected `main` with strict OS, Docker, and Playwright checks; admin enforcement; linear history; resolved conversations; and no force-push/deletion. Added recovery branch/worktree rules, feature freeze, and `docs/CAPABILITY_MATRIX.md`. Commit `ab339518` is pushed in [PR #275](https://github.com/NikhByte/BeamShare/pull/275). Latest CI evidence shows Chromium green but Firefox direct WebRTC modes failing (26/28 E2E tests pass).
 - **Firefox Direct-WebRTC Repair (2026-12-09):** CI trace analysis showed QR SDP minification removed the standards-required `a=sctp-port` attribute, causing Firefox to reject `setRemoteDescription` before ICE negotiation. Preserved the attribute and added a compression-boundary regression test. Focused Firefox Modes 1/1b pass 2/2 and the complete local Firefox suite passes 7/7. Fix commit `50454e23` is pushed in stacked [PR #276](https://github.com/NikhByte/BeamShare/pull/276).
 - **Recovery Foundation Merged (2026-12-09):** PR #276 was folded into PR #275, all protected OS/Docker/browser checks passed, and PR #275 was squash-merged to `main` as `5ca38c22`. The cross-browser run passed with 27 direct passes and one WebKit Mode 1b retry; Firefox's formerly broken modes passed in protected CI.
-- **Early Data-Channel Capture (2026-12-09):** Found that `startWebRTC()` registered `ondatachannel` only after answer submission and candidate fetch, allowing a fast peer to emit the event before a handler existed. The receiver now captures the event immediately after peer-connection creation and starts its 30-second timeout only when signaling reaches the wait stage. A deterministic unit test covers the early event; WebKit Mode 1b passes 10/10 repeated local runs after the change (the unmodified baseline also passed 10/10 locally, so the CI flake was not deterministically reproduced). Commit `4c4057c8` is pushed in [PR #277](https://github.com/NikhByte/BeamShare/pull/277).
+- **Early Data-Channel Capture (2026-12-10):** Found that `startWebRTC()` registered `ondatachannel` only after answer submission and candidate fetch, allowing a fast peer to emit the event before a handler existed. The receiver now captures the event immediately after peer-connection creation and starts its 30-second timeout only when signaling reaches the wait stage. A deterministic unit test covers the early event; WebKit Mode 1b passes 10/10 repeated local runs after the change (the unmodified baseline also passed 10/10 locally, so the original CI flake was not deterministically reproduced). Commit `4c4057c8` is pushed in [PR #277](https://github.com/NikhByte/BeamShare/pull/277); protected run `48295800582` passes 28/28 with no retry.
 - **Key Decisions Made:**
   - Keep CLI WebRTC and LAN HTTP plaintext while encrypting remote relay HTTP (`enc=relay`), and encrypt both WebRTC + relay HTTP fallback for Web Sender (`enc=all`), preserving compatibility with `#k=`-only `legacy` links.
   - Use `.playwright.local.config.ts` pointing to `/usr/bin/google-chrome` for local Chromium E2E runs without breaking `playwright.config.ts` for CI.
@@ -55,7 +55,7 @@
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
   - Continuation working tree: `npm test` — 75/75; `npx tsc --noEmit` — clean; `go test -race -count=1 ./...` — all packages pass; local Chromium Playwright matrix — 7/7 pass.
 - **Broken / In-Progress:**
-  - Protected cross-browser run `48293315088` passed after the Firefox fix, but WebKit Mode 1b required one retry. A confirmed receiver event-order race is fixed on the active branch; protected CI confirmation is pending.
+  - PR #277 is open and mergeable. Its code head `5776a083` passed Linux, macOS, Windows, Docker, Vercel, and Playwright 28/28 without retry. This final documentation checkpoint will trigger one last required-check rerun before merge.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
@@ -120,12 +120,12 @@
 
 Active item: Phase 1 WebKit WebRTC flake and early data-channel event race
 Status: verifying
-Branch and HEAD: `codex/recovery-phase1-webkit-webrtc-flake` at `4c4057c8`, pushed in PR #277
+Branch and HEAD: `codex/recovery-phase1-webkit-webrtc-flake`; code fix `4c4057c8`, prior pushed checkpoint `5776a083`, plus the final handoff-only commit from this run
 Files changed: `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, `docs/CAPABILITY_MATRIX.md`, `RECOVERY_PLAN.md`, `PROJECT_HANDOFF.md`
 Invariant being protected: an incoming RTC data channel cannot be lost because it opens before answer/candidate HTTP work completes
 Evidence/reproducer: protected run `48293315088` passed only after retrying WebKit Mode 1b; code inspection confirms late `ondatachannel` registration. Local unmodified Mode 1b passed 10/10, so the intermittent CI failure was not deterministically reproduced.
-Tests already run and exact results: new deterministic early-event unit test passes; `npm test` 76/76; TypeScript clean; full Go race suite passes; post-fix WebKit Mode 1b 10/10 with retries disabled; full Firefox suite 7/7
-Tests still required: full protected PR matrix before merge
+Tests already run and exact results: new deterministic early-event unit test passes; `npm test` 76/76; TypeScript clean; full Go race suite passes; post-fix WebKit Mode 1b 10/10 with retries disabled; full Firefox suite 7/7; PR run `48295800582` passes Playwright 28/28 without retry; Linux/macOS/Windows/Docker/Vercel all green
+Tests still required: final required-check rerun caused by this handoff-only commit
 Blocker, if any: none
-Exact next command or edit: verify every PR #277 required check and inspect whether WebKit passes on its first attempt before merging
+Exact next command or edit: run `gh pr checks 277`; when every required check is green, squash-merge PR #277, update local `main`, then select the highest-priority unchecked Phase 1/P1 item after re-reading this file and Jules insights
 Do not touch: do not merge the active autonomous storage PR or add new transports/storage paths during the freeze
