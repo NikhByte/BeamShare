@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Post-PR regression audit & continuous hardening (`main` is 1 commit ahead of `origin/main` at `f8c15afd`; working through remaining P1/P2 audit and Jules backlog items).
+- **Current Phase:** Recovery Phase 0/1 transition. Verified hardening and the canonical recovery plan are pushed through `e2496f63`; next priority is protected branch/worktree discipline followed by the truthful capability matrix.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -35,6 +35,7 @@
   - Added `.playwright.local.config.ts` to `.gitignore` and regression tests for each change.
 - **Project Drag Assessment (2026-12-09):** Reviewed the current handoff and repository state. The dominant delivery bottlenecks are uncontrolled autonomous PR intake, excessive transport/state duplication, protocol semantics encoded in URL flags rather than one shared contract, missing cross-browser/failure-path E2E gates, unresolved relay security/lifecycle debt, oversized entry-point files, Git/workspace ownership drift, and an active backlog that exceeds the team’s demonstrated review capacity.
 - **Recovery System (2026-12-09):** Added `RECOVERY_PLAN.md` with ordered P0–P2 phases, phase exit gates, a recursive fix loop, Codex/Antigravity switching protocol, a seven-day execution sequence, final recovery criteria, and a separate parking lot for ambitious alternatives. Updated agent instructions so every run reads and maintains both handoff documents.
+- **Repository Recovery Commit & Push (2026-12-09):** After the user repaired `.git` ownership, verified no foreign-owned Git metadata remained, confirmed `origin/main` had not advanced, committed the staged recovery batch as `e2496f63`, and pushed `39a75037..e2496f63` to `origin/main`.
 - **Key Decisions Made:**
   - Keep CLI WebRTC and LAN HTTP plaintext while encrypting remote relay HTTP (`enc=relay`), and encrypt both WebRTC + relay HTTP fallback for Web Sender (`enc=all`), preserving compatibility with `#k=`-only `legacy` links.
   - Use `.playwright.local.config.ts` pointing to `/usr/bin/google-chrome` for local Chromium E2E runs without breaking `playwright.config.ts` for CI.
@@ -50,8 +51,7 @@
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
   - Continuation working tree: `npm test` — 75/75; `npx tsc --noEmit` — clean; `go test -race -count=1 ./...` — all packages pass; local Chromium Playwright matrix — 7/7 pass.
 - **Broken / In-Progress:**
-  - Local `main` (`f8c15afd`) is 1+ commit ahead of `origin/main`; pushing to GitHub is pending user confirmation.
-  - Continuation changes are verified and staged for commit; `.git` ownership is now repaired and `origin/main` was fetched without divergence.
+  - No known Git ownership or push blocker remains. Phase 0 still requires branch/worktree convention and branch protection before autonomous recovery work resumes.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
   - **File permissions:** Cross-user `.git` ownership is repaired. Continue checking staged diffs for accidental file-mode changes because an earlier recursive `chmod 777` affected the workspace.
@@ -64,7 +64,7 @@
 `RECOVERY_PLAN.md` is now the canonical detailed checklist. This section remains the short current-work view and must agree with that plan.
 
 ### Phase A — Git Hygiene & Push Readiness
-- [ ] **Finish repository recovery:** `[x]` `.git` ownership repaired, `[x]` staged diff checked with no unexplained mode-only changes, `[ ]` commit and push `f8c15afd` plus the staged recovery batch, then verify a clean synchronized checkout.
+- [ ] **Finish repository recovery:** `[x]` ownership repaired, `[x]` diff checked, `[x]` committed as `e2496f63`, `[x]` pushed through `e2496f63`, `[ ]` establish recovery branch/worktree convention and branch protection, then verify a clean synchronized checkout.
 - [x] **Ignore local Playwright config:** Added `/.playwright.local.config.ts` to `.gitignore`.
 
 ### Phase B — P1 Security, Auth & Reliability Fixes (Active Jules P1 Insights + Audit)

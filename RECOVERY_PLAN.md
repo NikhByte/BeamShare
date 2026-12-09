@@ -78,8 +78,8 @@ Rules:
 - [x] Fix `.git` ownership so the normal project user can create objects, commits, branches, and refs. Verified 2026-12-09: no `.git` entries remain owned by another user.
 - [x] Remove accidental `chmod 777`/file-mode drift without losing content changes. Verified 2026-12-09: staged diff contains no unexplained mode-only changes.
 - [x] Verify staged and unstaged changes line by line; preserve the already verified continuation fixes. Verified 2026-12-09: unstaged tree clean, staged diff passes `git diff --cached --check`.
-- [ ] Commit the staged recovery batch with a clear message.
-- [ ] Push the known-good commits only after confirming the remote has not advanced unexpectedly.
+- [x] Commit the staged recovery batch with a clear message. Committed as `e2496f63` after the previously verified `f8c15afd` batch.
+- [x] Push the known-good commits only after confirming the remote has not advanced unexpectedly. Pushed `39a75037..e2496f63` to `origin/main` on 2026-12-09.
 - [ ] Create a recovery branch/worktree convention: `codex/recovery-*` or `antigravity/recovery-*`; stop direct multi-agent edits on `main`.
 - [ ] Add branch protection or a documented equivalent: required CI, no force-push, reviewed PRs, and no autonomous merge bypass.
 
@@ -259,3 +259,4 @@ When choosing one later, first create an architecture decision record explaining
 
 - [x] **2026-12-09:** Created the recovery plan from the post-PR regression audit, Jules backlog, browser/relay findings, and current Git blocker. No product behavior changed in this documentation step.
 - [x] **2026-12-09:** User repaired `.git` ownership. Verified ownership, a clean unstaged tree, staged diff integrity, and that `origin/main` had not advanced beyond `39a75037` before committing.
+- [x] **2026-12-09:** Committed the verified continuation and recovery documentation as `e2496f63`, then pushed both local recovery commits through `e2496f63` to `origin/main`.
