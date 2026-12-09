@@ -201,6 +201,16 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.equal(decompressed, originalSDP);
   });
 
+  test('WebRTC receiver captures a data channel that opens before signaling completes', async () => {
+    const peerConnection = {};
+    const capture = app.captureIncomingDataChannel(peerConnection);
+    const earlyChannel = { label: 'beam-file', readyState: 'open' };
+
+    peerConnection.ondatachannel({ channel: earlyChannel });
+
+    assert.equal(await capture.wait(10), earlyChannel);
+  });
+
   test('UI State Transitions', () => {
     app.setState('loading');
     assert.equal(document.getElementById('state-loading').classList.contains('hidden'), false);
