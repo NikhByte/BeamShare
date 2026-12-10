@@ -3383,24 +3383,16 @@ async function startWebRTC() {
   await pc.setLocalDescription(answer);
 
   setWebRTCSub('Gathering network candidates…');
-  // Wait for ICE gathering.
-  await new Promise((resolve) => {
-    if (pc.iceGatheringState === 'complete') { resolve(); return; }
-    pc.addEventListener('icegatheringstatechange', () => {
-      if (pc.iceGatheringState === 'complete') resolve();
-    });
-    
-    // Default to 10 seconds (10000 ms) unless overridden by the sender's offer payload/query param
-    let waitTime = 10000;
-    const urlTimeout = params.get('timeout');
-    if (urlTimeout) {
-      waitTime = parseInt(urlTimeout, 10);
-    } else if (offer.timeout) {
-      waitTime = offer.timeout;
-    }
-    if (waitTime > 60000) waitTime = 60000;
-    setTimeout(resolve, waitTime);
-  });
+  // Do not block the answer on the sender's full discovery timeout. A first
+  // candidate is enough to start negotiation on normal LAN/mobile paths, and
+  // the existing HTTP fallback remains available if a late NAT/TURN candidate
+  // is needed. Full receiver-side trickle ICE can be added later without
+  // making the common path wait ten seconds.
+  const configuredTimeout = Number.parseInt(params.get('timeout') || offer.timeout, 10);
+  const maxInitialICEWait = Number.isFinite(configuredTimeout) && configuredTimeout > 0
+    ? Math.min(configuredTimeout, 1500)
+    : 1500;
+  await waitForInitialICECandidate(pc, [], maxInitialICEWait);
 
   // 4. POST answer to sender.
   setWebRTCSub('Sending answer to sender…');
@@ -5558,8 +5550,10 @@ function generateQRCodeDataURL(text) {
 }
 
 function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750) {
+  const localSDP = peerConnection?.localDescription?.sdp || '';
+  const hasCandidateInLocalSDP = /(?:^|\r?\n)a=candidate:/.test(localSDP);
   if (!peerConnection || peerConnection.iceGatheringState === undefined ||
-      peerConnection.iceGatheringState === 'complete' || candidates.length > 0) {
+      peerConnection.iceGatheringState === 'complete' || candidates.length > 0 || hasCandidateInLocalSDP) {
     return Promise.resolve();
   }
 
