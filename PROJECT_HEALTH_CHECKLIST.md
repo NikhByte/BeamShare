@@ -40,6 +40,12 @@ deterministic coverage and do not add a transport or fallback path. No existing
 transfer path has been commented out because no reproducible core-transfer
 regression has been demonstrated in this audit.
 
+The reverse-upload audit found a real browser race: chunks and `UPLOAD_EOF`
+could overtake a delayed save-picker promise, while the no-picker fallback had
+no memory ceiling. The fix serializes that path, sanitizes the filename, and
+fails visibly above a 64 MiB in-memory limit; the relay's existing single-slot
+replacement semantics remain unchanged.
+
 ## New Finding: WebRTC Opening Delay
 
 The normal CLI QR includes `timeout=10000`. The receiver uses that value as the
@@ -68,6 +74,8 @@ transfers less reliable.
 - 2026-12-11: Added a configurable relay session cap with expired-first cleanup, oldest-idle eviction, and busy-session protection. Focused normal and race relay tests pass; per-session connection/pipe/buffer quotas remain open.
 - 2026-12-11: Added a conservative per-session long-poll cap. Excess polls return 429 with a retry hint, cancellation releases capacity, and relay/race tests pass; data/pull byte quotas remain open.
 - 2026-12-11: Audited relay data/pull resource ownership: pending downloads are single-slot, each direction has one pipe pair, request bodies stream, and state/frame inputs are bounded. Avoided adding a risky concurrent-stream quota that would disrupt existing replacement semantics; reverse-upload hardening is next.
+- 2026-12-11: Reverse WebRTC upload hardening passed `npm test` 81/81. Metadata, chunks, and EOF now serialize behind one queue; browser filenames are sanitized; declared sizes are checked; and the no-picker fallback rejects files above 64 MiB before buffering. Focused tests cover delayed picker ordering, filename sanitization, and the visible memory-limit failure.
+- 2026-12-11: Reverse-upload full local gate passed: `go vet ./...`, `go test -race -count=1 ./...`, both Go builds, `npm test` 81/81, `npx tsc --noEmit`, and local Chromium Playwright 8/8.
 
 ## Commands for Manual Verification
 

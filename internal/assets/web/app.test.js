@@ -2030,6 +2030,65 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(document.getElementById('state-error').classList.contains('hidden'), true, 'showError must be skipped when senderAborted is true');
     assert.equal(document.getElementById('state-send-home').classList.contains('hidden'), false, 'UI should remain on send-home after stopSenderSharing');
   });
+
+  test('reverse WebRTC upload serializes picker, chunks, and EOF and sanitizes the filename', async () => {
+    let releasePicker;
+    const pickerReady = new Promise((resolve) => { releasePicker = resolve; });
+    const writes = [];
+    let closed = false;
+    window.showSaveFilePicker = async (options) => {
+      assert.equal(options.suggestedName, 'safe_name.bin');
+      await pickerReady;
+      return {
+        createWritable: async () => ({
+          write: async (chunk) => writes.push(...chunk),
+          close: async () => { closed = true; }
+        })
+      };
+    };
+
+    let channelClosed = false;
+    const dc = {
+      readyState: 'open',
+      close() { channelClosed = true; }
+    };
+    app.setupSenderDataChannel(dc);
+
+    const metaPromise = dc.onmessage({ data: 'UPLOAD_META:../safe:name.bin:3' });
+    const chunkPromise = dc.onmessage({ data: new Uint8Array([1, 2, 3]).buffer });
+    const eofPromise = dc.onmessage({ data: 'UPLOAD_EOF' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, [], 'Chunks must wait for the save picker before writing');
+
+    releasePicker();
+    await Promise.all([metaPromise, chunkPromise, eofPromise]);
+
+    assert.deepEqual(writes, [1, 2, 3]);
+    assert.equal(closed, true, 'EOF must close the writable stream after the queued chunk');
+    assert.equal(channelClosed, false);
+    assert.equal(document.getElementById('send-status-label').textContent, 'Reverse Transfer Complete!');
+  });
+
+  test('reverse WebRTC upload rejects oversized no-picker transfers before buffering', async () => {
+    window.showSaveFilePicker = undefined;
+    let channelClosed = false;
+    const dc = {
+      readyState: 'open',
+      close() { channelClosed = true; }
+    };
+    app.setupSenderDataChannel(dc);
+
+    await dc.onmessage({ data: 'UPLOAD_META:too-large.bin:67108865' });
+
+    assert.equal(channelClosed, true);
+    assert.equal(document.getElementById('state-error').classList.contains('hidden'), false);
+    assert.match(document.getElementById('error-msg').textContent, /64\.0 MB limit/);
+  });
+
+  test('sanitizeReverseFilename strips path and control characters', () => {
+    assert.equal(app.sanitizeReverseFilename('../folder\\report:name?.txt'), 'report_name_.txt');
+    assert.equal(app.sanitizeReverseFilename('..'), 'upload.bin');
+  });
 });
 
 describe('WebRTC Buffer Backpressure Suite', () => {

@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 3 relay security work after merged `main` `c5de32d`. Sender authentication, session limits, and long-poll limits are complete. The next item is reverse-upload hardening; no Jules PR is in scope.
+- **Current Phase:** Recovery Phase 4 reverse-upload hardening after the merged relay auth/session/poll bounds. The browser reverse path now has serialized writes, safe filenames, and a bounded no-picker fallback; no Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -48,6 +48,7 @@
 - **Relay Session Bound (2026-12-11, branch `codex/relay-session-bounds`):** Added a configurable `MaxSessions` cap (default 1000). At capacity, expired sessions are reclaimed first, then the oldest idle session is evicted; sessions with active polls, pipes, or pending downloads are preserved, and registration returns 503 when every slot is busy. Added focused eviction/rejection tests.
 - **Per-Session Poll Bound (2026-12-11, branch `codex/relay-resource-limits`):** Added configurable `MaxPollersPerSession` (default 32). Excess sender polls receive `429` with `Retry-After: 1`; cancellation releases the slot. No data framing or active transfer ownership was changed.
 - **Data/Pull Resource Audit (2026-12-11):** Reviewed the remaining relay data/pull paths. Pending downloads are single-slot, upload/download use one pipe pair per direction with replacement/close semantics, request bodies stream rather than accumulate, and signaling/state/frame inputs are already bounded. No additional quota was added because a naive concurrent-stream cap would break the existing replacement behavior; reverse-upload encryption/identity hardening remains the safer next item.
+- **Reverse WebRTC Upload Hardening (2026-12-11, branch `codex/reverse-upload-hardening`):** Serialized reverse-upload metadata, chunks, and EOF behind one promise chain so a delayed save picker cannot race writes or completion. Sanitized browser-provided filenames, rejected declared-size mismatches, and capped the no-picker in-memory fallback at 64 MiB with a visible failure. Added jsdom regressions for picker ordering, filename sanitization, and the memory cap; no relay transport or speculative fallback was added.
 
 ## 3. Current State & Blockers
 
@@ -85,7 +86,7 @@
 - [x] **Bound active relay sessions (`internal/relay/server.go`):** Added configurable `MaxSessions` (default 1000), expired-first reclamation, oldest-idle eviction, and 503 rejection when all sessions are busy.
 - [x] **Bound per-session long-poll handlers (`internal/relay/server.go`):** Added configurable `MaxPollersPerSession` (default 32), `429 Retry-After: 1` on excess polls, and cancellation-safe slot release.
 - [ ] **Bound per-session data/pull handlers and bytes (`internal/relay/server.go`):** Add explicit pipe/concurrent-stream/buffer limits without interrupting an active transfer.
-- [ ] **Bound WebRTC signaling & reverse-upload memory (`internal/signaling/signaling.go`, `internal/assets/web/app.js`):** `[x]` `/api/signal/answer` now has a tested 1 MiB limit. `[ ]` Sanitize `reverseName`, remove unbounded `reverseChunks` buffering, and finish auditing encrypted buffer accumulation.
+- [x] **Bound WebRTC signaling & reverse-upload memory (`internal/signaling/signaling.go`, `internal/assets/web/app.js`):** `/api/signal/answer` retains its tested 1 MiB limit. Reverse metadata/chunks/EOF are serialized, `reverseName` is sanitized, and the no-picker `reverseChunks` fallback is capped at 64 MiB; oversized transfers fail visibly before buffering.
 - [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
 - [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage and verify reverse relay upload encryption/error handling.
 
@@ -129,13 +130,13 @@
 ## Active Switching Block
 
 Active item: Phase 4 reverse-upload hardening
-Status: not-started
-Branch and HEAD: `main` at merged `c5de32d`; create a fresh `codex/reverse-upload-hardening` branch before code changes
-Files changed: none after the merged poll-cap change
+Status: implementation complete; protected PR verification pending
+Branch and HEAD: `codex/reverse-upload-hardening` from `origin/main` at `1935a6d`
+Files changed: `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, and the three recovery documents
 Invariant being protected: reverse uploads cannot expose plaintext relay contents, pair one filename with another upload's bytes, or grow browser memory without a bound.
-Evidence/reproducer: sender auth/session/poller limits are merged; the data/pull audit found existing single-slot pipe ownership and bounded request/frame inputs, so no unsafe extra quota was added.
-Tests already run and exact results: full Go race suite, Go vet, npm 78/78, TypeScript, Chromium 8/8, and protected OS/Docker/cross-browser/Vercel checks passed for the preceding changes.
-Tests still required: reproduce the reverse-upload identity/encryption issue, add the smallest regression test, then rerun the full gates.
+Evidence/reproducer: a delayed `showSaveFilePicker()` let binary chunks and `UPLOAD_EOF` run concurrently; the no-picker path retained every chunk indefinitely. Relay upload replacement already closes the old pipe pair atomically, so no relay pairing change was needed.
+Tests already run and exact results: `npm test` — 81/81, `go vet ./...`, `go test -race -count=1 ./...`, both binary builds, `npx tsc --noEmit`, and local Chromium Playwright — 8/8. Protected PR checks remain required before merge.
+Tests still required: run the full gates, inspect the protected PR checks, and merge only after all required checks are green.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: inspect browser reverse-upload framing and relay upload/pull pairing, then choose the smallest reproducible hardening fix.
+Exact next command or edit: run `go vet ./...`, `go test -race -count=1 ./...`, `npx tsc --noEmit`, and the local Chromium config; then open the protected PR.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.

@@ -132,9 +132,9 @@ Rules:
 - [x] Scope decryption to the actual transport so relay-enabled QR links do not decrypt plaintext WebRTC/LAN transfers.
 - [x] Prevent reverse uploads from clobbering files or silently replacing an active share.
 - [x] Preserve and validate OPFS resume identity instead of seeking into a new empty file.
-- [ ] Serialize reverse WebRTC writes and EOF so close cannot race pending writes.
-- [ ] Flush or reject chunks that arrive while the save picker is pending; never strand buffered chunks.
-- [ ] Remove unbounded `reverseChunks` buffering and sanitize all browser-provided filenames.
+- [x] Serialize reverse WebRTC writes and EOF so close cannot race pending writes.
+- [x] Queue chunks while the save picker is pending so they are written in order, or reject the transfer visibly when the bounded no-picker path cannot accept it.
+- [x] Remove unbounded `reverseChunks` buffering and sanitize all browser-provided filenames; the no-picker fallback is capped at 64 MiB.
 - [ ] Make cancellation delete or retain partial files according to an explicit resume policy.
 - [ ] Verify exact hashes after normal, resumed, retried, cancelled, and fallback transfers.
 - [ ] Fix live-stream silent drops with backpressure or sequence-aware buffering.
@@ -273,3 +273,4 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-11:** On `codex/relay-session-bounds`, added configurable `MaxSessions` (default 1000), expired-first cleanup, oldest-idle eviction, and busy-session protection for active polls/pipes/pending downloads. New registrations return 503 when all slots are busy; focused normal and race tests pass. Per-session connection/pipe/buffer quotas remain open.
 - [x] **2026-12-11:** On `codex/relay-resource-limits`, added configurable `MaxPollersPerSession` (default 32). Excess polls return 429 with `Retry-After: 1`, cancellation releases the slot, and the full relay/race tests pass. Data/pull handler and byte quotas remain open.
 - [x] **2026-12-11:** Audited relay data/pull resource ownership and documented the existing bounds: one pending download, one pipe pair per direction, streaming request bodies, and bounded state/frame inputs. No speculative concurrent-stream quota was added because the existing replacement semantics protect transfer correctness; reverse-upload hardening is the next focused item.
+- [x] **2026-12-11:** On `codex/reverse-upload-hardening`, serialized browser reverse-upload metadata/chunks/EOF, sanitized filenames, rejected declared-size mismatches, and capped the no-picker fallback at 64 MiB. Added jsdom regressions; `npm test` passes 81/81. Full protected gates are required before merge.
