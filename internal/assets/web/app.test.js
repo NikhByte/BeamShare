@@ -1200,21 +1200,29 @@ describe('Gaze Web Sender Test Suite', () => {
     app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
-    global.fetch = window.fetch = async (url) => {
+    let registerMethod = null;
+    let stateHeaders = null;
+    global.fetch = window.fetch = async (url, options) => {
       const urlStr = url.toString();
       externalRequests.push(urlStr);
+      if (urlStr.includes('/relay/register')) registerMethod = options?.method || 'GET';
+      if (urlStr.includes('/relay/state')) stateHeaders = options?.headers || null;
       if (urlStr.includes('/poll')) return { ok: false, status: 404 };
-      return { ok: true, json: async () => ({ session: 'mock-session-123' }) };
+      return { ok: true, json: async () => ({ session: 'mock-session-123', sender_token: 'sender-token-for-test' }) };
     };
     global.fetch = window.fetch;
 
     await app.startSenderSharing();
+
+    assert.equal(registerMethod, 'POST', 'relay registration must use POST');
+    assert.equal(stateHeaders['X-Relay-Sender-Token'], 'sender-token-for-test');
 
     const urlInput = document.getElementById('send-url-input');
     const shareURL = urlInput.value || "http://localhost/";
     const hash = new URL(shareURL).hash;
 
     assert.equal(hash.startsWith('#k='), true);
+    assert.equal(urlInput.value.includes('sender-token-for-test'), false);
 
     // Verify the fragment is valid base64url and resolves to 32 bytes (256-bit)
     const b64 = hash.substring(3).replace(/-/g, '+').replace(/_/g, '/');
@@ -1331,6 +1339,24 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(canvas.style.display, 'block');
     assert.equal(image.classList.contains('hidden'), true);
     assert.equal(shareContainer.classList.contains('hidden'), false);
+  });
+
+  test('failed transfers clear stale resume metadata and show an explicit error', () => {
+    let stored = JSON.stringify({ name: 'partial.bin', size: 3, offset: 1, opfsFileName: 'beam_temp_old' });
+    const removed = [];
+    const resumeStorage = {
+      getItem: () => stored,
+      removeItem: (key) => removed.push(key),
+      setItem: () => {}
+    };
+    Object.defineProperty(window, 'localStorage', { value: resumeStorage, configurable: true });
+    Object.defineProperty(global, 'localStorage', { value: resumeStorage, configurable: true, writable: true });
+
+    app.showError('Transfer cancelled; partial data was discarded.');
+
+    assert.deepEqual(removed, ['beam_resume']);
+    assert.equal(document.getElementById('state-error').classList.contains('hidden'), false);
+    assert.equal(document.getElementById('error-msg').textContent, 'Transfer cancelled; partial data was discarded.');
   });
 
   test('createOPFSWriter uses createWritable when available', async () => {
@@ -1459,6 +1485,34 @@ describe('Gaze Web Sender Test Suite', () => {
 
     window.GAZE_BACKEND_URL = local;
     assert.equal(app.shouldDecryptTransport('http'), false, 'direct LAN HTTP sends plaintext');
+  });
+
+  test('relay reverse HTTP upload is visibly disabled until it has end-to-end encryption', async () => {
+    const key = Buffer.alloc(32, 3).toString('base64url');
+    window.history.replaceState({}, '', `/?s=relay-session&enc=relay#k=${key}`);
+    window.GAZE_BACKEND_URL = 'http://relay.test';
+
+    const originalXHR = global.XMLHttpRequest;
+    global.XMLHttpRequest = window.XMLHttpRequest = class {
+      constructor() {
+        throw new Error('unsafe relay reverse upload attempted');
+      }
+    };
+
+    try {
+      const file = new window.File([new Uint8Array([1, 2, 3])], 'reverse.bin');
+      await app.handleUploadFile({ target: { files: [file] } });
+
+      assert.equal(document.getElementById('state-error').classList.contains('hidden'), false);
+      assert.match(
+        document.getElementById('error-msg').textContent,
+        /Relay reverse upload is disabled.*direct WebRTC or LAN HTTP/
+      );
+      assert.equal(app.isRelayReverseUploadDisabled(), true);
+    } finally {
+      global.XMLHttpRequest = originalXHR;
+      window.XMLHttpRequest = originalXHR;
+    }
   });
 
   test('web sender links decrypt both WebRTC and relay HTTP fallback while legacy links remain compatible', () => {
@@ -2021,6 +2075,65 @@ describe('Gaze Web Sender Test Suite', () => {
 
     assert.equal(document.getElementById('state-error').classList.contains('hidden'), true, 'showError must be skipped when senderAborted is true');
     assert.equal(document.getElementById('state-send-home').classList.contains('hidden'), false, 'UI should remain on send-home after stopSenderSharing');
+  });
+
+  test('reverse WebRTC upload serializes picker, chunks, and EOF and sanitizes the filename', async () => {
+    let releasePicker;
+    const pickerReady = new Promise((resolve) => { releasePicker = resolve; });
+    const writes = [];
+    let closed = false;
+    window.showSaveFilePicker = async (options) => {
+      assert.equal(options.suggestedName, 'safe_name.bin');
+      await pickerReady;
+      return {
+        createWritable: async () => ({
+          write: async (chunk) => writes.push(...chunk),
+          close: async () => { closed = true; }
+        })
+      };
+    };
+
+    let channelClosed = false;
+    const dc = {
+      readyState: 'open',
+      close() { channelClosed = true; }
+    };
+    app.setupSenderDataChannel(dc);
+
+    const metaPromise = dc.onmessage({ data: 'UPLOAD_META:../safe:name.bin:3' });
+    const chunkPromise = dc.onmessage({ data: new Uint8Array([1, 2, 3]).buffer });
+    const eofPromise = dc.onmessage({ data: 'UPLOAD_EOF' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, [], 'Chunks must wait for the save picker before writing');
+
+    releasePicker();
+    await Promise.all([metaPromise, chunkPromise, eofPromise]);
+
+    assert.deepEqual(writes, [1, 2, 3]);
+    assert.equal(closed, true, 'EOF must close the writable stream after the queued chunk');
+    assert.equal(channelClosed, false);
+    assert.equal(document.getElementById('send-status-label').textContent, 'Reverse Transfer Complete!');
+  });
+
+  test('reverse WebRTC upload rejects oversized no-picker transfers before buffering', async () => {
+    window.showSaveFilePicker = undefined;
+    let channelClosed = false;
+    const dc = {
+      readyState: 'open',
+      close() { channelClosed = true; }
+    };
+    app.setupSenderDataChannel(dc);
+
+    await dc.onmessage({ data: 'UPLOAD_META:too-large.bin:67108865' });
+
+    assert.equal(channelClosed, true);
+    assert.equal(document.getElementById('state-error').classList.contains('hidden'), false);
+    assert.match(document.getElementById('error-msg').textContent, /64\.0 MB limit/);
+  });
+
+  test('sanitizeReverseFilename strips path and control characters', () => {
+    assert.equal(app.sanitizeReverseFilename('../folder\\report:name?.txt'), 'report_name_.txt');
+    assert.equal(app.sanitizeReverseFilename('..'), 'upload.bin');
   });
 });
 

@@ -61,9 +61,10 @@ type HTTPClient interface {
 type Client struct {
 	Key []byte
 
-	BaseURL   string
-	SessionID string
-	HTTP      HTTPClient
+	BaseURL     string
+	SessionID   string
+	SenderToken string
+	HTTP        HTTPClient
 }
 
 func NewClient(url string) *Client {
@@ -110,7 +111,14 @@ func (c *Client) Register(ctx context.Context) (string, error) {
 		return "", err
 	}
 	c.SessionID = result["session"]
+	c.SenderToken = result["sender_token"]
 	return c.SessionID, nil
+}
+
+func (c *Client) setSenderAuth(req *http.Request) {
+	if c.SenderToken != "" {
+		req.Header.Set("X-Relay-Sender-Token", c.SenderToken)
+	}
 }
 
 func (c *Client) PushState(ctx context.Context, offer string, candidates []map[string]interface{}, meta map[string]interface{}, iceServers []map[string]interface{}) error {
@@ -133,6 +141,7 @@ func (c *Client) PushState(ctx context.Context, offer string, candidates []map[s
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	c.setSenderAuth(req)
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -163,6 +172,7 @@ func (c *Client) Poll(ctx context.Context) (*PollCommand, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.setSenderAuth(req)
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -245,6 +255,7 @@ func (c *Client) UploadReaderAtOffset(ctx context.Context, reader io.Reader, off
 		return err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	c.setSenderAuth(req)
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -259,7 +270,12 @@ func (c *Client) UploadReaderAtOffset(ctx context.Context, reader io.Reader, off
 }
 
 func (c *Client) DownloadData() (io.ReadCloser, error) {
-	resp, err := c.HTTP.Get(fmt.Sprintf("%s/relay/pull?session=%s", c.BaseURL, c.SessionID))
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/relay/pull?session=%s", c.BaseURL, c.SessionID), nil)
+	if err != nil {
+		return nil, err
+	}
+	c.setSenderAuth(req)
+	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}

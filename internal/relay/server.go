@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -28,11 +29,12 @@ type DownloadRequest struct {
 }
 
 type Session struct {
-	ID         string
-	Offer      string
-	IceServers []map[string]interface{}
-	Candidates []map[string]interface{}
-	Meta       map[string]interface{}
+	ID          string
+	SenderToken string
+	Offer       string
+	IceServers  []map[string]interface{}
+	Candidates  []map[string]interface{}
+	Meta        map[string]interface{}
 
 	AnswerReady  chan string
 	UploadReq    chan string
@@ -52,14 +54,63 @@ type Session struct {
 	mu        sync.Mutex
 	closed    bool
 
-	pendingDownload *DownloadRequest
-	downloadNotify  chan struct{}
-	activePollers   atomic.Int32
+	pendingDownload    *DownloadRequest
+	downloadNotify     chan struct{}
+	activePollers      atomic.Int32
+	activeDataHandlers atomic.Int32
+	activePullers      atomic.Int32
+	lastUsed           atomic.Int64
+}
+
+func (s *Session) tryAcquirePoller(limit int) bool {
+	if limit <= 0 {
+		return true
+	}
+	for {
+		current := s.activePollers.Load()
+		if int(current) >= limit {
+			return false
+		}
+		if s.activePollers.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
 }
 
 // ActivePollers returns the number of active long-polling connections waiting on the session.
 func (s *Session) ActivePollers() int {
 	return int(s.activePollers.Load())
+}
+
+func tryAcquireHandler(counter *atomic.Int32, limit int) bool {
+	if limit <= 0 {
+		limit = 1
+	}
+	for {
+		current := counter.Load()
+		if int(current) >= limit {
+			return false
+		}
+		if counter.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
+func (s *Session) tryAcquireDataHandler(limit int) bool {
+	return tryAcquireHandler(&s.activeDataHandlers, limit)
+}
+
+func (s *Session) tryAcquirePuller(limit int) bool {
+	return tryAcquireHandler(&s.activePullers, limit)
+}
+
+func (s *Session) ActiveDataHandlers() int {
+	return int(s.activeDataHandlers.Load())
+}
+
+func (s *Session) ActivePullers() int {
+	return int(s.activePullers.Load())
 }
 
 func (s *Session) Close(err error) {
@@ -393,22 +444,27 @@ type failedAttempt struct {
 const maxFailedAttemptsEntries = 10000
 
 type Server struct {
-	sessions                 map[string]*Session
-	expiredSessions          map[string]time.Time
-	sessionTTL               time.Duration
-	cleanupInterval          time.Duration
-	UploadTimeout            time.Duration
-	uploadTimeout            time.Duration
-	rateLimitWindow          time.Duration
-	rateLimitCleanupInterval time.Duration
-	stopChan                 chan struct{}
-	ticker                   *time.Ticker
-	rateLimitTicker          *time.Ticker
-	wg                       sync.WaitGroup
-	SessionIDGenerator       func() string
-	mu                       sync.Mutex
-	failedAttemptsMu         sync.Mutex
-	failedAttempts           map[string]*failedAttempt
+	sessions                  map[string]*Session
+	expiredSessions           map[string]time.Time
+	sessionTTL                time.Duration
+	cleanupInterval           time.Duration
+	UploadTimeout             time.Duration
+	uploadTimeout             time.Duration
+	rateLimitWindow           time.Duration
+	rateLimitCleanupInterval  time.Duration
+	stopChan                  chan struct{}
+	ticker                    *time.Ticker
+	rateLimitTicker           *time.Ticker
+	wg                        sync.WaitGroup
+	SessionIDGenerator        func() string
+	mu                        sync.Mutex
+	failedAttemptsMu          sync.Mutex
+	failedAttempts            map[string]*failedAttempt
+	registrationAttempts      map[string]*failedAttempt
+	MaxSessions               int
+	MaxPollersPerSession      int
+	MaxDataHandlersPerSession int
+	MaxPullersPerSession      int
 }
 
 func NewServer() *Server {
@@ -421,14 +477,19 @@ func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
 		rlInterval = cleanupInterval
 	}
 	s := &Server{
-		sessions:                 make(map[string]*Session),
-		failedAttempts:           make(map[string]*failedAttempt),
-		sessionTTL:               ttl,
-		cleanupInterval:          cleanupInterval,
-		UploadTimeout:            30 * time.Second,
-		rateLimitWindow:          1 * time.Minute,
-		rateLimitCleanupInterval: rlInterval,
-		stopChan:                 make(chan struct{}),
+		sessions:                  make(map[string]*Session),
+		failedAttempts:            make(map[string]*failedAttempt),
+		registrationAttempts:      make(map[string]*failedAttempt),
+		sessionTTL:                ttl,
+		cleanupInterval:           cleanupInterval,
+		UploadTimeout:             30 * time.Second,
+		rateLimitWindow:           1 * time.Minute,
+		rateLimitCleanupInterval:  rlInterval,
+		MaxSessions:               1000,
+		MaxPollersPerSession:      32,
+		MaxDataHandlersPerSession: 1,
+		MaxPullersPerSession:      1,
+		stopChan:                  make(chan struct{}),
 	}
 	s.startSweeper()
 	return s
@@ -581,7 +642,11 @@ func (s *Server) GetSession(id string) *Session {
 }
 
 func (s *Server) getSession(id string) *Session {
-	return s.GetSession(id)
+	sess := s.GetSession(id)
+	if sess != nil {
+		sess.lastUsed.Store(time.Now().UnixNano())
+	}
+	return sess
 }
 
 func (s *Server) getUploadTimeout() time.Duration {
@@ -615,7 +680,7 @@ func (s *Server) SweepExpiredFailedAttempts() {
 	window := s.getRateLimitWindow()
 	s.failedAttemptsMu.Lock()
 	defer s.failedAttemptsMu.Unlock()
-	if s.failedAttempts == nil {
+	if s.failedAttempts == nil && s.registrationAttempts == nil {
 		return
 	}
 	now := time.Now()
@@ -624,6 +689,52 @@ func (s *Server) SweepExpiredFailedAttempts() {
 			delete(s.failedAttempts, ip)
 		}
 	}
+	for ip, attempt := range s.registrationAttempts {
+		if attempt == nil || now.Sub(attempt.firstSeen) > window {
+			delete(s.registrationAttempts, ip)
+		}
+	}
+}
+
+func requestIP(r *http.Request) string {
+	ip := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
+	}
+	if ip == "" {
+		return "unknown"
+	}
+	return ip
+}
+
+func (s *Server) allowRegistration(ip string) bool {
+	window := s.getRateLimitWindow()
+	s.failedAttemptsMu.Lock()
+	defer s.failedAttemptsMu.Unlock()
+	if s.registrationAttempts == nil {
+		s.registrationAttempts = make(map[string]*failedAttempt)
+	}
+	now := time.Now()
+	if len(s.registrationAttempts) >= maxFailedAttemptsEntries {
+		for k, attempt := range s.registrationAttempts {
+			if attempt == nil || now.Sub(attempt.firstSeen) > window {
+				delete(s.registrationAttempts, k)
+			}
+		}
+	}
+	attempt, ok := s.registrationAttempts[ip]
+	if !ok || now.Sub(attempt.firstSeen) > window {
+		if !ok && len(s.registrationAttempts) >= maxFailedAttemptsEntries {
+			return false
+		}
+		s.registrationAttempts[ip] = &failedAttempt{count: 1, firstSeen: now}
+		return true
+	}
+	if attempt.count >= 30 {
+		return false
+	}
+	attempt.count++
+	return true
 }
 
 func (s *Server) checkFailedAttempts(ip string) bool {
@@ -672,10 +783,7 @@ func (s *Server) recordFailedAttempt(ip string) {
 }
 
 func (s *Server) getSessionFromQuery(w http.ResponseWriter, r *http.Request, key string) *Session {
-	ip := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(ip); err == nil {
-		ip = host
-	}
+	ip := requestIP(r)
 	if !s.checkFailedAttempts(ip) {
 		if r.Method == http.MethodPost {
 			abortUploadConnection(w, http.NewResponseController(w))
@@ -701,9 +809,38 @@ func (s *Server) getSessionFromQuery(w http.ResponseWriter, r *http.Request, key
 	return sess
 }
 
+// authorizeSenderSession protects sender-only relay operations without changing
+// the public receiver URL. Sessions created through the HTTP registration
+// endpoint have a token; direct in-process sessions used by legacy callers and
+// tests remain compatible because they have no token.
+func (s *Server) authorizeSenderSession(w http.ResponseWriter, r *http.Request, sess *Session) bool {
+	if sess == nil {
+		return false
+	}
+	sess.mu.Lock()
+	token := sess.SenderToken
+	sess.mu.Unlock()
+	if token == "" {
+		return true
+	}
+	supplied := r.Header.Get("X-Relay-Sender-Token")
+	if supplied == "" || len(supplied) != len(token) || subtle.ConstantTimeCompare([]byte(supplied), []byte(token)) != 1 {
+		http.Error(w, "sender authentication required", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func (s *Server) getSenderSession(w http.ResponseWriter, r *http.Request) *Session {
+	sess := s.getSessionFromQuery(w, r, "session")
+	if sess == nil || !s.authorizeSenderSession(w, r, sess) {
+		return nil
+	}
+	return sess
+}
+
 func (s *Server) createSession() *Session {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if s.sessions == nil {
 		s.sessions = make(map[string]*Session)
@@ -715,6 +852,21 @@ func (s *Server) createSession() *Session {
 		s.cleanupInterval = 1 * time.Minute
 	}
 	s.startSweeperLocked()
+	maxSessions := s.MaxSessions
+	if maxSessions <= 0 {
+		maxSessions = 1000
+	}
+	var evicted *Session
+	if len(s.sessions) >= maxSessions {
+		evicted = s.evictIdleSessionLocked(time.Now())
+		if len(s.sessions) >= maxSessions {
+			s.mu.Unlock()
+			if evicted != nil {
+				evicted.Close(fmt.Errorf("session evicted at relay capacity"))
+			}
+			return nil
+		}
+	}
 
 	var id string
 	for {
@@ -742,16 +894,56 @@ func (s *Server) createSession() *Session {
 		ctx:            ctx,
 		cancel:         cancel,
 	}
+	sess.lastUsed.Store(time.Now().UnixNano())
 	delete(s.expiredSessions, id)
 	s.sessions[id] = sess
+	s.mu.Unlock()
+	if evicted != nil {
+		evicted.Close(fmt.Errorf("session evicted at relay capacity"))
+	}
 
 	return sess
+}
+
+func (s *Server) evictIdleSessionLocked(now time.Time) *Session {
+	var candidateID string
+	var candidate *Session
+	var candidateLastUsed int64
+	for id, sess := range s.sessions {
+		sess.mu.Lock()
+		expired := !sess.expiresAt.IsZero() && now.After(sess.expiresAt)
+		busy := sess.pendingDownload != nil || sess.DataPipeR != nil || sess.DataPipeW != nil || sess.UploadPipeR != nil || sess.UploadPipeW != nil || sess.activePollers.Load() > 0
+		lastUsed := sess.lastUsed.Load()
+		sess.mu.Unlock()
+		if busy && !expired {
+			continue
+		}
+		if expired || candidate == nil || lastUsed < candidateLastUsed {
+			candidateID = id
+			candidate = sess
+			candidateLastUsed = lastUsed
+			if expired {
+				break
+			}
+		}
+	}
+	if candidate == nil {
+		return nil
+	}
+	delete(s.sessions, candidateID)
+	if s.expiredSessions == nil {
+		s.expiredSessions = make(map[string]time.Time)
+	}
+	if len(s.expiredSessions) < maxFailedAttemptsEntries {
+		s.expiredSessions[candidateID] = now
+	}
+	return candidate
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization, X-Relay-Sender-Token")
 	w.Header().Set("Access-Control-Allow-Private-Network", "true")
 
 	if r.Method == http.MethodOptions {
@@ -785,18 +977,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.allowRegistration(requestIP(r)) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "rate limit exceeded: too many registrations", http.StatusTooManyRequests)
 		return
 	}
 	sess := s.createSession()
+	if sess == nil {
+		http.Error(w, "relay session capacity reached", http.StatusServiceUnavailable)
+		return
+	}
+	b := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		http.Error(w, "unable to create sender credentials", http.StatusInternalServerError)
+		return
+	}
+	sess.mu.Lock()
+	sess.SenderToken = hex.EncodeToString(b)
+	sess.mu.Unlock()
 	json.NewEncoder(w).Encode(map[string]string{
-		"session":    sess.ID,
-		"session_id": sess.ID,
+		"session":      sess.ID,
+		"session_id":   sess.ID,
+		"sender_token": sess.SenderToken,
 	})
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
-	sess := s.getSessionFromQuery(w, r, "session")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	sess := s.getSenderSession(w, r)
 	if sess == nil {
 		return
 	}
@@ -879,6 +1096,7 @@ func (s *Server) lookupPollSession(id string) (*Session, bool) {
 	defer s.mu.Unlock()
 	if s.sessions != nil {
 		if sess, ok := s.sessions[id]; ok {
+			sess.lastUsed.Store(time.Now().UnixNano())
 			return sess, false
 		}
 	}
@@ -894,10 +1112,12 @@ func (s *Server) lookupPollSession(id string) (*Session, bool) {
 }
 
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
-	ip := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(ip); err == nil {
-		ip = host
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
+	ip := requestIP(r)
 	if !s.checkFailedAttempts(ip) {
 		http.Error(w, "rate limit exceeded: too many failed session lookups", http.StatusTooManyRequests)
 		return
@@ -917,6 +1137,18 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	if !s.authorizeSenderSession(w, r, sess) {
+		return
+	}
+	maxPollers := s.MaxPollersPerSession
+	if maxPollers <= 0 {
+		maxPollers = 32
+	}
+	if !sess.tryAcquirePoller(maxPollers) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many active pollers for session", http.StatusTooManyRequests)
+		return
+	}
 
 	ctxDone := sess.ensureContextDone()
 	select {
@@ -932,7 +1164,6 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess.activePollers.Add(1)
 	defer sess.activePollers.Add(-1)
 
 	for {
@@ -975,10 +1206,25 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
-	sess := s.getSessionFromQuery(w, r, "session")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	sess := s.getSenderSession(w, r)
 	if sess == nil {
 		return
 	}
+	maxHandlers := s.MaxDataHandlersPerSession
+	if maxHandlers <= 0 {
+		maxHandlers = 1
+	}
+	if !sess.tryAcquireDataHandler(maxHandlers) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many active data handlers for session", http.StatusTooManyRequests)
+		return
+	}
+	defer sess.activeDataHandlers.Add(-1)
 
 	sess.mu.Lock()
 	pw := sess.DataPipeW
@@ -1733,7 +1979,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			sessCtx := sess.ctx
 			sessDone := sessCtx.Done()
 			if sess.UploadPipeR != nil || sess.UploadPipeW != nil {
-				sess.closeUploadPipesIfMatchLocked(sess.UploadPipeR, sess.UploadPipeW, fmt.Errorf("replaced by new upload request"))
+				sess.mu.Unlock()
+				abortUploadConnection(w, rc)
+				http.Error(w, "upload already active", http.StatusConflict)
+				_ = rc.Flush()
+				return
 			}
 			pr, pw := io.Pipe()
 			sess.UploadPipeR = pr
@@ -1987,10 +2237,25 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
-	sess := s.getSessionFromQuery(w, r, "session")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	sess := s.getSenderSession(w, r)
 	if sess == nil {
 		return
 	}
+	maxPullers := s.MaxPullersPerSession
+	if maxPullers <= 0 {
+		maxPullers = 1
+	}
+	if !sess.tryAcquirePuller(maxPullers) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many active pull handlers for session", http.StatusTooManyRequests)
+		return
+	}
+	defer sess.activePullers.Add(-1)
 
 	sess.mu.Lock()
 	pr := sess.UploadPipeR

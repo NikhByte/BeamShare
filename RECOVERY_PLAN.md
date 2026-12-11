@@ -91,7 +91,7 @@ Rules:
 - [x] Inventory every advertised capability from README, CLI help, UI, deployment files, and release notes. Recorded in `docs/CAPABILITY_MATRIX.md`.
 - [x] Build a transfer matrix covering sender, receiver, transport, encryption, fallback, resume, reverse upload, storage target, and browser.
 - [x] Mark each matrix cell `verified`, `broken`, `untested`, or `not supported`.
-- [ ] Disable or clearly label broken paths instead of leaving silent fallback behavior.
+- [x] Disable or clearly label broken paths instead of leaving silent fallback behavior: the browser-to-CLI relay reverse-upload fallback is now explicitly disabled and documented.
 - [x] Identify production implementations that are not exercised by tests and tests that target unused implementations. Matrix records browser sender, reverse upload, live stream, storage, and `beam receive` gaps; duplicate-path removal remains Phase 6 work.
 - [x] Reconcile active Jules insights with this checklist; close stale items only with evidence. Active P1/P2 items are represented; Jules status itself is not changed without its own evidence workflow.
 
@@ -112,16 +112,17 @@ Rules:
 
 ### Phase 3 — Secure and Bound the Relay (P1)
 
-- [ ] Add a cryptographically random sender-control token during `/relay/register`.
-- [ ] Require sender authentication for `/relay/state`, `/relay/poll`, `/relay/data`, and `/relay/pull`.
-- [ ] Keep receiver access separate from sender-control authority.
-- [ ] Enforce HTTP methods on every relay route.
-- [ ] Add a maximum active-session count with deterministic expired/LRU eviction.
-- [ ] Add per-session limits for pending downloads, reverse uploads, pipes, buffered bytes, and concurrent handlers.
-- [ ] Add registration and failed-lookup rate limits suitable for public deployment.
-- [ ] Encrypt browser-to-CLI reverse relay uploads end to end or temporarily disable that path and correct the documentation.
-- [ ] Prevent concurrent reverse uploads from pairing one filename with another upload’s bytes.
-- [ ] Add abuse, authentication, exhaustion, and session-isolation tests.
+- [x] Add a cryptographically random sender-control token during `/relay/register`.
+- [x] Require sender authentication for `/relay/state`, `/relay/poll`, `/relay/data`, and `/relay/pull`.
+- [x] Keep receiver access separate from sender-control authority.
+- [x] Enforce HTTP methods on every relay route; register/state/data require POST and poll/pull require GET, with 405/Allow regression coverage.
+- [x] Add a maximum active-session count with deterministic expired/LRU eviction.
+- [x] Add per-session limits for pending downloads, reverse uploads, pipes, buffered bytes, and concurrent handlers: pending downloads and pipe ownership are single-slot, request bodies stream without accumulation, and `/relay/data` plus `/relay/pull` now cap active handlers at one by default with retryable 429 responses.
+- [x] Add a bounded long-poll handler count per session; excess polls return 429 and cancellation releases the slot.
+- [x] Add registration and failed-lookup rate limits suitable for public deployment: cap both at 30 attempts per IP per one-minute window, bound each map at 10,000 entries, sweep expired records, and return 429/Retry-After for excess registrations.
+- [x] Encrypt browser-to-CLI reverse relay uploads end to end or temporarily disable that path and correct the documentation: the unsafe relay HTTP reverse-upload fallback is disabled with a visible error; direct WebRTC/LAN paths remain available.
+- [x] Prevent concurrent reverse uploads from pairing one filename with another upload’s bytes: `/api/upload` returns 409 while a session upload pipe exists and preserves the active pipe; focused normal/race regressions cover the rejection and pipe identity.
+- [x] Add abuse, authentication, exhaustion, and session-isolation tests: all four sender-control routes reject missing or cross-session tokens; valid ownership remains accepted; registration returns 503 when the only session slot is busy; existing rate-limit and per-handler exhaustion tests remain green.
 
 **Exit gate:** knowing a session ID alone cannot control the sender, and an unauthenticated client cannot exhaust relay memory indefinitely.
 
@@ -131,10 +132,10 @@ Rules:
 - [x] Scope decryption to the actual transport so relay-enabled QR links do not decrypt plaintext WebRTC/LAN transfers.
 - [x] Prevent reverse uploads from clobbering files or silently replacing an active share.
 - [x] Preserve and validate OPFS resume identity instead of seeking into a new empty file.
-- [ ] Serialize reverse WebRTC writes and EOF so close cannot race pending writes.
-- [ ] Flush or reject chunks that arrive while the save picker is pending; never strand buffered chunks.
-- [ ] Remove unbounded `reverseChunks` buffering and sanitize all browser-provided filenames.
-- [ ] Make cancellation delete or retain partial files according to an explicit resume policy.
+- [x] Serialize reverse WebRTC writes and EOF so close cannot race pending writes.
+- [x] Queue chunks while the save picker is pending so they are written in order, or reject the transfer visibly when the bounded no-picker path cannot accept it.
+- [x] Remove unbounded `reverseChunks` buffering and sanitize all browser-provided filenames; the no-picker fallback is capped at 64 MiB.
+- [x] Make cancellation delete or retain partial files according to an explicit resume policy: failed or cancelled browser transfers clear `beam_resume`, discard temporary IndexedDB/OPFS/Service Worker state, abort direct-to-disk writers when supported, and never call `showDone`; successful transfers already clear resume metadata.
 - [ ] Verify exact hashes after normal, resumed, retried, cancelled, and fallback transfers.
 - [ ] Fix live-stream silent drops with backpressure or sequence-aware buffering.
 - [ ] Track absolute live-stream offsets after ring-buffer wrap and reject offsets older than retained data.
@@ -170,7 +171,7 @@ Rules:
 
 - [ ] Keep the current direct WebRTC, relay-enabled WebRTC, LAN HTTP, relay HTTP, and fallback Chromium tests.
 - [ ] Add Web Sender `enc=all` HTTP relay fallback with exact hash verification.
-- [ ] Add encrypted reverse relay upload or explicit-disabled-path tests.
+- [x] Add encrypted reverse relay upload or explicit-disabled-path tests: jsdom regression proves relay-mode HTTP fallback does not construct or send an XMLHttpRequest and reports the supported alternatives.
 - [ ] Add resume tests at offsets before, at, and after AES-GCM frame boundaries.
 - [ ] Add cancellation tests for OPFS, Service Worker, IndexedDB, file picker, HTTP, relay, and WebRTC.
 - [ ] Add standalone `relay` binary startup/shutdown/integration tests.
@@ -268,3 +269,15 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-09:** On `codex/recovery-phase1-webkit-webrtc-flake`, moved receiver `ondatachannel` registration ahead of remote-description/answer/candidate work so an early channel event cannot be lost. Added a deterministic early-event unit test; JavaScript tests pass 76/76, TypeScript is clean, the full Go race suite passes, Firefox passes 7/7, and WebKit Mode 1b passes 10/10 locally with retries disabled. The old code also passed 10/10 locally, so CI remains the final flake confirmation.
 - [x] **2026-12-09:** Committed the early data-channel capture fix as `4c4057c8`, pushed `codex/recovery-phase1-webkit-webrtc-flake`, and opened main-bound PR #277 for the full protected matrix.
 - [x] **2026-12-10:** PR #277 protected evidence is clean at checkpoint `5776a083`: Linux, macOS, Windows, Docker, and Vercel pass; Playwright run `48295800582` passes all 28 cases without retry. Added the final agent-switch checkpoint; its documentation-only push requires one last check rerun before squash merge.
+- [x] **2026-12-11:** On `codex/relay-sender-auth`, added per-registration random sender tokens, constant-time auth for relay state/poll/data/pull, CORS exposure for the sender header, and Go/browser token propagation. Tests cover 401 for missing/wrong tokens, successful authenticated state, receiver access without sender credentials, and token absence from QR/share URLs. Session/resource bounds remain the next Phase 3 item.
+- [x] **2026-12-11:** On `codex/relay-session-bounds`, added configurable `MaxSessions` (default 1000), expired-first cleanup, oldest-idle eviction, and busy-session protection for active polls/pipes/pending downloads. New registrations return 503 when all slots are busy; focused normal and race tests pass. Per-session connection/pipe/buffer quotas remain open.
+- [x] **2026-12-11:** On `codex/relay-resource-limits`, added configurable `MaxPollersPerSession` (default 32). Excess polls return 429 with `Retry-After: 1`, cancellation releases the slot, and the full relay/race tests pass. Data/pull handler and byte quotas remain open.
+- [x] **2026-12-11:** Audited relay data/pull resource ownership and documented the existing bounds: one pending download, one pipe pair per direction, streaming request bodies, and bounded state/frame inputs. No speculative concurrent-stream quota was added because the existing replacement semantics protect transfer correctness; reverse-upload hardening is the next focused item.
+- [x] **2026-12-11:** On `codex/reverse-upload-hardening`, serialized browser reverse-upload metadata/chunks/EOF, sanitized filenames, rejected declared-size mismatches, and capped the no-picker fallback at 64 MiB. Added jsdom regressions; `npm test` passes 81/81. Full protected gates are required before merge.
+- [x] **2026-12-11:** Reconciled the already-merged relay method guards: focused normal and race tests pass, and `RECOVERY_PLAN.md` now records register/state/data as POST-only and poll/pull as GET-only. No relay code changed in this documentation repair; per-session data/pull bounds are next.
+- [x] **2026-12-11:** On `codex/recovery-phase3-data-pull-bounds`, added default-one per-session active handler slots for relay data and pull. Excess callers receive `429 Retry-After: 1`; the existing single-slot pipes and streaming bodies remain unchanged. Focused normal/race tests and 20x race stress pass; registration/failed-lookup rate limits are next.
+- [x] **2026-12-11:** On `codex/recovery-phase3-registration-rate-limit`, added a separate per-IP registration-attempt limiter matching the 30-per-minute failed-lookup policy. Excess registrations receive `429 Retry-After: 60`; the bounded registration map is swept with failed-lookup records. Focused normal/race tests and 20x race stress pass; reverse relay encryption truth is next.
+- [x] **2026-12-11:** Audited browser-to-CLI relay reverse upload and confirmed the browser multipart body is plaintext to the relay while the CLI saves the raw pull stream. Disabled only that unsafe HTTP fallback with a visible error and documented direct WebRTC/LAN as the supported alternatives. Added a jsdom regression proving no XMLHttpRequest is attempted; no new transport or speculative fallback was added.
+- [x] **2026-12-11:** Rejected concurrent relay reverse-upload requests with `409 Conflict` while an active upload pipe exists, preserving the original filename/pipe pairing. Updated stale replacement tests to assert pipe preservation; focused relay race and full repository race gates pass.
+- [x] **2026-12-11:** Added the relay abuse/authentication/exhaustion/session-isolation gate: table-driven missing/cross-session token checks cover state, poll, data, and pull; an HTTP registration test proves a busy `MaxSessions` slot returns 503 without evicting the active session. Focused tests pass normally and under `-race`; the next ordered item is explicit cancellation/partial-file policy.
+- [x] **2026-12-11:** Defined and implemented deterministic browser cancellation cleanup: `showError` clears stale `beam_resume`, aborts an active direct-to-disk writer when supported, sends `ABORT` to the active Service Worker pipe, and preserves the existing OPFS/IndexedDB cleanup. A jsdom regression proves stale resume metadata is removed and the user sees an explicit cancellation error; exact-hash resume/cancellation E2E remains open.

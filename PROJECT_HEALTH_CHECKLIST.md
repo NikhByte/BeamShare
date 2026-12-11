@@ -40,6 +40,12 @@ deterministic coverage and do not add a transport or fallback path. No existing
 transfer path has been commented out because no reproducible core-transfer
 regression has been demonstrated in this audit.
 
+The reverse-upload audit found a real browser race: chunks and `UPLOAD_EOF`
+could overtake a delayed save-picker promise, while the no-picker fallback had
+no memory ceiling. The fix serializes that path, sanitizes the filename, and
+fails visibly above a 64 MiB in-memory limit; the relay's existing single-slot
+replacement semantics remain unchanged.
+
 ## New Finding: WebRTC Opening Delay
 
 The normal CLI QR includes `timeout=10000`. The receiver uses that value as the
@@ -62,6 +68,21 @@ transfers less reliable.
 - 2026-12-10: Stability reassessment passed: three consecutive fresh Chromium matrix runs completed 21/21 scenarios with exact-hash transfer assertions where applicable.
 - 2026-12-10: Balanced WebRTC startup fix implemented: the receiver now waits for the first local ICE candidate or a 1.5-second cap instead of the sender's full 10-second discovery timeout. Existing HTTP fallback remains unchanged; direct transfer coverage passed 7/7.
 - 2026-12-10: Added the low-risk `BEAM_HOST` override for multi-homed laptops so QR/link generation can advertise the receiver-facing Wi-Fi IP instead of an unreachable default-route adapter.
+- 2026-12-10: Added Web Sender `enc=all` relay HTTP fallback E2E coverage. The receiver's WebRTC was forced to fail, relay HTTP completed the transfer, and the downloaded SHA-256 matched.
+- 2026-12-11: Added and tested method guards for relay control routes: register/state/data require POST; poll/pull require GET. Invalid methods now return 405 with an `Allow` header.
+- 2026-12-11: Added relay sender-control authentication on the four sender-only relay routes. The random token is returned only during registration, sent in `X-Relay-Sender-Token`, excluded from QR/share URLs, and does not gate receiver `/api/*` links. Go relay tests and browser tests pass; session/resource bounds remain open.
+- 2026-12-11: Added a configurable relay session cap with expired-first cleanup, oldest-idle eviction, and busy-session protection. Focused normal and race relay tests pass; per-session connection/pipe/buffer quotas remain open.
+- 2026-12-11: Added a conservative per-session long-poll cap. Excess polls return 429 with a retry hint, cancellation releases capacity, and relay/race tests pass; data/pull byte quotas remain open.
+- 2026-12-11: Audited relay data/pull resource ownership: pending downloads are single-slot, each direction has one pipe pair, request bodies stream, and state/frame inputs are bounded. Avoided adding a risky concurrent-stream quota that would disrupt existing replacement semantics; reverse-upload hardening is next.
+- 2026-12-11: Reverse WebRTC upload hardening passed `npm test` 81/81. Metadata, chunks, and EOF now serialize behind one queue; browser filenames are sanitized; declared sizes are checked; and the no-picker fallback rejects files above 64 MiB before buffering. Focused tests cover delayed picker ordering, filename sanitization, and the visible memory-limit failure.
+- 2026-12-11: Reverse-upload full local gate passed: `go vet ./...`, `go test -race -count=1 ./...`, both Go builds, `npm test` 81/81, `npx tsc --noEmit`, and local Chromium Playwright 8/8.
+- 2026-12-11: Reconciled the stale relay method-guard checklist entry against `main`: focused normal and race tests pass for POST-only register/state/data and GET-only poll/pull, with 405 plus `Allow` on invalid methods. No production code changed; per-session data/pull bounds are next.
+- 2026-12-11: Added and stress-tested per-session relay data/pull handler bounds. `/relay/data` and `/relay/pull` now allow one active handler by default and return retryable 429s for excess callers; pending downloads/pipes remain single-slot and bodies stream without relay-side accumulation. Focused tests pass normally, under race, and 20 repetitions under race.
+- 2026-12-11: Added registration rate limiting to the existing failed-lookup limiter: 30 attempts per IP per minute, bounded cleanup, and `429 Retry-After: 60` on excess registration attempts. Focused isolation/expiry tests pass normally, under race, and 20 repetitions under race. Reverse browser-to-CLI relay encryption remains open.
+- 2026-12-11: Audited browser-to-CLI relay reverse upload and confirmed the browser multipart body is plaintext to the relay while the CLI saves the raw pull stream. Disabled only that unsafe HTTP fallback with a visible error and documented direct WebRTC/LAN as the supported alternatives. Added a jsdom regression proving no XMLHttpRequest is attempted; no new transport or speculative fallback was added.
+- 2026-12-11: Rejected concurrent relay reverse-upload requests with `409 Conflict` while an active upload pipe exists, preserving the original filename/pipe pairing. Updated stale replacement tests to assert pipe preservation; focused relay race and full repository race gates pass.
+- 2026-12-11: Added the relay abuse/authentication/exhaustion/session-isolation gate: missing and cross-session sender tokens are rejected on state/poll/data/pull, valid ownership remains accepted, and a busy single-slot registration returns 503 without evicting the active session. Focused tests pass normally and under `-race`.
+- 2026-12-11: Defined deterministic cancellation cleanup for browser transfers: failures clear `beam_resume`, abort direct-to-disk writers when supported, terminate the active Service Worker pipe, and retain the existing OPFS/IndexedDB temporary-file cleanup. The focused jsdom suite passes 74/74; exact-hash cancellation/resume E2E remains open.
 
 ## Commands for Manual Verification
 

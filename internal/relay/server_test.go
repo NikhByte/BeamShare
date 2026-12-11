@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -27,6 +28,318 @@ func newTestHTTPClient() *http.Client {
 			DisableKeepAlives:   true,
 		},
 	}
+}
+
+func TestServer_RelayRoutesRejectUnexpectedMethods(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	sess := srv.createSession()
+
+	tests := []struct {
+		name  string
+		path  string
+		allow string
+	}{
+		{name: "register", path: "/relay/register", allow: http.MethodPost},
+		{name: "state", path: "/relay/state?session=" + sess.ID, allow: http.MethodPost},
+		{name: "poll", path: "/relay/poll?session=" + sess.ID, allow: http.MethodGet},
+		{name: "data", path: "/relay/data?session=" + sess.ID, allow: http.MethodPost},
+		{name: "pull", path: "/relay/pull?session=" + sess.ID, allow: http.MethodGet},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			method := http.MethodGet
+			if tc.allow == http.MethodGet {
+				method = http.MethodPost
+			}
+			req := httptest.NewRequest(method, tc.path, nil)
+			rr := httptest.NewRecorder()
+
+			srv.ServeHTTP(rr, req)
+
+			assert.Equal(t, http.StatusMethodNotAllowed, rr.Code)
+			assert.Equal(t, tc.allow, rr.Header().Get("Allow"))
+		})
+	}
+}
+
+func TestServer_SenderControlTokenDoesNotLeakIntoReceiverAccess(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	registerResp, err := http.Post(ts.URL+"/relay/register", "application/json", nil)
+	require.NoError(t, err)
+	defer registerResp.Body.Close()
+	require.Equal(t, http.StatusOK, registerResp.StatusCode)
+	var registration struct {
+		Session     string `json:"session"`
+		SenderToken string `json:"sender_token"`
+	}
+	require.NoError(t, json.NewDecoder(registerResp.Body).Decode(&registration))
+	require.NotEmpty(t, registration.Session)
+	require.NotEmpty(t, registration.SenderToken)
+
+	stateURL := ts.URL + "/relay/state?session=" + registration.Session
+	stateBody := bytes.NewBufferString(`{"offer":"offer","meta":{"name":"file.txt","size":3}}`)
+	unauthReq, err := http.NewRequest(http.MethodPost, stateURL, bytes.NewReader(stateBody.Bytes()))
+	require.NoError(t, err)
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	require.NoError(t, err)
+	unauthResp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, unauthResp.StatusCode)
+
+	wrongReq, err := http.NewRequest(http.MethodPost, stateURL, bytes.NewBufferString(`{"offer":"offer"}`))
+	require.NoError(t, err)
+	wrongReq.Header.Set("X-Relay-Sender-Token", "wrong-token")
+	wrongResp, err := http.DefaultClient.Do(wrongReq)
+	require.NoError(t, err)
+	wrongResp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, wrongResp.StatusCode)
+
+	authReq, err := http.NewRequest(http.MethodPost, stateURL, bytes.NewBufferString(`{"offer":"offer","meta":{"name":"file.txt","size":3}}`))
+	require.NoError(t, err)
+	authReq.Header.Set("X-Relay-Sender-Token", registration.SenderToken)
+	authResp, err := http.DefaultClient.Do(authReq)
+	require.NoError(t, err)
+	authResp.Body.Close()
+	assert.Equal(t, http.StatusOK, authResp.StatusCode)
+
+	metaResp, err := http.Get(ts.URL + "/api/meta?s=" + registration.Session)
+	require.NoError(t, err)
+	defer metaResp.Body.Close()
+	assert.Equal(t, http.StatusOK, metaResp.StatusCode)
+}
+
+func TestServer_RelayControlAuthCoversAllRoutesAndIsolatesSessions(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	register := func() (string, string) {
+		resp, err := http.Post(ts.URL+"/relay/register", "application/json", nil)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var registration struct {
+			Session     string `json:"session"`
+			SenderToken string `json:"sender_token"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&registration))
+		return registration.Session, registration.SenderToken
+	}
+
+	sessionA, tokenA := register()
+	_, tokenB := register()
+	routes := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{name: "state", method: http.MethodPost, path: "/relay/state?session=" + sessionA, body: `{"offer":"offer"}`},
+		{name: "poll", method: http.MethodGet, path: "/relay/poll?session=" + sessionA},
+		{name: "data", method: http.MethodPost, path: "/relay/data?session=" + sessionA, body: "data"},
+		{name: "pull", method: http.MethodGet, path: "/relay/pull?session=" + sessionA},
+	}
+
+	for _, route := range routes {
+		route := route
+		t.Run(route.name+" rejects missing token", func(t *testing.T) {
+			req, err := http.NewRequest(route.method, ts.URL+route.path, bytes.NewBufferString(route.body))
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		})
+
+		t.Run(route.name+" rejects another session token", func(t *testing.T) {
+			req, err := http.NewRequest(route.method, ts.URL+route.path, bytes.NewBufferString(route.body))
+			require.NoError(t, err)
+			req.Header.Set("X-Relay-Sender-Token", tokenB)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		})
+	}
+
+	validState, err := http.NewRequest(http.MethodPost, ts.URL+"/relay/state?session="+sessionA, bytes.NewBufferString(`{"offer":"owned-by-a"}`))
+	require.NoError(t, err)
+	validState.Header.Set("X-Relay-Sender-Token", tokenA)
+	validResp, err := http.DefaultClient.Do(validState)
+	require.NoError(t, err)
+	validResp.Body.Close()
+	assert.Equal(t, http.StatusOK, validResp.StatusCode)
+	assert.NotEqual(t, tokenA, tokenB)
+}
+
+func TestServer_RegisterEndpointRejectsWhenAllSessionSlotsAreBusy(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxSessions = 1
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	firstResp, err := http.Post(ts.URL+"/relay/register", "application/json", nil)
+	require.NoError(t, err)
+	var registration struct {
+		Session string `json:"session"`
+	}
+	require.NoError(t, json.NewDecoder(firstResp.Body).Decode(&registration))
+	firstResp.Body.Close()
+
+	sess := srv.GetSession(registration.Session)
+	require.NotNil(t, sess)
+	pr, pw := io.Pipe()
+	sess.SetPipes(pr, pw)
+	defer sess.ClosePipes(fmt.Errorf("test cleanup"))
+
+	secondResp, err := http.Post(ts.URL+"/relay/register", "application/json", nil)
+	require.NoError(t, err)
+	defer secondResp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, secondResp.StatusCode)
+	assert.Same(t, sess, srv.GetSession(registration.Session))
+}
+
+func TestServer_MaxSessionsEvictsOldestIdleSession(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxSessions = 2
+
+	first := srv.createSession()
+	second := srv.createSession()
+	first.lastUsed.Store(1)
+	second.lastUsed.Store(2)
+
+	third := srv.createSession()
+	require.NotNil(t, third)
+	assert.Nil(t, srv.GetSession(first.ID))
+	assert.NotNil(t, srv.GetSession(second.ID))
+	assert.NotNil(t, srv.GetSession(third.ID))
+}
+
+func TestServer_MaxSessionsRejectsWhenAllSessionsAreBusy(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxSessions = 1
+
+	sess := srv.createSession()
+	pr, pw := io.Pipe()
+	sess.SetPipes(pr, pw)
+	assert.Nil(t, srv.createSession())
+	assert.Same(t, sess, srv.GetSession(sess.ID))
+
+	sess.ClosePipes(nil)
+	pr.Close()
+	pw.Close()
+}
+
+func TestServer_MaxPollersPerSessionReturnsTooManyRequests(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxPollersPerSession = 1
+	sess := srv.createSession()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	pollCtx, cancelPoll := context.WithCancel(context.Background())
+	defer cancelPoll()
+	firstReq, err := http.NewRequestWithContext(pollCtx, http.MethodGet, ts.URL+"/relay/poll?session="+sess.ID, nil)
+	require.NoError(t, err)
+	firstDoneCh := make(chan struct{}, 1)
+	go func() {
+		resp, requestErr := http.DefaultClient.Do(firstReq)
+		if requestErr == nil && resp != nil {
+			resp.Body.Close()
+		}
+		firstDoneCh <- struct{}{}
+	}()
+	require.Eventually(t, func() bool { return sess.ActivePollers() == 1 }, time.Second, 10*time.Millisecond)
+
+	secondReq, err := http.NewRequest(http.MethodGet, ts.URL+"/relay/poll?session="+sess.ID, nil)
+	require.NoError(t, err)
+	secondResp, err := http.DefaultClient.Do(secondReq)
+	require.NoError(t, err)
+	defer secondResp.Body.Close()
+	assert.Equal(t, http.StatusTooManyRequests, secondResp.StatusCode)
+	assert.Equal(t, "1", secondResp.Header.Get("Retry-After"))
+
+	cancelPoll()
+	select {
+	case <-firstDoneCh:
+	case <-time.After(time.Second):
+		t.Fatal("first poll did not close after cancellation")
+	}
+	require.Eventually(t, func() bool { return sess.ActivePollers() == 0 }, time.Second, 10*time.Millisecond)
+}
+
+func TestServer_MaxDataHandlersPerSessionReturnsTooManyRequests(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxDataHandlersPerSession = 1
+	sess := srv.createSession()
+	pr, pw := io.Pipe()
+	sess.SetPipes(pr, pw)
+
+	firstReq := httptest.NewRequest(http.MethodPost, "/relay/data?session="+sess.ID, bytes.NewReader([]byte("first")))
+	firstDone := make(chan int, 1)
+	go func() {
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, firstReq)
+		firstDone <- rr.Code
+	}()
+	require.Eventually(t, func() bool { return sess.ActiveDataHandlers() == 1 }, time.Second, 10*time.Millisecond)
+
+	secondReq := httptest.NewRequest(http.MethodPost, "/relay/data?session="+sess.ID, bytes.NewReader([]byte("second")))
+	secondRR := httptest.NewRecorder()
+	srv.ServeHTTP(secondRR, secondReq)
+	assert.Equal(t, http.StatusTooManyRequests, secondRR.Code)
+	assert.Equal(t, "1", secondRR.Header().Get("Retry-After"))
+
+	sess.ClosePipes(fmt.Errorf("test cleanup"))
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first data handler did not exit after pipe closure")
+	}
+	require.Eventually(t, func() bool { return sess.ActiveDataHandlers() == 0 }, time.Second, 10*time.Millisecond)
+}
+
+func TestServer_MaxPullersPerSessionReturnsTooManyRequests(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxPullersPerSession = 1
+	sess := srv.createSession()
+	pr, pw := io.Pipe()
+	sess.SetUploadPipes(pr, pw)
+
+	firstReq := httptest.NewRequest(http.MethodGet, "/relay/pull?session="+sess.ID, nil)
+	firstDone := make(chan int, 1)
+	go func() {
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, firstReq)
+		firstDone <- rr.Code
+	}()
+	require.Eventually(t, func() bool { return sess.ActivePullers() == 1 }, time.Second, 10*time.Millisecond)
+
+	secondReq := httptest.NewRequest(http.MethodGet, "/relay/pull?session="+sess.ID, nil)
+	secondRR := httptest.NewRecorder()
+	srv.ServeHTTP(secondRR, secondReq)
+	assert.Equal(t, http.StatusTooManyRequests, secondRR.Code)
+	assert.Equal(t, "1", secondRR.Header().Get("Retry-After"))
+
+	sess.CloseUploadPipes(fmt.Errorf("test cleanup"))
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first pull handler did not exit after pipe closure")
+	}
+	require.Eventually(t, func() bool { return sess.ActivePullers() == 0 }, time.Second, 10*time.Millisecond)
 }
 
 func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
@@ -245,6 +558,62 @@ func TestServer_SessionEnumerationRateLimited(t *testing.T) {
 	assert.True(t, rateLimited, "Brute force session enumeration should trigger HTTP 429 Too Many Requests")
 }
 
+func TestServer_RegistrationRateLimitedPerIP(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+		req.RemoteAddr = "198.51.100.20:12345"
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		assert.Equal(t, http.StatusOK, rr.Code, "registration %d should be allowed", i+1)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+	req.RemoteAddr = "198.51.100.20:12345"
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusTooManyRequests, rr.Code)
+	assert.Equal(t, "60", rr.Header().Get("Retry-After"))
+
+	otherIPReq := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+	otherIPReq.RemoteAddr = "198.51.100.21:12345"
+	otherIPRR := httptest.NewRecorder()
+	srv.ServeHTTP(otherIPRR, otherIPReq)
+	assert.Equal(t, http.StatusOK, otherIPRR.Code, "registration limit must be per IP")
+}
+
+func TestServer_RegistrationRateLimitExpiresAndIsSwept(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	ip := "198.51.100.22"
+
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+		req.RemoteAddr = net.JoinHostPort(ip, "12345")
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code)
+	}
+
+	srv.failedAttemptsMu.Lock()
+	srv.registrationAttempts[ip].firstSeen = time.Now().Add(-2 * time.Minute)
+	srv.failedAttemptsMu.Unlock()
+	srv.SweepExpiredFailedAttempts()
+
+	srv.failedAttemptsMu.Lock()
+	_, exists := srv.registrationAttempts[ip]
+	srv.failedAttemptsMu.Unlock()
+	assert.False(t, exists)
+
+	req := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+	req.RemoteAddr = net.JoinHostPort(ip, "12345")
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusOK, rr.Code, "expired registration window should reset")
+}
+
 func TestServer_HandleQR(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
@@ -376,7 +745,7 @@ func TestServer_SessionExpirationClosesUploadPipes(t *testing.T) {
 	assert.Error(t, err, "Pipe reader should return error after session expiration")
 }
 
-func TestServer_ReinitiateUploadClosesOldPipes(t *testing.T) {
+func TestServer_ReinitiateUploadIsRejectedWithoutClosingOldPipes(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
 
@@ -410,15 +779,18 @@ func TestServer_ReinitiateUploadClosesOldPipes(t *testing.T) {
 
 	client := newTestHTTPClient()
 	resp, err := client.Do(req)
-	if err == nil {
-		resp.Body.Close()
-	}
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
 
-	// Verify old pipe pw1/pr1 was closed with error
-	buf := make([]byte, 10)
-	_, errRead := pr1.Read(buf)
-	assert.Error(t, errRead)
-	assert.Contains(t, errRead.Error(), "replaced by new upload request")
+	// The active upload remains intact, so a poller cannot receive one
+	// filename while pulling another upload's bytes.
+	sess.mu.Lock()
+	assert.Equal(t, pr1, sess.UploadPipeR)
+	assert.Equal(t, pw1, sess.UploadPipeW)
+	sess.mu.Unlock()
+	pw1.Close()
+	pr1.Close()
 }
 
 func TestServer_PullCompletionResetsUploadPipes(t *testing.T) {
@@ -1032,6 +1404,7 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 				errChan <- -1
 				return
 			}
+			req.Header.Set("X-Relay-Sender-Token", sess.SenderToken)
 			httpClient := newTestHTTPClient()
 			defer httpClient.CloseIdleConnections()
 
@@ -1332,6 +1705,7 @@ func TestServer_UploadAndPullContextCancellation(t *testing.T) {
 
 		reqPull, err := http.NewRequestWithContext(pullCtx, http.MethodGet, ts.URL+"/relay/pull?session="+sessID, nil)
 		require.NoError(t, err)
+		reqPull.Header.Set("X-Relay-Sender-Token", srv.getSession(sessID).SenderToken)
 
 		pullErrCh := make(chan error, 1)
 		go func() {
@@ -1374,7 +1748,7 @@ func TestServer_UploadAndPullContextCancellation(t *testing.T) {
 	})
 }
 
-func TestServer_RepeatedUploadRequestsClosePreviousPipes(t *testing.T) {
+func TestServer_ConcurrentUploadRequestIsRejectedWithoutReplacingActivePipe(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
 
@@ -1392,27 +1766,16 @@ func TestServer_RepeatedUploadRequestsClosePreviousPipes(t *testing.T) {
 	mw1 := multipart.NewWriter(bodyWriter1)
 
 	go func() {
-		defer bodyWriter1.Close()
 		pw, err := mw1.CreateFormFile("file", "file1.bin")
 		if err != nil {
 			return
 		}
-		buf := make([]byte, 1024)
-		for {
-			select {
-			case <-testCtx.Done():
-				return
-			default:
-				_, errWrite := pw.Write(buf)
-				if errWrite != nil {
-					return
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-		}
+		_, _ = pw.Write([]byte("first upload"))
 	}()
 
-	req1, err := http.NewRequestWithContext(testCtx, http.MethodPost, ts.URL+"/api/upload?s="+sessID, bodyReader1)
+	uploadCtx1, cancelUpload1 := context.WithCancel(testCtx)
+	defer cancelUpload1()
+	req1, err := http.NewRequestWithContext(uploadCtx1, http.MethodPost, ts.URL+"/api/upload?s="+sessID, bodyReader1)
 	require.NoError(t, err)
 	req1.Header.Set("Content-Type", mw1.FormDataContentType())
 	req1.Close = true
@@ -1441,56 +1804,34 @@ func TestServer_RepeatedUploadRequestsClosePreviousPipes(t *testing.T) {
 		return sess.UploadPipeR != nil && sess.UploadPipeW != nil
 	}, 3*time.Second, 10*time.Millisecond)
 
-	bodyReader2, bodyWriter2 := io.Pipe()
-	mw2 := multipart.NewWriter(bodyWriter2)
-	bodyWriter1.Close()
+	var body2 bytes.Buffer
+	mw2 := multipart.NewWriter(&body2)
+	pw2, err := mw2.CreateFormFile("file", "file2.bin")
+	require.NoError(t, err)
+	_, err = pw2.Write([]byte("second upload"))
+	require.NoError(t, err)
+	require.NoError(t, mw2.Close())
 
-	go func() {
-		defer bodyWriter2.Close()
-		pw, err := mw2.CreateFormFile("file", "file2.bin")
-		if err != nil {
-			return
-		}
-		pw.Write([]byte("short file content"))
-		mw2.Close()
-	}()
-
-	uploadCtx2, uploadCancel2 := context.WithCancel(testCtx)
-	req2, err := http.NewRequestWithContext(uploadCtx2, http.MethodPost, ts.URL+"/api/upload?s="+sessID, bodyReader2)
+	req2, err := http.NewRequestWithContext(testCtx, http.MethodPost, ts.URL+"/api/upload?s="+sessID, &body2)
 	require.NoError(t, err)
 	req2.Header.Set("Content-Type", mw2.FormDataContentType())
 	req2.Close = true
 
-	uploadErrCh2 := make(chan error, 1)
-	go func() {
-		resp, err := httpClient.Do(req2)
-		bodyWriter2.Close()
-		if err != nil {
-			uploadErrCh2 <- err
-			return
-		}
-		resp.Body.Close()
-		uploadErrCh2 <- nil
-	}()
+	resp2, err := httpClient.Do(req2)
+	require.NoError(t, err)
+	defer resp2.Body.Close()
+	assert.Equal(t, http.StatusConflict, resp2.StatusCode)
 
+	sess.mu.Lock()
+	assert.Equal(t, firstPipeR, sess.UploadPipeR, "rejected upload must not replace the active pipe")
+	sess.mu.Unlock()
+
+	cancelUpload1()
+	bodyWriter1.CloseWithError(context.Canceled)
 	select {
 	case <-uploadErrCh1:
 	case <-time.After(3 * time.Second):
-		t.Fatal("First upload did not terminate when replaced by second upload")
-	}
-
-	require.Eventually(t, func() bool {
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
-		return sess.UploadPipeR != nil && sess.UploadPipeR != firstPipeR
-	}, 3*time.Second, 10*time.Millisecond, "Upload pipe was not replaced")
-
-	uploadCancel2()
-
-	select {
-	case <-uploadErrCh2:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Second upload did not terminate after context cancellation")
+		t.Fatal("First upload did not terminate after cancellation")
 	}
 }
 
@@ -1931,7 +2272,7 @@ func TestServer_SweepExpiredSessions_ClosesUploadAndDataPipes(t *testing.T) {
 	sess.mu.Unlock()
 }
 
-func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
+func TestServer_HandleUpload_RejectsWhenPreviousPipeIsActive(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
 	ts := httptest.NewServer(srv)
@@ -1955,21 +2296,6 @@ func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
 	require.NoError(t, err)
 	writer.Close()
 
-	// Receiver goroutine to pull the new file once handleUpload replaces prOld
-	go func() {
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			sess.mu.Lock()
-			prNew := sess.UploadPipeR
-			sess.mu.Unlock()
-			if prNew != nil && prNew != prOld {
-				io.ReadAll(prNew)
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}()
-
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+sess.ID, body)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
@@ -1978,15 +2304,16 @@ func TestServer_HandleUpload_OverwritesPreviousPipes(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
 
-	// Verify old pipe was closed
-	buf := make([]byte, 10)
-	_, err = prOld.Read(buf)
-	require.Error(t, err)
-
-	_, err = pwOld.Write([]byte("test"))
-	require.Error(t, err)
+	// The old request stays authoritative; otherwise a poll could receive the
+	// old filename while /relay/pull reads the new request's bytes.
+	sess.mu.Lock()
+	assert.Equal(t, prOld, sess.UploadPipeR)
+	assert.Equal(t, pwOld, sess.UploadPipeW)
+	sess.mu.Unlock()
+	require.NoError(t, pwOld.Close())
+	require.NoError(t, prOld.Close())
 }
 
 func TestServer_HandleUpload_SessionExpirationMidTransfer(t *testing.T) {
@@ -2792,7 +3119,7 @@ func TestServer_SessionSweeperUnblocksUploads(t *testing.T) {
 	}
 }
 
-func TestServer_ReallocatingUploadPipesClosesPreviousPipes(t *testing.T) {
+func TestServer_ReallocatingUploadPipesRejectsPreviousActivePipe(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
 
@@ -2858,36 +3185,30 @@ func TestServer_ReallocatingUploadPipesClosesPreviousPipes(t *testing.T) {
 	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/upload?s="+sess.ID, pr2)
 	req2.Header.Set("Content-Type", mw2.FormDataContentType())
 
-	upload2Done := make(chan struct{})
+	upload2Done := make(chan int, 1)
 	go func() {
 		resp, err := http.DefaultClient.Do(req2)
 		if err == nil {
 			resp.Body.Close()
+			upload2Done <- resp.StatusCode
 		}
-		close(upload2Done)
 	}()
 
 	select {
-	case <-upload1Done:
+	case status := <-upload2Done:
+		assert.Equal(t, http.StatusConflict, status)
 	case <-time.After(2 * time.Second):
-		t.Fatal("First upload request did not unblock when second upload arrived")
+		t.Fatal("Second upload request was not rejected")
 	}
 
-	buf := make([]byte, 10)
-	_, readErr := oldPipeR.Read(buf)
-	require.Error(t, readErr)
-
-	respPull, err := http.Get(ts.URL + "/relay/pull?session=" + sess.ID)
-	require.NoError(t, err)
-	pullData, err := io.ReadAll(respPull.Body)
-	respPull.Body.Close()
-	require.NoError(t, err)
-	assert.Equal(t, "second file data", string(pullData))
-
+	sess.mu.Lock()
+	assert.Equal(t, oldPipeR, sess.UploadPipeR)
+	sess.mu.Unlock()
+	cancel1()
 	select {
-	case <-upload2Done:
+	case <-upload1Done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Second upload request did not finish after pull")
+		t.Fatal("First upload request did not terminate after cancellation")
 	}
 }
 
@@ -3100,7 +3421,7 @@ func TestServer_SweepExpiredSessions_UnblocksUploadAndPullGoroutines(t *testing.
 	}
 }
 
-func TestServer_ReassignUploadPipesClosesPreviousPipes(t *testing.T) {
+func TestServer_ReassignUploadPipesKeepsPreviousPipe(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
 
@@ -3114,23 +3435,6 @@ func TestServer_ReassignUploadPipesClosesPreviousPipes(t *testing.T) {
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
-
-	go func() {
-		for {
-			sess.mu.Lock()
-			pr := sess.UploadPipeR
-			sess.mu.Unlock()
-			if pr != nil && pr != pr1 {
-				resp, err := http.Get(ts.URL + "/relay/pull?session=" + sess.ID)
-				if err == nil {
-					io.ReadAll(resp.Body)
-					resp.Body.Close()
-				}
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}()
 
 	reqR, reqW := io.Pipe()
 	mw := multipart.NewWriter(reqW)
@@ -3152,14 +3456,16 @@ func TestServer_ReassignUploadPipesClosesPreviousPipes(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 
-	_, errRead := pr1.Read(make([]byte, 10))
-	assert.Error(t, errRead, "Previous UploadPipeR should be closed")
-
-	_, errWrite := pw1.Write([]byte("data"))
-	assert.Error(t, errWrite, "Previous UploadPipeW should be closed")
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	sess.mu.Lock()
+	assert.Equal(t, pr1, sess.UploadPipeR, "Previous UploadPipeR should remain authoritative")
+	assert.Equal(t, pw1, sess.UploadPipeW, "Previous UploadPipeW should remain authoritative")
+	sess.mu.Unlock()
+	pw1.Close()
+	pr1.Close()
 }
 
-func TestServer_HandleUploadReplacesActiveUploadPipes(t *testing.T) {
+func TestServer_HandleUploadRejectsActiveUploadPipes(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
 
@@ -3194,7 +3500,7 @@ func TestServer_HandleUploadReplacesActiveUploadPipes(t *testing.T) {
 		return sess.UploadPipeR != nil
 	}, 2*time.Second, 10*time.Millisecond)
 
-	// Start second upload request replacing the first
+	// Start a second upload request while the first is active.
 	respCh2 := make(chan *http.Response, 1)
 	go func() {
 		var body2 bytes.Buffer
@@ -3218,35 +3524,31 @@ func TestServer_HandleUploadReplacesActiveUploadPipes(t *testing.T) {
 		}
 	}()
 
-	// Verify first upload returned error indicating replacement
+	// The second request is rejected, so the first request remains authoritative.
+	select {
+	case resp2 := <-respCh2:
+		require.NotNil(t, resp2)
+		defer resp2.Body.Close()
+		assert.Equal(t, http.StatusConflict, resp2.StatusCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("second upload handler did not reject the active upload")
+	}
+
+	sess.mu.Lock()
+	assert.NotNil(t, sess.UploadPipeR)
+	assert.NotNil(t, sess.UploadPipeW)
+	sess.mu.Unlock()
+	bodyPw1.CloseWithError(context.Canceled)
+
 	select {
 	case resp1 := <-respCh1:
 		if resp1 != nil {
 			defer resp1.Body.Close()
-			assert.Equal(t, http.StatusInternalServerError, resp1.StatusCode)
-			body, _ := io.ReadAll(resp1.Body)
-			assert.Contains(t, string(body), "upload error")
+			assert.NotEqual(t, http.StatusOK, resp1.StatusCode)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("first upload handler did not terminate when replaced")
+		t.Fatal("first upload handler did not terminate after cancellation")
 	}
-
-	// Pull second upload so req2 completes
-	pullResp, err := http.Get(ts.URL + "/relay/pull?session=" + sess.ID)
-	require.NoError(t, err)
-	pullData, err := io.ReadAll(pullResp.Body)
-	pullResp.Body.Close()
-	assert.Equal(t, "second file content", string(pullData))
-
-	select {
-	case resp2 := <-respCh2:
-		defer resp2.Body.Close()
-		assert.Equal(t, http.StatusOK, resp2.StatusCode)
-	case <-time.After(2 * time.Second):
-		t.Fatal("second upload handler did not complete")
-	}
-
-	bodyPw1.Close()
 }
 
 func TestServer_GoroutineLeakPrevention(t *testing.T) {

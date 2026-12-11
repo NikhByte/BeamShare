@@ -1804,6 +1804,15 @@ function hasValidResumeForBackend(backend, expectedOpfsFileName = null) {
   return true;
 }
 
+function hasValidResumeCheckpoint() {
+  return (
+    hasValidResumeForBackend('fsa') ||
+    hasValidResumeForBackend('opfs') ||
+    hasValidResumeForBackend('idb') ||
+    hasValidResumeForBackend('ram')
+  );
+}
+
 function getPreservedOpfsFileName() {
   const data = readResumeRecord();
   if (
@@ -4162,6 +4171,10 @@ function isDirectLocalBackendActive() {
   }
 }
 
+function isRelayReverseUploadDisabled() {
+  return getTransportEncryptionMode() === 'relay' && !isDirectLocalBackendActive();
+}
+
 function shouldDecryptTransport(transport) {
   const mode = getTransportEncryptionMode();
   if (mode === 'legacy' || mode === 'all') return true;
@@ -4940,6 +4953,11 @@ async function handleUploadFile(e) {
     webrtcDataChannel.send("UPLOAD_EOF");
     showDone(file.name, file.size, "WebRTC P2P Upload");
   } else {
+    if (isRelayReverseUploadDisabled()) {
+      showError("Relay reverse upload is disabled until end-to-end encryption is available. Use direct WebRTC or LAN HTTP.");
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
     const formData = new FormData();
     formData.append('file', file);
@@ -5070,8 +5088,18 @@ function showDone(name, size, mode) {
 }
 
 function showError(msg) {
+  if (!hasValidResumeCheckpoint()) {
+    clearResumeCheckpoint();
+  }
   if (activeStorageSink && activeStorageSink.backend === 'sw') {
     activeStorageSink.abort(msg || 'Transfer error');
+  }
+  if (diskWritableStream && !hasValidResumeForBackend('fsa') && !hasValidResumeForBackend('opfs')) {
+    if (typeof diskWritableStream.abort === 'function') {
+      Promise.resolve(diskWritableStream.abort()).catch(() => {});
+    }
+    diskWritableStream = null;
+    diskFileHandle = null;
   }
   if (useIndexedDB && !hasValidResumeForBackend('idb')) {
     clearIDB().catch(console.error);
@@ -5537,9 +5565,16 @@ let senderFile = null;
 let senderPeerConnection = null;
 let senderDataChannel = null;
 let senderSessionID = null;
+let senderControlToken = null;
 let isSenderPolling = false;
 let senderAborted = false;
 let senderEncryptionKey = null;
+
+function senderRelayHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (senderControlToken) headers['X-Relay-Sender-Token'] = senderControlToken;
+  return headers;
+}
 
 function handleSenderFileSelect(file) {
   if (!file) return;
@@ -5555,16 +5590,18 @@ function handleSenderFileSelect(file) {
 
 async function startSenderSharing() {
   senderAborted = false;
+  senderControlToken = null;
   setState('loading');
   setLoadingSub('Registering session on relay server…');
 
   const backend = getBackendURL();
 
   try {
-    const regRes = await safeFetch(`${backend}/relay/register`);
+    const regRes = await safeFetch(`${backend}/relay/register`, { method: 'POST' });
     if (!regRes.ok) throw new Error(`Register failed: HTTP ${regRes.status}`);
     const regData = await regRes.json();
     senderSessionID = regData.session;
+    senderControlToken = regData.sender_token || null;
 
     setLoadingSub('Creating WebRTC peer connection…');
     senderPeerConnection = new RTCPeerConnection({ iceServers: getIceServers({}) });
@@ -5580,7 +5617,7 @@ async function startSenderSharing() {
         try {
           await safeFetch(`${backend}/relay/state?session=${senderSessionID}`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: senderRelayHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ candidates: localCandidates })
           });
         } catch (error) {
@@ -5614,7 +5651,7 @@ async function startSenderSharing() {
     setLoadingSub('Publishing SDP offer to relay…');
     const stateRes = await safeFetch(`${backend}/relay/state?session=${senderSessionID}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: senderRelayHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         offer: senderPeerConnection.localDescription.sdp,
         candidates: localCandidates,
@@ -5675,6 +5712,21 @@ async function startSenderSharing() {
 }
 
 let senderPaused = false;
+const MAX_REVERSE_BUFFER_BYTES = 64 * 1024 * 1024;
+
+function sanitizeReverseFilename(name) {
+  let clean = String(name ?? '')
+    .replace(/\0/g, '')
+    .replace(/[\\/]/g, '/')
+    .split('/')
+    .pop() || '';
+  clean = clean
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[<>:"|?*]/g, '_')
+    .trim();
+  if (!clean || /^\.+$/.test(clean)) return 'upload.bin';
+  return clean.slice(0, 255);
+}
 
 function setupSenderDataChannel(dc = senderDataChannel) {
   if (dc) {
@@ -5697,6 +5749,116 @@ function setupSenderDataChannel(dc = senderDataChannel) {
   let reverseTotal = 0;
   let reverseName = "";
   let reverseChunks = [];
+  let reverseBufferedBytes = 0;
+  let reverseFailed = false;
+  let reverseMessageChain = Promise.resolve();
+
+  const handleReverseMessage = async (e) => {
+    if (typeof e.data === 'string' && e.data.startsWith('UPLOAD_META:')) {
+      const match = /^UPLOAD_META:(.*):(\d+)$/.exec(e.data);
+      if (!match) throw new Error('Invalid reverse upload metadata');
+
+      const total = Number(match[2]);
+      if (!Number.isSafeInteger(total) || total < 0) {
+        throw new Error('Invalid reverse upload size');
+      }
+
+      reverseFailed = false;
+      reverseName = sanitizeReverseFilename(match[1]);
+      reverseTotal = total;
+      reverseReceived = 0;
+      reverseBufferedBytes = 0;
+      reverseChunks = [];
+      reverseStream = null;
+      reverseFileHandle = null;
+
+      document.getElementById('send-link-section')?.classList.add('hidden');
+      document.getElementById('send-progress-section')?.classList.remove('hidden');
+      document.getElementById('send-status-label').textContent = "Receiving P2P file…";
+
+      if (typeof window.showSaveFilePicker === 'function') {
+        try {
+          reverseFileHandle = await window.showSaveFilePicker({ suggestedName: reverseName });
+          reverseStream = await reverseFileHandle.createWritable();
+        } catch (err) {
+          console.warn("Save file picker cancelled or failed", err);
+        }
+      }
+      if (!reverseStream && reverseTotal > MAX_REVERSE_BUFFER_BYTES) {
+        throw new Error(`Reverse transfer is too large for browser memory (${formatBytes(MAX_REVERSE_BUFFER_BYTES)} limit)`);
+      }
+      return;
+    }
+
+    if (reverseFailed) return;
+
+    if (e.data === 'UPLOAD_EOF') {
+      if (reverseTotal !== reverseReceived) {
+        throw new Error(`Reverse transfer ended at ${formatBytes(reverseReceived)} of ${formatBytes(reverseTotal)}`);
+      }
+      if (reverseStream) {
+        await reverseStream.close();
+      } else {
+        const blob = new Blob(reverseChunks);
+        triggerSave(blob, reverseName);
+      }
+      reverseChunks = [];
+      reverseBufferedBytes = 0;
+      reverseFileHandle = null;
+      reverseStream = null;
+      document.getElementById('send-status-label').textContent = "Reverse Transfer Complete!";
+      return;
+    }
+
+    if (!(e.data instanceof ArrayBuffer) && !ArrayBuffer.isView(e.data)) {
+      throw new Error('Invalid reverse upload chunk');
+    }
+    const chunk = new Uint8Array(e.data.buffer || e.data, e.data.byteOffset || 0, e.data.byteLength);
+    if (!reverseName) throw new Error('Reverse upload metadata missing');
+    if (reverseReceived + chunk.byteLength > reverseTotal) {
+      throw new Error('Reverse upload exceeded declared size');
+    }
+    if (reverseStream) {
+      await reverseStream.write(chunk);
+    } else {
+      reverseBufferedBytes += chunk.byteLength;
+      if (reverseBufferedBytes > MAX_REVERSE_BUFFER_BYTES) {
+        throw new Error(`Reverse transfer is too large for browser memory (${formatBytes(MAX_REVERSE_BUFFER_BYTES)} limit)`);
+      }
+      reverseChunks.push(chunk);
+    }
+    reverseReceived += chunk.byteLength;
+
+    const progressCircle = document.getElementById('send-progress-circle');
+    const progressPct = document.getElementById('send-progress-pct');
+    const statsEl = document.getElementById('send-stats');
+
+    if (reverseTotal > 0) {
+      const progress = reverseReceived / reverseTotal;
+      if (progressPct) progressPct.textContent = `${Math.round(progress * 100)}%`;
+      if (progressCircle) {
+        progressCircle.style.strokeDashoffset = 263.9 - (263.9 * progress);
+      }
+      if (statsEl) statsEl.textContent = `${formatBytes(reverseReceived)} / ${formatBytes(reverseTotal)}`;
+    }
+  };
+
+  const queueReverseMessage = (e) => {
+    reverseMessageChain = reverseMessageChain.then(() => handleReverseMessage(e)).catch(async (err) => {
+      reverseFailed = true;
+      reverseChunks = [];
+      reverseBufferedBytes = 0;
+      if (reverseStream && typeof reverseStream.abort === 'function') {
+        try { await reverseStream.abort(); } catch (_) {}
+      }
+      reverseStream = null;
+      reverseFileHandle = null;
+      console.error("Reverse WebRTC upload failed:", err);
+      try { channel.close(); } catch (_) {}
+      showError(`Reverse transfer failed: ${err.message || String(err)}`);
+    });
+    return reverseMessageChain;
+  };
 
   channel.onmessage = async (e) => {
     if (typeof e.data === 'string') {
@@ -5730,55 +5892,12 @@ function setupSenderDataChannel(dc = senderDataChannel) {
       } else if (e.data === 'RESUME') {
         senderPaused = false;
       } else if (e.data.startsWith('UPLOAD_META:')) {
-        const parts = e.data.split(':');
-        reverseName = parts[1];
-        reverseTotal = parseInt(parts[2], 10);
-        reverseReceived = 0;
-        reverseChunks = [];
-        
-        document.getElementById('send-link-section').classList.add('hidden');
-        document.getElementById('send-progress-section').classList.remove('hidden');
-        document.getElementById('send-status-label').textContent = "Receiving P2P file…";
-        
-        if (typeof window.showSaveFilePicker === 'function') {
-          try {
-            reverseFileHandle = await window.showSaveFilePicker({ suggestedName: reverseName });
-            reverseStream = await reverseFileHandle.createWritable();
-          } catch (err) {
-            console.warn("Save file picker cancelled or failed", err);
-          }
-        }
+        await queueReverseMessage(e);
       } else if (e.data === 'UPLOAD_EOF') {
-        if (reverseStream) {
-          await reverseStream.close();
-        } else {
-          const blob = new Blob(reverseChunks);
-          triggerSave(blob, reverseName);
-        }
-        document.getElementById('send-status-label').textContent = "Reverse Transfer Complete!";
+        await queueReverseMessage(e);
       }
     } else {
-      // Binary chunk
-      const chunk = new Uint8Array(e.data);
-      if (reverseStream) {
-        await reverseStream.write(chunk);
-      } else {
-        reverseChunks.push(chunk);
-      }
-      reverseReceived += chunk.byteLength;
-      
-      const progressCircle = document.getElementById('send-progress-circle');
-      const progressPct = document.getElementById('send-progress-pct');
-      const statsEl = document.getElementById('send-stats');
-      
-      if (reverseTotal > 0) {
-        const progress = reverseReceived / reverseTotal;
-        if (progressPct) progressPct.textContent = `${Math.round(progress * 100)}%`;
-        if (progressCircle) {
-          progressCircle.style.strokeDashoffset = 263.9 - (263.9 * progress);
-        }
-        if (statsEl) statsEl.textContent = `${formatBytes(reverseReceived)} / ${formatBytes(reverseTotal)}`;
-      }
+      await queueReverseMessage(e);
     }
   };
 
@@ -5911,7 +6030,9 @@ async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConn
 
   while (isSenderPolling && !senderAborted) {
     try {
-      const pollRes = await safeFetch(`${backend}/relay/poll?session=${senderSessionID}`);
+      const pollRes = await safeFetch(`${backend}/relay/poll?session=${senderSessionID}`, {
+        headers: senderRelayHeaders()
+      });
       if (!pollRes.ok) {
         if (pollRes.status === 404 || pollRes.status === 410) {
           break;
@@ -6020,6 +6141,7 @@ async function streamFileToHTTP(backend) {
       try {
         const res = await fetch(`${backend}/relay/data?session=${senderSessionID}`, {
           method: 'POST',
+          headers: senderRelayHeaders(),
           body: stream,
           duplex: 'half'
         });
@@ -6075,6 +6197,7 @@ async function streamFileToHTTP(backend) {
     });
 
     xhr.open('POST', `${backend}/relay/data?session=${senderSessionID}`, true);
+    if (senderControlToken) xhr.setRequestHeader('X-Relay-Sender-Token', senderControlToken);
     xhr.send(payload);
     await uploadPromise;
 
@@ -6130,7 +6253,7 @@ async function receiveFileFromHTTP(backend, filename) {
       return;
     }
 
-    const res = await safeFetch(url);
+    const res = await safeFetch(url, { headers: senderRelayHeaders() });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     
     document.getElementById('send-status-label').textContent = "Downloading file…";
@@ -6168,6 +6291,7 @@ async function receiveFileFromHTTP(backend, filename) {
 
 function stopSenderSharing() {
   senderAborted = true;
+  senderControlToken = null;
   isSenderPolling = false;
   
   if (senderDataChannel) {
@@ -6711,8 +6835,10 @@ if (typeof module !== 'undefined' && module.exports) {
     renderQRCode,
     renderQRElements,
     showDone,
+    showError,
     handleSenderFileSelect,
     startSenderSharing,
+    handleUploadFile,
     setupSenderDataChannel,
     startSenderPolling,
     stopSenderSharing,
@@ -6737,15 +6863,16 @@ if (typeof module !== 'undefined' && module.exports) {
     startHTTPDownload,
     startWebRTC,
     fetchMetaAndShowReady,
-    showError,
     extractKeyFragment,
     parseDecryptionKeyFromHash,
     getTransportEncryptionMode,
+    isRelayReverseUploadDisabled,
     shouldDecryptTransport,
     supportsStreamingRequestBodies,
     parseSessionInput,
     getIceServers,
     renderClientQRCode,
-    captureIncomingDataChannel
+    captureIncomingDataChannel,
+    sanitizeReverseFilename
   };
 }
