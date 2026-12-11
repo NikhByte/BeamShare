@@ -2974,6 +2974,10 @@ function isDirectLocalBackendActive() {
   }
 }
 
+function isRelayReverseUploadDisabled() {
+  return getTransportEncryptionMode() === 'relay' && !isDirectLocalBackendActive();
+}
+
 function shouldDecryptTransport(transport) {
   const mode = getTransportEncryptionMode();
   if (mode === 'legacy' || mode === 'all') return true;
@@ -3897,6 +3901,11 @@ async function handleUploadFile(e) {
     webrtcDataChannel.send("UPLOAD_EOF");
     showDone(file.name, file.size, "WebRTC P2P Upload");
   } else {
+    if (isRelayReverseUploadDisabled()) {
+      showError("Relay reverse upload is disabled until end-to-end encryption is available. Use direct WebRTC or LAN HTTP.");
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
     const formData = new FormData();
     formData.append('file', file);
@@ -5717,6 +5726,7 @@ if (typeof module !== 'undefined' && module.exports) {
     showDone,
     handleSenderFileSelect,
     startSenderSharing,
+    handleUploadFile,
     setupSenderDataChannel,
     startSenderPolling,
     stopSenderSharing,
@@ -5728,6 +5738,7 @@ if (typeof module !== 'undefined' && module.exports) {
     extractKeyFragment,
     parseDecryptionKeyFromHash,
     getTransportEncryptionMode,
+    isRelayReverseUploadDisabled,
     shouldDecryptTransport,
     supportsStreamingRequestBodies,
     parseSessionInput,

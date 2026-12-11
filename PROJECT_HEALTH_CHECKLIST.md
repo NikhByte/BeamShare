@@ -79,6 +79,8 @@ transfers less reliable.
 - 2026-12-11: Reconciled the stale relay method-guard checklist entry against `main`: focused normal and race tests pass for POST-only register/state/data and GET-only poll/pull, with 405 plus `Allow` on invalid methods. No production code changed; per-session data/pull bounds are next.
 - 2026-12-11: Added and stress-tested per-session relay data/pull handler bounds. `/relay/data` and `/relay/pull` now allow one active handler by default and return retryable 429s for excess callers; pending downloads/pipes remain single-slot and bodies stream without relay-side accumulation. Focused tests pass normally, under race, and 20 repetitions under race.
 - 2026-12-11: Added registration rate limiting to the existing failed-lookup limiter: 30 attempts per IP per minute, bounded cleanup, and `429 Retry-After: 60` on excess registration attempts. Focused isolation/expiry tests pass normally, under race, and 20 repetitions under race. Reverse browser-to-CLI relay encryption remains open.
+- 2026-12-11: Audited browser-to-CLI relay reverse upload and confirmed the browser multipart body is plaintext to the relay while the CLI saves the raw pull stream. Disabled only that unsafe HTTP fallback with a visible error and documented direct WebRTC/LAN as the supported alternatives. Added a jsdom regression proving no XMLHttpRequest is attempted; no new transport or speculative fallback was added.
+- 2026-12-11: Rejected concurrent relay reverse-upload requests with `409 Conflict` while an active upload pipe exists, preserving the original filename/pipe pairing. Updated stale replacement tests to assert pipe preservation; focused relay race and full repository race gates pass.
 
 ## Commands for Manual Verification
 
