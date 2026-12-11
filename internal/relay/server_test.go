@@ -113,6 +113,99 @@ func TestServer_SenderControlTokenDoesNotLeakIntoReceiverAccess(t *testing.T) {
 	assert.Equal(t, http.StatusOK, metaResp.StatusCode)
 }
 
+func TestServer_RelayControlAuthCoversAllRoutesAndIsolatesSessions(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	register := func() (string, string) {
+		resp, err := http.Post(ts.URL+"/relay/register", "application/json", nil)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var registration struct {
+			Session     string `json:"session"`
+			SenderToken string `json:"sender_token"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&registration))
+		return registration.Session, registration.SenderToken
+	}
+
+	sessionA, tokenA := register()
+	_, tokenB := register()
+	routes := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{name: "state", method: http.MethodPost, path: "/relay/state?session=" + sessionA, body: `{"offer":"offer"}`},
+		{name: "poll", method: http.MethodGet, path: "/relay/poll?session=" + sessionA},
+		{name: "data", method: http.MethodPost, path: "/relay/data?session=" + sessionA, body: "data"},
+		{name: "pull", method: http.MethodGet, path: "/relay/pull?session=" + sessionA},
+	}
+
+	for _, route := range routes {
+		route := route
+		t.Run(route.name+" rejects missing token", func(t *testing.T) {
+			req, err := http.NewRequest(route.method, ts.URL+route.path, bytes.NewBufferString(route.body))
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		})
+
+		t.Run(route.name+" rejects another session token", func(t *testing.T) {
+			req, err := http.NewRequest(route.method, ts.URL+route.path, bytes.NewBufferString(route.body))
+			require.NoError(t, err)
+			req.Header.Set("X-Relay-Sender-Token", tokenB)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			resp.Body.Close()
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		})
+	}
+
+	validState, err := http.NewRequest(http.MethodPost, ts.URL+"/relay/state?session="+sessionA, bytes.NewBufferString(`{"offer":"owned-by-a"}`))
+	require.NoError(t, err)
+	validState.Header.Set("X-Relay-Sender-Token", tokenA)
+	validResp, err := http.DefaultClient.Do(validState)
+	require.NoError(t, err)
+	validResp.Body.Close()
+	assert.Equal(t, http.StatusOK, validResp.StatusCode)
+	assert.NotEqual(t, tokenA, tokenB)
+}
+
+func TestServer_RegisterEndpointRejectsWhenAllSessionSlotsAreBusy(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxSessions = 1
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	firstResp, err := http.Post(ts.URL+"/relay/register", "application/json", nil)
+	require.NoError(t, err)
+	var registration struct {
+		Session string `json:"session"`
+	}
+	require.NoError(t, json.NewDecoder(firstResp.Body).Decode(&registration))
+	firstResp.Body.Close()
+
+	sess := srv.GetSession(registration.Session)
+	require.NotNil(t, sess)
+	pr, pw := io.Pipe()
+	sess.SetPipes(pr, pw)
+	defer sess.ClosePipes(fmt.Errorf("test cleanup"))
+
+	secondResp, err := http.Post(ts.URL+"/relay/register", "application/json", nil)
+	require.NoError(t, err)
+	defer secondResp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, secondResp.StatusCode)
+	assert.Same(t, sess, srv.GetSession(registration.Session))
+}
+
 func TestServer_MaxSessionsEvictsOldestIdleSession(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
