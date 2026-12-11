@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 3 relay resource-bound audit after merged auth/session/poll and reverse-upload hardening. Method guards are verified; the next active item is per-session data/pull resource bounds. No Jules PR is in scope.
+- **Current Phase:** Recovery Phase 3 relay resource-bound audit after merged auth/session/poll and reverse-upload hardening. Method guards are verified; per-session data/pull handler and byte bounds are now covered. The next active item is registration/failed-lookup rate-limit verification. No Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -50,6 +50,7 @@
 - **Data/Pull Resource Audit (2026-12-11):** Reviewed the remaining relay data/pull paths. Pending downloads are single-slot, upload/download use one pipe pair per direction with replacement/close semantics, request bodies stream rather than accumulate, and signaling/state/frame inputs are already bounded. No additional quota was added because a naive concurrent-stream cap would break the existing replacement behavior; reverse-upload encryption/identity hardening remains the safer next item.
 - **Reverse WebRTC Upload Hardening (2026-12-11, merged PR #288 as `2101f487`):** Serialized reverse-upload metadata, chunks, and EOF behind one promise chain so a delayed save picker cannot race writes or completion. Sanitized browser-provided filenames, rejected declared-size mismatches, and capped the no-picker in-memory fallback at 64 MiB with a visible failure. Added jsdom regressions for picker ordering, filename sanitization, and the memory cap; no relay transport or speculative fallback was added.
 - **Relay Method Guards (2026-12-11, already present on `main`):** Verified register/state/data require POST and poll/pull require GET; invalid methods return 405 with `Allow`, covered by `TestServer_RelayRoutesRejectUnexpectedMethods` under normal and race tests. Reconciled the stale unchecked recovery-plan entry without changing relay code.
+- **Per-Session Data/Pull Bounds (2026-12-11, branch `codex/recovery-phase3-data-pull-bounds`):** Added configurable default-one active handler slots for `/relay/data` and `/relay/pull`; excess handlers receive `429 Retry-After: 1` without interrupting the active pipe. Existing single-slot pending-download/upload/data pipe ownership and streaming/no-accumulation behavior remain intact. Added normal, race, and 20x race stress regressions.
 
 ## 3. Current State & Blockers
 
@@ -87,7 +88,7 @@
 - [x] **Enforce relay control-route methods (`internal/relay/server.go`):** register/state/data require POST; poll/pull require GET; invalid methods return 405 with an `Allow` header and focused normal/race tests pass.
 - [x] **Bound active relay sessions (`internal/relay/server.go`):** Added configurable `MaxSessions` (default 1000), expired-first reclamation, oldest-idle eviction, and 503 rejection when all sessions are busy.
 - [x] **Bound per-session long-poll handlers (`internal/relay/server.go`):** Added configurable `MaxPollersPerSession` (default 32), `429 Retry-After: 1` on excess polls, and cancellation-safe slot release.
-- [ ] **Bound per-session data/pull handlers and bytes (`internal/relay/server.go`):** Add explicit pipe/concurrent-stream/buffer limits without interrupting an active transfer.
+- [x] **Bound per-session data/pull handlers and bytes (`internal/relay/server.go`):** `/relay/data` and `/relay/pull` have configurable default-one active handler slots with `429 Retry-After: 1` for excess callers. Pending downloads and each direction's pipe pair remain single-slot/replacement-owned; data/pull bodies stream through `io.Pipe` without accumulating server buffers.
 - [x] **Bound WebRTC signaling & reverse-upload memory (`internal/signaling/signaling.go`, `internal/assets/web/app.js`):** `/api/signal/answer` retains its tested 1 MiB limit. Reverse metadata/chunks/EOF are serialized, `reverseName` is sanitized, and the no-picker `reverseChunks` fallback is capped at 64 MiB; oversized transfers fail visibly before buffering.
 - [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
 - [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage and verify reverse relay upload encryption/error handling.
@@ -131,14 +132,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 3 per-session data/pull resource bounds
-Status: method-guard reconciliation complete; next item not-started
-Branch and HEAD: `codex/recovery-phase3-method-guards` from `origin/main` at `2101f48`
-Files changed: recovery documentation only; no relay code changed
+Active item: Phase 3 per-session registration/failed-lookup rate limits
+Status: data/pull handler-bound implementation complete; protected PR verification pending
+Branch and HEAD: `codex/recovery-phase3-data-pull-bounds` from `origin/main` at `50c90fa`
+Files changed: `internal/relay/server.go`, `internal/relay/server_test.go`, and the three recovery documents
 Invariant being protected: a session cannot accumulate unbounded data/pull handlers or bytes, while an active transfer remains uninterrupted and replacement semantics stay correct.
-Evidence/reproducer: method guards already exist and passed focused normal/race tests. The prior resource audit found one pending download slot, one pipe pair per direction, streaming request bodies, and bounded state/frame inputs; explicit quotas for remaining handlers/bytes are still not implemented.
-Tests already run and exact results: `go test ./internal/relay -run TestServer_RelayRoutesRejectUnexpectedMethods -count=1` and its `-race` variant both pass.
-Tests still required: reproduce or establish the remaining data/pull invariant, add only a compatible bound if needed, then run the full release gate.
+Evidence/reproducer: concurrent `/relay/data` and `/relay/pull` handlers previously shared the same pipe pair; the new default-one slots reject the second handler without replacing or closing the active transfer. `io.Pipe` keeps data streaming rather than buffering it in the relay.
+Tests already run and exact results: focused normal/race tests pass; the focused pair also passes 20 repetitions under `-race`.
+Tests still required: run the full release gate, inspect protected checks, merge only when green, then verify the existing registration/failed-lookup rate limiter.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: inspect `internal/relay/server.go` data/pull ownership and tests, then choose the smallest compatible per-session bound or document why the existing single-slot/streaming limits are sufficient.
+Exact next command or edit: run the full local gates, open the protected PR, then inspect `recordFailedAttempt`/`checkFailedAttempts` and their tests before changing anything.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.

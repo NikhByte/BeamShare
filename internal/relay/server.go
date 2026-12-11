@@ -54,10 +54,12 @@ type Session struct {
 	mu        sync.Mutex
 	closed    bool
 
-	pendingDownload *DownloadRequest
-	downloadNotify  chan struct{}
-	activePollers   atomic.Int32
-	lastUsed        atomic.Int64
+	pendingDownload    *DownloadRequest
+	downloadNotify     chan struct{}
+	activePollers      atomic.Int32
+	activeDataHandlers atomic.Int32
+	activePullers      atomic.Int32
+	lastUsed           atomic.Int64
 }
 
 func (s *Session) tryAcquirePoller(limit int) bool {
@@ -78,6 +80,37 @@ func (s *Session) tryAcquirePoller(limit int) bool {
 // ActivePollers returns the number of active long-polling connections waiting on the session.
 func (s *Session) ActivePollers() int {
 	return int(s.activePollers.Load())
+}
+
+func tryAcquireHandler(counter *atomic.Int32, limit int) bool {
+	if limit <= 0 {
+		limit = 1
+	}
+	for {
+		current := counter.Load()
+		if int(current) >= limit {
+			return false
+		}
+		if counter.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
+func (s *Session) tryAcquireDataHandler(limit int) bool {
+	return tryAcquireHandler(&s.activeDataHandlers, limit)
+}
+
+func (s *Session) tryAcquirePuller(limit int) bool {
+	return tryAcquireHandler(&s.activePullers, limit)
+}
+
+func (s *Session) ActiveDataHandlers() int {
+	return int(s.activeDataHandlers.Load())
+}
+
+func (s *Session) ActivePullers() int {
+	return int(s.activePullers.Load())
 }
 
 func (s *Session) Close(err error) {
@@ -411,24 +444,26 @@ type failedAttempt struct {
 const maxFailedAttemptsEntries = 10000
 
 type Server struct {
-	sessions                 map[string]*Session
-	expiredSessions          map[string]time.Time
-	sessionTTL               time.Duration
-	cleanupInterval          time.Duration
-	UploadTimeout            time.Duration
-	uploadTimeout            time.Duration
-	rateLimitWindow          time.Duration
-	rateLimitCleanupInterval time.Duration
-	stopChan                 chan struct{}
-	ticker                   *time.Ticker
-	rateLimitTicker          *time.Ticker
-	wg                       sync.WaitGroup
-	SessionIDGenerator       func() string
-	mu                       sync.Mutex
-	failedAttemptsMu         sync.Mutex
-	failedAttempts           map[string]*failedAttempt
-	MaxSessions              int
-	MaxPollersPerSession     int
+	sessions                  map[string]*Session
+	expiredSessions           map[string]time.Time
+	sessionTTL                time.Duration
+	cleanupInterval           time.Duration
+	UploadTimeout             time.Duration
+	uploadTimeout             time.Duration
+	rateLimitWindow           time.Duration
+	rateLimitCleanupInterval  time.Duration
+	stopChan                  chan struct{}
+	ticker                    *time.Ticker
+	rateLimitTicker           *time.Ticker
+	wg                        sync.WaitGroup
+	SessionIDGenerator        func() string
+	mu                        sync.Mutex
+	failedAttemptsMu          sync.Mutex
+	failedAttempts            map[string]*failedAttempt
+	MaxSessions               int
+	MaxPollersPerSession      int
+	MaxDataHandlersPerSession int
+	MaxPullersPerSession      int
 }
 
 func NewServer() *Server {
@@ -441,16 +476,18 @@ func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
 		rlInterval = cleanupInterval
 	}
 	s := &Server{
-		sessions:                 make(map[string]*Session),
-		failedAttempts:           make(map[string]*failedAttempt),
-		sessionTTL:               ttl,
-		cleanupInterval:          cleanupInterval,
-		UploadTimeout:            30 * time.Second,
-		rateLimitWindow:          1 * time.Minute,
-		rateLimitCleanupInterval: rlInterval,
-		MaxSessions:              1000,
-		MaxPollersPerSession:     32,
-		stopChan:                 make(chan struct{}),
+		sessions:                  make(map[string]*Session),
+		failedAttempts:            make(map[string]*failedAttempt),
+		sessionTTL:                ttl,
+		cleanupInterval:           cleanupInterval,
+		UploadTimeout:             30 * time.Second,
+		rateLimitWindow:           1 * time.Minute,
+		rateLimitCleanupInterval:  rlInterval,
+		MaxSessions:               1000,
+		MaxPollersPerSession:      32,
+		MaxDataHandlersPerSession: 1,
+		MaxPullersPerSession:      1,
+		stopChan:                  make(chan struct{}),
 	}
 	s.startSweeper()
 	return s
@@ -1131,6 +1168,16 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		return
 	}
+	maxHandlers := s.MaxDataHandlersPerSession
+	if maxHandlers <= 0 {
+		maxHandlers = 1
+	}
+	if !sess.tryAcquireDataHandler(maxHandlers) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many active data handlers for session", http.StatusTooManyRequests)
+		return
+	}
+	defer sess.activeDataHandlers.Add(-1)
 
 	sess.mu.Lock()
 	pw := sess.DataPipeW
@@ -2148,6 +2195,16 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		return
 	}
+	maxPullers := s.MaxPullersPerSession
+	if maxPullers <= 0 {
+		maxPullers = 1
+	}
+	if !sess.tryAcquirePuller(maxPullers) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many active pull handlers for session", http.StatusTooManyRequests)
+		return
+	}
+	defer sess.activePullers.Add(-1)
 
 	sess.mu.Lock()
 	pr := sess.UploadPipeR

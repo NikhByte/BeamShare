@@ -184,6 +184,70 @@ func TestServer_MaxPollersPerSessionReturnsTooManyRequests(t *testing.T) {
 	require.Eventually(t, func() bool { return sess.ActivePollers() == 0 }, time.Second, 10*time.Millisecond)
 }
 
+func TestServer_MaxDataHandlersPerSessionReturnsTooManyRequests(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxDataHandlersPerSession = 1
+	sess := srv.createSession()
+	pr, pw := io.Pipe()
+	sess.SetPipes(pr, pw)
+
+	firstReq := httptest.NewRequest(http.MethodPost, "/relay/data?session="+sess.ID, bytes.NewReader([]byte("first")))
+	firstDone := make(chan int, 1)
+	go func() {
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, firstReq)
+		firstDone <- rr.Code
+	}()
+	require.Eventually(t, func() bool { return sess.ActiveDataHandlers() == 1 }, time.Second, 10*time.Millisecond)
+
+	secondReq := httptest.NewRequest(http.MethodPost, "/relay/data?session="+sess.ID, bytes.NewReader([]byte("second")))
+	secondRR := httptest.NewRecorder()
+	srv.ServeHTTP(secondRR, secondReq)
+	assert.Equal(t, http.StatusTooManyRequests, secondRR.Code)
+	assert.Equal(t, "1", secondRR.Header().Get("Retry-After"))
+
+	sess.ClosePipes(fmt.Errorf("test cleanup"))
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first data handler did not exit after pipe closure")
+	}
+	require.Eventually(t, func() bool { return sess.ActiveDataHandlers() == 0 }, time.Second, 10*time.Millisecond)
+}
+
+func TestServer_MaxPullersPerSessionReturnsTooManyRequests(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxPullersPerSession = 1
+	sess := srv.createSession()
+	pr, pw := io.Pipe()
+	sess.SetUploadPipes(pr, pw)
+
+	firstReq := httptest.NewRequest(http.MethodGet, "/relay/pull?session="+sess.ID, nil)
+	firstDone := make(chan int, 1)
+	go func() {
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, firstReq)
+		firstDone <- rr.Code
+	}()
+	require.Eventually(t, func() bool { return sess.ActivePullers() == 1 }, time.Second, 10*time.Millisecond)
+
+	secondReq := httptest.NewRequest(http.MethodGet, "/relay/pull?session="+sess.ID, nil)
+	secondRR := httptest.NewRecorder()
+	srv.ServeHTTP(secondRR, secondReq)
+	assert.Equal(t, http.StatusTooManyRequests, secondRR.Code)
+	assert.Equal(t, "1", secondRR.Header().Get("Retry-After"))
+
+	sess.CloseUploadPipes(fmt.Errorf("test cleanup"))
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first pull handler did not exit after pipe closure")
+	}
+	require.Eventually(t, func() bool { return sess.ActivePullers() == 0 }, time.Second, 10*time.Millisecond)
+}
+
 func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 	relayServer := NewServer()
 	defer relayServer.Stop()
