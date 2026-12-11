@@ -112,6 +112,39 @@ func TestServer_SenderControlTokenDoesNotLeakIntoReceiverAccess(t *testing.T) {
 	assert.Equal(t, http.StatusOK, metaResp.StatusCode)
 }
 
+func TestServer_MaxSessionsEvictsOldestIdleSession(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxSessions = 2
+
+	first := srv.createSession()
+	second := srv.createSession()
+	first.lastUsed.Store(1)
+	second.lastUsed.Store(2)
+
+	third := srv.createSession()
+	require.NotNil(t, third)
+	assert.Nil(t, srv.GetSession(first.ID))
+	assert.NotNil(t, srv.GetSession(second.ID))
+	assert.NotNil(t, srv.GetSession(third.ID))
+}
+
+func TestServer_MaxSessionsRejectsWhenAllSessionsAreBusy(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxSessions = 1
+
+	sess := srv.createSession()
+	pr, pw := io.Pipe()
+	sess.SetPipes(pr, pw)
+	assert.Nil(t, srv.createSession())
+	assert.Same(t, sess, srv.GetSession(sess.ID))
+
+	sess.ClosePipes(nil)
+	pr.Close()
+	pw.Close()
+}
+
 func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 	relayServer := NewServer()
 	defer relayServer.Stop()

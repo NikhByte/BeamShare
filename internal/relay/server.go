@@ -57,6 +57,7 @@ type Session struct {
 	pendingDownload *DownloadRequest
 	downloadNotify  chan struct{}
 	activePollers   atomic.Int32
+	lastUsed        atomic.Int64
 }
 
 // ActivePollers returns the number of active long-polling connections waiting on the session.
@@ -411,6 +412,7 @@ type Server struct {
 	mu                       sync.Mutex
 	failedAttemptsMu         sync.Mutex
 	failedAttempts           map[string]*failedAttempt
+	MaxSessions              int
 }
 
 func NewServer() *Server {
@@ -430,6 +432,7 @@ func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
 		UploadTimeout:            30 * time.Second,
 		rateLimitWindow:          1 * time.Minute,
 		rateLimitCleanupInterval: rlInterval,
+		MaxSessions:              1000,
 		stopChan:                 make(chan struct{}),
 	}
 	s.startSweeper()
@@ -583,7 +586,11 @@ func (s *Server) GetSession(id string) *Session {
 }
 
 func (s *Server) getSession(id string) *Session {
-	return s.GetSession(id)
+	sess := s.GetSession(id)
+	if sess != nil {
+		sess.lastUsed.Store(time.Now().UnixNano())
+	}
+	return sess
 }
 
 func (s *Server) getUploadTimeout() time.Duration {
@@ -735,7 +742,6 @@ func (s *Server) getSenderSession(w http.ResponseWriter, r *http.Request) *Sessi
 
 func (s *Server) createSession() *Session {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if s.sessions == nil {
 		s.sessions = make(map[string]*Session)
@@ -747,6 +753,21 @@ func (s *Server) createSession() *Session {
 		s.cleanupInterval = 1 * time.Minute
 	}
 	s.startSweeperLocked()
+	maxSessions := s.MaxSessions
+	if maxSessions <= 0 {
+		maxSessions = 1000
+	}
+	var evicted *Session
+	if len(s.sessions) >= maxSessions {
+		evicted = s.evictIdleSessionLocked(time.Now())
+		if len(s.sessions) >= maxSessions {
+			s.mu.Unlock()
+			if evicted != nil {
+				evicted.Close(fmt.Errorf("session evicted at relay capacity"))
+			}
+			return nil
+		}
+	}
 
 	var id string
 	for {
@@ -774,10 +795,50 @@ func (s *Server) createSession() *Session {
 		ctx:            ctx,
 		cancel:         cancel,
 	}
+	sess.lastUsed.Store(time.Now().UnixNano())
 	delete(s.expiredSessions, id)
 	s.sessions[id] = sess
+	s.mu.Unlock()
+	if evicted != nil {
+		evicted.Close(fmt.Errorf("session evicted at relay capacity"))
+	}
 
 	return sess
+}
+
+func (s *Server) evictIdleSessionLocked(now time.Time) *Session {
+	var candidateID string
+	var candidate *Session
+	var candidateLastUsed int64
+	for id, sess := range s.sessions {
+		sess.mu.Lock()
+		expired := !sess.expiresAt.IsZero() && now.After(sess.expiresAt)
+		busy := sess.pendingDownload != nil || sess.DataPipeR != nil || sess.DataPipeW != nil || sess.UploadPipeR != nil || sess.UploadPipeW != nil || sess.activePollers.Load() > 0
+		lastUsed := sess.lastUsed.Load()
+		sess.mu.Unlock()
+		if busy && !expired {
+			continue
+		}
+		if expired || candidate == nil || lastUsed < candidateLastUsed {
+			candidateID = id
+			candidate = sess
+			candidateLastUsed = lastUsed
+			if expired {
+				break
+			}
+		}
+	}
+	if candidate == nil {
+		return nil
+	}
+	delete(s.sessions, candidateID)
+	if s.expiredSessions == nil {
+		s.expiredSessions = make(map[string]time.Time)
+	}
+	if len(s.expiredSessions) < maxFailedAttemptsEntries {
+		s.expiredSessions[candidateID] = now
+	}
+	return candidate
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -823,6 +884,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := s.createSession()
+	if sess == nil {
+		http.Error(w, "relay session capacity reached", http.StatusServiceUnavailable)
+		return
+	}
 	b := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, b); err != nil {
 		http.Error(w, "unable to create sender credentials", http.StatusInternalServerError)
@@ -927,6 +992,7 @@ func (s *Server) lookupPollSession(id string) (*Session, bool) {
 	defer s.mu.Unlock()
 	if s.sessions != nil {
 		if sess, ok := s.sessions[id]; ok {
+			sess.lastUsed.Store(time.Now().UnixNano())
 			return sess, false
 		}
 	}
