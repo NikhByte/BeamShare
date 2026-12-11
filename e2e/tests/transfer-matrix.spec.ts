@@ -285,6 +285,99 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
+  test('Resumed LAN HTTP transfer preserves the exact source hash', async ({ page }) => {
+    let beamInstance: BeamSenderInstance | null = null;
+    const resumeOffset = 16 * 1024;
+    const opfsFileName = 'beam_test_resume_prefix';
+    try {
+      beamInstance = startBeamSender({ filePath: testFilePath });
+      const parsed = await beamInstance.parsedPromise;
+
+      // Hold bootstrap while a real OPFS partial file and resume record are
+      // prepared. The next reload exercises the production resume path.
+      await page.addInitScript(() => {
+        if (!sessionStorage.getItem('__beam_resume_prepared')) {
+          (window as any).__BEAM_TEST_ENV__ = true;
+        }
+      });
+      await page.goto(parsed.localURL);
+      await page.evaluate(async ({ fileName, offset, prefix }) => {
+        const root = await (navigator.storage as any).getDirectory();
+        const handle = await root.getFileHandle(fileName, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(new Uint8Array(prefix));
+        await writable.close();
+        localStorage.setItem('beam_resume', JSON.stringify({
+          name: 'test-transfer-payload.bin',
+          size: 64 * 1024,
+          offset,
+          opfsFileName: fileName,
+        }));
+        sessionStorage.setItem('__beam_resume_prepared', '1');
+        delete (window as any).__BEAM_TEST_ENV__;
+      }, {
+        fileName: opfsFileName,
+        offset: resumeOffset,
+        prefix: Array.from(testFileContent.subarray(0, resumeOffset)),
+      });
+
+      page.on('dialog', dialog => dialog.accept());
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.reload();
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
+  test('Aborted transfer reports failure and retry preserves the exact source hash', async ({ page }) => {
+    let beamInstance: BeamSenderInstance | null = null;
+    let aborted = false;
+    try {
+      beamInstance = startBeamSender({ filePath: testFilePath });
+      const parsed = await beamInstance.parsedPromise;
+
+      await page.route('**/api/download**', async route => {
+        if (!aborted) {
+          aborted = true;
+          await route.abort('failed');
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto(parsed.localURL);
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
+      await expect(page.locator('#error-msg')).toContainText(/Download failed|Could not reach/i);
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.click('#btn-retry');
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
   test('Mode 4: Seamless Automatic Fallback on WebRTC Failure', async ({ page }) => {
     let beamInstance: BeamSenderInstance | null = null;
     try {
