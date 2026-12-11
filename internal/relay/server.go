@@ -637,27 +637,26 @@ func (s *Server) SweepExpiredSessions() {
 			expired = append(expired, expiredEntry{id: id, sess: sess})
 		}
 	}
-	s.mu.Unlock()
-
 	for _, entry := range expired {
-		entry.sess.Close(fmt.Errorf("session expired"))
-	}
-
-	if len(expired) > 0 {
-		s.mu.Lock()
-		for _, entry := range expired {
-			if s.sessions[entry.id] == entry.sess {
-				delete(s.sessions, entry.id)
-				if s.expiredSessions == nil {
-					s.expiredSessions = make(map[string]time.Time)
-				}
-				if len(s.expiredSessions) < maxFailedAttemptsEntries {
-					s.expiredSessions[entry.id] = now
-				}
-			}
+		if s.sessions[entry.id] != entry.sess {
+			continue
 		}
-		s.mu.Unlock()
+		entry.sess.mu.Lock()
+		stillExpired := !entry.sess.closed && !entry.sess.expiresAt.IsZero() && now.After(entry.sess.expiresAt)
+		entry.sess.mu.Unlock()
+		if !stillExpired {
+			continue
+		}
+		entry.sess.Close(fmt.Errorf("session expired"))
+		delete(s.sessions, entry.id)
+		if s.expiredSessions == nil {
+			s.expiredSessions = make(map[string]time.Time)
+		}
+		if len(s.expiredSessions) < maxFailedAttemptsEntries {
+			s.expiredSessions[entry.id] = now
+		}
 	}
+	s.mu.Unlock()
 
 	s.SweepFailedAttempts()
 }
@@ -875,6 +874,100 @@ func (s *Server) getSenderSession(w http.ResponseWriter, r *http.Request) *Sessi
 		return nil
 	}
 	return sess
+}
+
+// refreshSessionExpiry extends a live session only for an authenticated
+// transfer handler. It uses the same server->session lock order as the
+// sweeper, so expiry decisions and lease refreshes are serialized.
+func (s *Server) refreshSessionExpiry(sess *Session) bool {
+	if sess == nil {
+		return false
+	}
+	now := time.Now()
+	s.mu.Lock()
+	ttl := s.sessionTTL
+	if ttl <= 0 {
+		ttl = 2 * time.Hour
+	}
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		s.mu.Unlock()
+		return false
+	}
+	if sess.SenderToken == "" {
+		// Legacy in-process sessions remain compatible but do not receive a
+		// lease extension because they have no authenticated sender authority.
+		sess.mu.Unlock()
+		s.mu.Unlock()
+		return true
+	}
+	sess.expiresAt = now.Add(ttl)
+	sess.lastUsed.Store(now.UnixNano())
+	sess.mu.Unlock()
+	s.mu.Unlock()
+	return true
+}
+
+// startSessionLease keeps an authenticated transfer alive while its handler
+// is active. The returned stop function owns the heartbeat goroutine and is
+// idempotent so every handler has one obvious cancellation path.
+func (s *Server) startSessionLease(sess *Session) func() {
+	sess.mu.Lock()
+	authenticated := sess.SenderToken != "" && !sess.closed
+	sess.mu.Unlock()
+	if !authenticated {
+		return func() {}
+	}
+	if !s.refreshSessionExpiry(sess) {
+		return func() {}
+	}
+	s.mu.Lock()
+	ttl := s.sessionTTL
+	if ttl <= 0 {
+		ttl = 2 * time.Hour
+	}
+	s.mu.Unlock()
+	interval := ttl / 3
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if !s.refreshSessionExpiry(sess) {
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() {
+		stopOnce.Do(func() { close(done) })
+	}
+}
+
+type sessionActivityWriter struct {
+	server  *Server
+	session *Session
+	writer  io.Writer
+}
+
+func (w sessionActivityWriter) Write(p []byte) (int, error) {
+	if !w.server.refreshSessionExpiry(w.session) {
+		return 0, fmt.Errorf("session closed during transfer")
+	}
+	return w.writer.Write(p)
 }
 
 func (s *Server) createSession() *Session {
@@ -1294,6 +1387,9 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	stopLease := s.startSessionLease(sess)
+	defer stopLease()
+
 	var copyErr error
 	defer func() {
 		if copyErr != nil {
@@ -1326,7 +1422,7 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	_, copyErr = io.Copy(pw, r.Body)
+	_, copyErr = io.Copy(sessionActivityWriter{server: s, session: sess, writer: pw}, r.Body)
 	if copyErr == nil {
 		pw.Close()
 	}
@@ -2326,6 +2422,9 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	stopLease := s.startSessionLease(sess)
+	defer stopLease()
+
 	var pullErr error
 	defer func() {
 		sess.CloseUploadPipesIfMatch(pr, pw, pullErr)
@@ -2368,7 +2467,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
-	_, pullErr = io.Copy(w, pr)
+	_, pullErr = io.Copy(sessionActivityWriter{server: s, session: sess, writer: w}, pr)
 	select {
 	case <-r.Context().Done():
 		if pullErr == nil {

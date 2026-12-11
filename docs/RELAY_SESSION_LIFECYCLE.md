@@ -62,9 +62,10 @@ different wire-protocol state.
 - `complete` is a semantic endpoint, not a stored state. A future explicit
   state field must preserve the current reusable-session behavior unless the
   protocol is intentionally changed.
-- TTL is currently absolute unless a later lifecycle item adds authenticated
-  active-transfer refresh. Long transfers can therefore still expire; this is
-  tracked as the next Phase 5 implementation item.
+- Registered sessions with a sender token renew their TTL while an
+  authenticated `/relay/data` or `/relay/pull` handler is active. Legacy
+  in-process sessions without a sender token intentionally keep absolute TTL
+  behavior and do not receive a lease extension.
 - Sweeper restart safety and the full owner audit are still open checklist
   items. This document records current behavior so those fixes can be checked
   against a stable contract instead of guessed transitions.
