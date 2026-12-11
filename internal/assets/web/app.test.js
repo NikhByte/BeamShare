@@ -1341,6 +1341,24 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(shareContainer.classList.contains('hidden'), false);
   });
 
+  test('failed transfers clear stale resume metadata and show an explicit error', () => {
+    let stored = JSON.stringify({ name: 'partial.bin', size: 3, offset: 1, opfsFileName: 'beam_temp_old' });
+    const removed = [];
+    const resumeStorage = {
+      getItem: () => stored,
+      removeItem: (key) => removed.push(key),
+      setItem: () => {}
+    };
+    Object.defineProperty(window, 'localStorage', { value: resumeStorage, configurable: true });
+    Object.defineProperty(global, 'localStorage', { value: resumeStorage, configurable: true, writable: true });
+
+    app.showError('Transfer cancelled; partial data was discarded.');
+
+    assert.deepEqual(removed, ['beam_resume']);
+    assert.equal(document.getElementById('state-error').classList.contains('hidden'), false);
+    assert.equal(document.getElementById('error-msg').textContent, 'Transfer cancelled; partial data was discarded.');
+  });
+
   test('createOPFSWriter uses createWritable when available', async () => {
     let written = [];
     const mockFileHandle = {

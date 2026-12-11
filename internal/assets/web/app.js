@@ -1828,6 +1828,7 @@ function maybeSaveProgress() {
 // Direct-to-disk states
 let diskWritableStream = null;
 let diskFileHandle     = null;
+let activeSWPipePort   = null;
 let webrtcDataChannel  = null;
 let currentShareURL    = "";
 let useIndexedDB       = false;
@@ -3096,6 +3097,7 @@ async function startHTTPDownload() {
 
   if (!diskWritableStream && swSupported) {
     swPipePort = await getSWPipe(currentFile);
+    activeSWPipePort = swPipePort;
   }
 
   if (!diskWritableStream && !swPipePort && !useOPFS) {
@@ -3208,6 +3210,7 @@ async function startHTTPDownload() {
       }
     } else if (swPipePort) {
       swPipePort.postMessage('EOF');
+      activeSWPipePort = null;
     } else {
       let finalBlob;
       if (useIndexedDB) {
@@ -3525,6 +3528,7 @@ async function startWebRTC() {
 
     if (!diskWritableStream && swSupported) {
       swPipePort = await getSWPipe(currentFile);
+      activeSWPipePort = swPipePort;
     }
 
     if (!diskWritableStream && !swPipePort && !useOPFS) {
@@ -3627,6 +3631,7 @@ async function startWebRTC() {
                 }
               } else if (swPipePort) {
                 swPipePort.postMessage("EOF");
+                activeSWPipePort = null;
               } else {
                 let finalBlob;
                 if (useIndexedDB) {
@@ -4018,6 +4023,17 @@ function showDone(name, size, mode) {
 }
 
 function showError(msg) {
+  clearSavedResumeState();
+  if (activeSWPipePort) {
+    try { activeSWPipePort.postMessage({ type: 'ABORT', reason: msg }); } catch (_) {}
+    try { activeSWPipePort.close(); } catch (_) {}
+    activeSWPipePort = null;
+  }
+  if (diskWritableStream && typeof diskWritableStream.abort === 'function') {
+    Promise.resolve(diskWritableStream.abort()).catch(() => {});
+  }
+  diskWritableStream = null;
+  diskFileHandle = null;
   if (useIndexedDB) clearIDB().catch(console.error);
   if (useOPFS) {
     removeOPFSTempFile(activeOPFSFileName || 'beam_temp');
@@ -5724,6 +5740,7 @@ if (typeof module !== 'undefined' && module.exports) {
     renderQRCode,
     renderQRElements,
     showDone,
+    showError,
     handleSenderFileSelect,
     startSenderSharing,
     handleUploadFile,
