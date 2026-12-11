@@ -93,6 +93,7 @@ transfers less reliable.
 - 2026-12-11: Cross-browser verification reached 36 applicable passes; WebKit/mobile Safari cannot run the new Chromium-specific OPFS/abort fixtures consistently, so those two recovery tests are explicitly skipped there. Existing cross-browser transfer cases remain enabled.
 - 2026-12-11: Fixed live-stream silent drops by replacing the non-blocking discard path with cancellation-aware backpressure. Ring-buffer writes now track absolute offsets and reject stale post-wrap relay resumes. Focused normal/race tests, 10x race repetition, and live SSE/relay integration tests pass.
 - 2026-12-11: Documented the current relay session lifecycle in `docs/RELAY_SESSION_LIFECYCLE.md`, including observable states, legal transitions, pipe/control ownership, cancellation/expiry behavior, and explicit known limits. This was documentation-only; no speculative state machine or transport/fallback was added.
+- 2026-12-11: Fixed a reproducible relay identity edge case: a cancelled upload could leave a stale filename notification beside a closed pipe. Upload notifications now carry filename and matching pipe endpoints as one request object; teardown drains stale notifications, and focused normal/race tests prove the next upload keeps its own identity.
 
 ## Commands for Manual Verification
 

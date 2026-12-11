@@ -44,9 +44,10 @@ different wire-protocol state.
 
 - `Session.mu` owns mutable offer, metadata, pending-download, pipe, and close
   state. The server mutex owns the live-session and expired-tombstone maps.
-- `AnswerReady`, `UploadReq`, and `downloadNotify` are control notifications;
-  the request/pipe identity is held together by the session mutex and matched
-  pipe cleanup methods.
+- `AnswerReady` and `downloadNotify` are control notifications. `UploadReq`
+  carries one atomic upload request object containing the filename and both
+  pipe endpoints; the session mutex and matched cleanup methods keep that
+  identity paired through poll, pull, replacement, and cancellation.
 - A long poll owns its poller slot and releases it when the handler returns.
   Data and pull handlers likewise own one handler slot each and release it on
   return.

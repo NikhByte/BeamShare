@@ -3551,6 +3551,55 @@ func TestServer_HandleUploadRejectsActiveUploadPipes(t *testing.T) {
 	}
 }
 
+func TestSession_UploadRequestKeepsFilenameAndPipeIdentity(t *testing.T) {
+	sess := &Session{UploadReq: make(chan *uploadRequest, 1)}
+	firstR, firstW := io.Pipe()
+	first := &uploadRequest{filename: "first.bin", reader: firstR, writer: firstW}
+
+	sess.mu.Lock()
+	sess.UploadPipeR = firstR
+	sess.UploadPipeW = firstW
+	sess.activeUpload = first
+	require.True(t, sess.notifyUploadLocked(first))
+	sess.mu.Unlock()
+
+	queued := <-sess.UploadReq
+	assert.Same(t, first, queued)
+	assert.Equal(t, "first.bin", queued.filename)
+	assert.Same(t, firstR, queued.reader)
+	assert.Same(t, firstW, queued.writer)
+
+	// A queued notification must not outlive its pipe pair. Otherwise a later
+	// upload could be announced with the old filename while /relay/pull reads
+	// the new upload's bytes.
+	sess.mu.Lock()
+	sess.activeUpload = first
+	require.True(t, sess.notifyUploadLocked(first))
+	sess.mu.Unlock()
+	sess.CloseUploadPipes(fmt.Errorf("first upload cancelled"))
+
+	select {
+	case stale := <-sess.UploadReq:
+		t.Fatalf("stale upload notification remained queued: %#v", stale)
+	default:
+	}
+	assert.Nil(t, sess.activeUpload)
+	assert.Nil(t, sess.UploadPipeR)
+	assert.Nil(t, sess.UploadPipeW)
+
+	secondR, secondW := io.Pipe()
+	second := &uploadRequest{filename: "second.bin", reader: secondR, writer: secondW}
+	sess.mu.Lock()
+	sess.UploadPipeR = secondR
+	sess.UploadPipeW = secondW
+	sess.activeUpload = second
+	require.True(t, sess.notifyUploadLocked(second))
+	sess.mu.Unlock()
+
+	assert.Same(t, second, <-sess.UploadReq)
+	sess.CloseUploadPipes(fmt.Errorf("test cleanup"))
+}
+
 func TestServer_GoroutineLeakPrevention(t *testing.T) {
 	srv := NewServerWithConfig(50*time.Millisecond, 10*time.Millisecond)
 	defer srv.Stop()
