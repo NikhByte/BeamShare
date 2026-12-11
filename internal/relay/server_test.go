@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -462,6 +463,62 @@ func TestServer_SessionEnumerationRateLimited(t *testing.T) {
 	}
 
 	assert.True(t, rateLimited, "Brute force session enumeration should trigger HTTP 429 Too Many Requests")
+}
+
+func TestServer_RegistrationRateLimitedPerIP(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+		req.RemoteAddr = "198.51.100.20:12345"
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		assert.Equal(t, http.StatusOK, rr.Code, "registration %d should be allowed", i+1)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+	req.RemoteAddr = "198.51.100.20:12345"
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusTooManyRequests, rr.Code)
+	assert.Equal(t, "60", rr.Header().Get("Retry-After"))
+
+	otherIPReq := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+	otherIPReq.RemoteAddr = "198.51.100.21:12345"
+	otherIPRR := httptest.NewRecorder()
+	srv.ServeHTTP(otherIPRR, otherIPReq)
+	assert.Equal(t, http.StatusOK, otherIPRR.Code, "registration limit must be per IP")
+}
+
+func TestServer_RegistrationRateLimitExpiresAndIsSwept(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	ip := "198.51.100.22"
+
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+		req.RemoteAddr = net.JoinHostPort(ip, "12345")
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code)
+	}
+
+	srv.failedAttemptsMu.Lock()
+	srv.registrationAttempts[ip].firstSeen = time.Now().Add(-2 * time.Minute)
+	srv.failedAttemptsMu.Unlock()
+	srv.SweepExpiredFailedAttempts()
+
+	srv.failedAttemptsMu.Lock()
+	_, exists := srv.registrationAttempts[ip]
+	srv.failedAttemptsMu.Unlock()
+	assert.False(t, exists)
+
+	req := httptest.NewRequest(http.MethodPost, "/relay/register", nil)
+	req.RemoteAddr = net.JoinHostPort(ip, "12345")
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusOK, rr.Code, "expired registration window should reset")
 }
 
 func TestServer_HandleQR(t *testing.T) {

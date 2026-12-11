@@ -119,7 +119,7 @@ Rules:
 - [x] Add a maximum active-session count with deterministic expired/LRU eviction.
 - [x] Add per-session limits for pending downloads, reverse uploads, pipes, buffered bytes, and concurrent handlers: pending downloads and pipe ownership are single-slot, request bodies stream without accumulation, and `/relay/data` plus `/relay/pull` now cap active handlers at one by default with retryable 429 responses.
 - [x] Add a bounded long-poll handler count per session; excess polls return 429 and cancellation releases the slot.
-- [ ] Add registration and failed-lookup rate limits suitable for public deployment.
+- [x] Add registration and failed-lookup rate limits suitable for public deployment: cap both at 30 attempts per IP per one-minute window, bound each map at 10,000 entries, sweep expired records, and return 429/Retry-After for excess registrations.
 - [ ] Encrypt browser-to-CLI reverse relay uploads end to end or temporarily disable that path and correct the documentation.
 - [ ] Prevent concurrent reverse uploads from pairing one filename with another upload’s bytes.
 - [ ] Add abuse, authentication, exhaustion, and session-isolation tests.
@@ -276,3 +276,4 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-11:** On `codex/reverse-upload-hardening`, serialized browser reverse-upload metadata/chunks/EOF, sanitized filenames, rejected declared-size mismatches, and capped the no-picker fallback at 64 MiB. Added jsdom regressions; `npm test` passes 81/81. Full protected gates are required before merge.
 - [x] **2026-12-11:** Reconciled the already-merged relay method guards: focused normal and race tests pass, and `RECOVERY_PLAN.md` now records register/state/data as POST-only and poll/pull as GET-only. No relay code changed in this documentation repair; per-session data/pull bounds are next.
 - [x] **2026-12-11:** On `codex/recovery-phase3-data-pull-bounds`, added default-one per-session active handler slots for relay data and pull. Excess callers receive `429 Retry-After: 1`; the existing single-slot pipes and streaming bodies remain unchanged. Focused normal/race tests and 20x race stress pass; registration/failed-lookup rate limits are next.
+- [x] **2026-12-11:** On `codex/recovery-phase3-registration-rate-limit`, added a separate per-IP registration-attempt limiter matching the 30-per-minute failed-lookup policy. Excess registrations receive `429 Retry-After: 60`; the bounded registration map is swept with failed-lookup records. Focused normal/race tests and 20x race stress pass; reverse relay encryption truth is next.
