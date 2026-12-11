@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 3 relay security work after merged commits `5393544` (sender authentication) and `1516d0f` (session cap). The next unchecked item is explicit per-session stream/memory limits; no Jules PR is in scope.
+- **Current Phase:** Recovery Phase 3 relay security work on `codex/relay-resource-limits`, based on merged `main` `aec4913`. A conservative per-session long-poll cap is implemented and under final verification; data/pull handler and byte quotas remain separate.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -46,6 +46,7 @@
 
 - **Relay Sender Authentication (2026-12-11, branch `codex/relay-sender-auth`):** Added a cryptographically random per-registration sender token, constant-time header validation on `/relay/state`, `/relay/poll`, `/relay/data`, and `/relay/pull`, CORS support for `X-Relay-Sender-Token`, and token propagation through the Go client and browser sender. Receiver `/api/*` access and QR/share URLs remain token-free. Added regression coverage for missing/wrong/correct tokens and browser header/link behavior.
 - **Relay Session Bound (2026-12-11, branch `codex/relay-session-bounds`):** Added a configurable `MaxSessions` cap (default 1000). At capacity, expired sessions are reclaimed first, then the oldest idle session is evicted; sessions with active polls, pipes, or pending downloads are preserved, and registration returns 503 when every slot is busy. Added focused eviction/rejection tests.
+- **Per-Session Poll Bound (2026-12-11, branch `codex/relay-resource-limits`):** Added configurable `MaxPollersPerSession` (default 32). Excess sender polls receive `429` with `Retry-After: 1`; cancellation releases the slot. No data framing or active transfer ownership was changed.
 
 ## 3. Current State & Blockers
 
@@ -80,7 +81,8 @@
 - [x] **Guard reverse uploads against hijacking/clobbering (`internal/server/server.go`, `cmd/beam/main.go`):** Atomic `O_EXCL` creation adds numeric suffixes on collisions; relay/WebRTC uploads preserve the active share, while HTTP adopts a file only for an idle receive-only server.
 - [x] **Authenticate relay sender control routes (`internal/relay/server.go`, `internal/relay/client.go`, `internal/assets/web/app.js`):** `/relay/register` returns a random sender token; state/poll/data/pull require `X-Relay-Sender-Token` for registered sessions; Go and browser senders propagate it; receiver `/api/*` routes and QR links remain public to the receiver.
 - [x] **Bound active relay sessions (`internal/relay/server.go`):** Added configurable `MaxSessions` (default 1000), expired-first reclamation, oldest-idle eviction, and 503 rejection when all sessions are busy.
-- [ ] **Bound per-session relay resources (`internal/relay/server.go`):** Add explicit active-connection, pipe, pending-download, and buffered-byte limits without interrupting an active transfer.
+- [x] **Bound per-session long-poll handlers (`internal/relay/server.go`):** Added configurable `MaxPollersPerSession` (default 32), `429 Retry-After: 1` on excess polls, and cancellation-safe slot release.
+- [ ] **Bound per-session data/pull handlers and bytes (`internal/relay/server.go`):** Add explicit pipe/concurrent-stream/buffer limits without interrupting an active transfer.
 - [ ] **Bound WebRTC signaling & reverse-upload memory (`internal/signaling/signaling.go`, `internal/assets/web/app.js`):** `[x]` `/api/signal/answer` now has a tested 1 MiB limit. `[ ]` Sanitize `reverseName`, remove unbounded `reverseChunks` buffering, and finish auditing encrypted buffer accumulation.
 - [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
 - [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage and verify reverse relay upload encryption/error handling.
@@ -125,13 +127,13 @@
 ## Active Switching Block
 
 Active item: Phase 3 per-session relay resource limits
-Status: not-started
-Branch and HEAD: `main` at merged `1516d0f`; create a fresh `codex/relay-resource-limits` branch before code changes
-Files changed: none after the merged session-bound change
-Invariant being protected: one sender/receiver transfer cannot allocate unbounded pipes, pending downloads, buffered bytes, or concurrent relay handlers, and an active transfer must not be interrupted by a new quota check.
-Evidence/reproducer: session authentication is covered by merged `5393544`; active-session cap/idle eviction and busy-session rejection are covered by merged `1516d0f`.
-Tests already run and exact results: full Go race suite, Go vet, npm 78/78, TypeScript, and Chromium 8/8 passed before PR #284 merge; protected OS/Docker/cross-browser/Vercel checks also passed.
-Tests still required: define the smallest reproducible per-session exhaustion case, add a regression test, then rerun the full gates.
-Blocker, if any: none; avoid changing transfer framing or adding new fallback paths.
-Exact next command or edit: inspect pipe/pending-download ownership and choose one quota with a reproducer before implementing additional limits.
+Status: verifying
+Branch and HEAD: `codex/relay-resource-limits`, based on merged `main` `aec4913`; commit after final gates
+Files changed: `internal/relay/server.go`, `internal/relay/server_test.go`, `PROJECT_HANDOFF.md`, `RECOVERY_PLAN.md`, `PROJECT_HEALTH_CHECKLIST.md`
+Invariant being protected: excess control polls are rejected without interrupting active transfers, and cancellation releases capacity for later polls.
+Evidence/reproducer: focused test holds one poll, confirms the second receives 429/Retry-After, then cancels the first and confirms the slot is released; full relay and race suites pass.
+Tests already run and exact results: `go test ./internal/relay -count=1` and `go test -race ./internal/relay -count=1` pass.
+Tests still required: `go vet ./...`, `go test -race -count=1 ./...`, `npm test`, `npx tsc --noEmit`, and `npx playwright test --config=.playwright.local.config.ts`.
+Blocker, if any: none; data/pull quotas remain a separate follow-up.
+Exact next command or edit: finish the full gates, commit this poll cap, open the recovery PR, then select the remaining data/pull byte-limit item.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
