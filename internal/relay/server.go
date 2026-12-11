@@ -28,6 +28,15 @@ type DownloadRequest struct {
 	Range  string `json:"range,omitempty"`
 }
 
+// uploadRequest keeps the filename notification and its pipe endpoints
+// together. The sender poll and pull handlers must never reconstruct that
+// identity from separate channel/field reads.
+type uploadRequest struct {
+	filename string
+	reader   *io.PipeReader
+	writer   *io.PipeWriter
+}
+
 type Session struct {
 	ID          string
 	SenderToken string
@@ -37,10 +46,11 @@ type Session struct {
 	Meta        map[string]interface{}
 
 	AnswerReady  chan string
-	UploadReq    chan string
+	UploadReq    chan *uploadRequest
 	UploadPipeR  *io.PipeReader
 	UploadPipeW  *io.PipeWriter
 	uploadCancel func()
+	activeUpload *uploadRequest
 
 	DataPipeR *io.PipeReader
 	DataPipeW *io.PipeWriter
@@ -130,6 +140,7 @@ func (s *Session) Close(err error) {
 		close(s.UploadReq)
 	}
 	s.closePipesIfMatchLocked(nil, nil, err)
+	s.activeUpload = nil
 	s.pendingDownload = nil
 	if s.downloadNotify != nil {
 		select {
@@ -228,14 +239,38 @@ func (s *Session) DownloadQueueLen() int {
 func (s *Session) NotifyUpload(filename string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.UploadReq == nil {
+	if s.activeUpload == nil || s.activeUpload.filename != filename {
+		return false
+	}
+	return s.notifyUploadLocked(s.activeUpload)
+}
+
+func (s *Session) notifyUploadLocked(req *uploadRequest) bool {
+	if s.closed || s.UploadReq == nil || req == nil {
 		return false
 	}
 	select {
-	case s.UploadReq <- filename:
+	case s.UploadReq <- req:
 		return true
 	default:
 		return false
+	}
+}
+
+func (s *Session) discardUploadNotificationLocked(req *uploadRequest) {
+	if req == nil || s.UploadReq == nil {
+		return
+	}
+	select {
+	case queued, ok := <-s.UploadReq:
+		if !ok || queued == req {
+			return
+		}
+		select {
+		case s.UploadReq <- queued:
+		default:
+		}
+	default:
 	}
 }
 
@@ -331,11 +366,14 @@ func (s *Session) closeDataPipesLocked(err error) {
 }
 
 func (s *Session) closeUploadPipesLocked(err error) {
+	activeUpload := s.activeUpload
 	if s.uploadCancel != nil {
 		s.uploadCancel()
 		s.uploadCancel = nil
 	}
 	closePipePairWithErr(&s.UploadPipeR, &s.UploadPipeW, err)
+	s.activeUpload = nil
+	s.discardUploadNotificationLocked(activeUpload)
 }
 
 func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
@@ -889,7 +927,7 @@ func (s *Server) createSession() *Session {
 		ID:             id,
 		AnswerReady:    make(chan string, 1),
 		downloadNotify: make(chan struct{}, 1),
-		UploadReq:      make(chan string, 1),
+		UploadReq:      make(chan *uploadRequest, 1),
 		expiresAt:      time.Now().Add(s.sessionTTL),
 		ctx:            ctx,
 		cancel:         cancel,
@@ -1179,15 +1217,22 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				"answer": answer,
 			})
 			return
-		case filename, ok := <-sess.UploadReq:
+		case uploadReq, ok := <-sess.UploadReq:
 			if !ok {
 				log.Printf("relay: session %s expired during poll", sess.ID)
 				http.Error(w, "session expired", http.StatusGone)
 				return
 			}
+			sess.mu.Lock()
+			active := sess.activeUpload == uploadReq && uploadReq != nil &&
+				(sess.UploadPipeR == uploadReq.reader || sess.UploadPipeW == uploadReq.writer)
+			sess.mu.Unlock()
+			if !active {
+				continue
+			}
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"action":   "upload",
-				"filename": filename,
+				"filename": uploadReq.filename,
 			})
 			return
 		case <-sess.downloadNotify:
@@ -1988,17 +2033,15 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			pr, pw := io.Pipe()
 			sess.UploadPipeR = pr
 			sess.UploadPipeW = pw
+			sess.discardUploadNotificationLocked(sess.activeUpload)
+			uploadReq := &uploadRequest{filename: cleanBase, reader: pr, writer: pw}
+			sess.activeUpload = uploadReq
 			sess.uploadCancel = func() {
 				abortRequestRead(fmt.Errorf("upload cancelled"))
 			}
 
 			// Notify sender under lock to avoid race with session close
-			if !sess.closed && sess.UploadReq != nil {
-				select {
-				case sess.UploadReq <- cleanBase:
-				default:
-				}
-			}
+			sess.notifyUploadLocked(uploadReq)
 			sess.mu.Unlock()
 
 			var uploadErr error
@@ -2260,6 +2303,10 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	sess.mu.Lock()
 	pr := sess.UploadPipeR
 	pw := sess.UploadPipeW
+	if sess.activeUpload != nil {
+		pr = sess.activeUpload.reader
+		pw = sess.activeUpload.writer
+	}
 	var sessDone <-chan struct{}
 	if pr != nil {
 		if sess.ctx == nil {
