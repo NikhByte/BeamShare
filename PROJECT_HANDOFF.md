@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 4 data-loss/cancellation audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, exact-hash coverage, and live-stream backpressure/offset handling. The next active item is Phase 5 relay session-state/lifecycle auditing. No Jules PR is in scope.
+- **Current Phase:** Recovery Phase 5 lifecycle/concurrency audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, exact-hash coverage, and live-stream backpressure/offset handling. The relay session-state contract is now documented; the next active item is session-expiry refresh and restart-safe sweeper behavior. No Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -59,7 +59,7 @@
 
 ## 3. Current State & Blockers
 
-- **Working (verified on `origin/main` at `b564338` and the current live-stream branch):**
+- **Working (verified on `origin/main` at `5f849af` and the current session-lifecycle documentation branch):**
   - `go vet ./...`
   - `npm test` — 83/83 JS unit tests passing across 5 suites
   - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
@@ -70,7 +70,7 @@
   - Live-stream focused verification: server and integration live tests pass under `-race`, including 10 repetitions of the live-stream suite.
   - The merged cancellation/exact-hash gates passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 83/83, and local Chromium 10/10.
 - **Broken / In-Progress:**
-  - The previous WebKit/data-channel, relay-security, cancellation-policy, and exact-hash work is merged and protected on `main`; the active unmerged work is live-stream reliability. No known core transfer regression is introduced; full gates remain required before opening its PR.
+  - The previous WebKit/data-channel, relay-security, cancellation-policy, exact-hash, and live-stream work is merged and protected on `main`; the active unmerged work is the relay lifecycle contract documentation. No production behavior changed in this step; full gates remain required before opening its PR.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
@@ -106,6 +106,7 @@
 
 ### Phase C — P2 Code Deduplication & Server Lifecycle Hardening
 - [x] **Fix live-stream drops and stale relay offsets (`internal/server/server.go`):** Live subscribers now receive cancellation-aware backpressure instead of silently dropped chunks. Ring-buffer absolute byte positions make stale post-wrap offsets return an explicit error. Focused normal/race, repeated stress, SSE, and relay-live integration tests pass.
+- [x] **Document relay session lifecycle (`docs/RELAY_SESSION_LIFECYCLE.md`):** Recorded the observable registered/waiting/signaling/transferring/cancelling/complete/expired/closed states, legal transitions, ownership rules, and known limits without adding a speculative state enum or changing transport behavior.
 - [ ] **Harden standalone relay server lifecycle (`cmd/relay/main.go`, `internal/relay/server.go`):** Replace bare `http.ListenAndServe` in `cmd/relay/main.go` with an `http.Server` with `ReadHeaderTimeout` / `IdleTimeout` and graceful `SIGINT`/`SIGTERM` shutdown calling `srv.Stop()`. In `internal/relay/server.go`, make `Stop()` + `startSweeperLocked()` restart-safe (don't reuse a closed `stopChan`) and refresh `sess.expiresAt` while an active transfer is streaming so long transfers aren't aborted by `sessionTTL`.
 - [ ] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Make `handleUploadFile()` in `app.js` delegate its WebRTC branch to `uploadFileP2P()` (respecting SCTP chunk size limits and `try/catch` error UI) instead of duplicating the chunk loop; unify `streamFileP2P` + `cmd/beam/main_test.go` onto `streamFile` (or `internal/p2p.StreamSender`) so only one battle-tested P2P file streamer exists.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
@@ -144,14 +145,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 5 relay session-state and lifecycle audit
-Status: not-started; live-stream backpressure and absolute-offset handling are complete on the current isolated branch
-Branch and HEAD: `codex/recovery-phase4-live-stream` from `origin/main` at `b564338`
-Files changed: `internal/server/server.go`, `internal/server/server_test.go`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
-Invariant being protected: live input must never be silently dropped; a slow subscriber must either apply backpressure until it drains/cancels, and a relay resume offset older than retained data must fail explicitly rather than skip bytes.
-Evidence/reproducer: `WriteLive` previously used a non-blocking channel send with a silent default, and `NewLiveStreamReader` interpreted relay offsets relative to the current ring contents. The new queue-drain test pushes 1,100 chunks through a bounded reader without loss; the stale-offset test forces ring wrap and asserts an explicit error.
-Tests already run and exact results: `go test ./internal/server -run 'Test(LiveStream|WriteLive)' -count=1` passes; the same focused suite passes under `-race` and 10 repetitions; `go test -race ./internal/integration -run 'TestEndToEnd.*Live' -count=1` passes.
-Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, merge only when all required checks pass, then inspect Phase 5 relay state transitions and lifecycle restart behavior.
+Active item: Phase 5 relay session expiry refresh and restart-safe sweeper audit
+Status: session lifecycle contract documented; no production behavior changed in this documentation step
+Branch and HEAD: `codex/recovery-phase5-session-states` from `origin/main` at `5f849af`
+Files changed: `docs/RELAY_SESSION_LIFECYCLE.md`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
+Evidence/reproducer: the lifecycle document maps the existing session fields, control notifications, pipe owners, session maps, and context cancellation to registered/waiting/signaling/transferring/cancelling/complete/expired/closed. Focused relay tests cover auth/method isolation, capacity, pipe replacement, request cancellation, and expiry unblocking.
+Tests already run and exact results: focused relay lifecycle tests pass normally and under `-race`; `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 83/83, `npx tsc --noEmit`, and `npx playwright test --config=.playwright.local.config.ts` 10/10 all pass on this branch.
+Tests still required: open a protected PR, merge only when every required check is green, then implement the next ordered Phase 5 expiry-refresh/sweeper item.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: run the full local gates, commit the exact-hash coverage item on this isolated branch, open its protected PR, and merge only after every required check is green.
+Exact next command or edit: commit this lifecycle documentation checkpoint, open its protected PR, and merge only after every required check is green; then audit active-transfer expiry refresh and sweeper restart safety.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.

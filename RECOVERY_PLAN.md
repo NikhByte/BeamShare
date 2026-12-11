@@ -144,7 +144,7 @@ Rules:
 
 ### Phase 5 — Make Lifecycle and Concurrency Explicit (P1/P2)
 
-- [ ] Document relay session states and allowed transitions: registered, waiting, signaling, transferring, cancelling, complete, expired, closed.
+- [x] Document relay session states and allowed transitions: registered, waiting, signaling, transferring, cancelling, complete, expired, closed. `docs/RELAY_SESSION_LIFECYCLE.md` records the current implicit-state model, ownership/cancellation rules, legal transitions, implementation limits, and focused test evidence without introducing a speculative state-machine abstraction.
 - [ ] Replace loosely coupled filename channels and data pipes with atomic request objects where identity must stay paired.
 - [ ] Make session expiry refresh while an authenticated transfer is active.
 - [ ] Make sweeper start/stop restart-safe and idempotent.
@@ -284,3 +284,4 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-11:** Added exact-hash Chromium coverage for resumed and aborted/retried LAN HTTP transfers. The resumed test writes a real OPFS prefix and matching `beam_resume` record before reload; the retry test aborts the first download, asserts a visible failure, retries, and compares SHA-256. Both pass locally; WebKit/mobile Safari are explicitly excluded from these fixtures because their OPFS/abort behavior differs. The next ordered Phase 4 item is live-stream backpressure/drop auditing.
 - [x] **2026-12-11:** The protected cross-browser rerun passed 36 applicable cases and exposed only the expected WebKit/mobile Safari incompatibility with the new Chromium-specific fixtures; the two tests now skip non-Chromium browsers with a documented reason.
 - [x] **2026-12-11:** Fixed live-stream loss and offset ambiguity in `internal/server/server.go`: subscriber delivery now applies cancellation-aware backpressure, and `RingBuffer` tracks absolute byte positions so stale relay resume offsets fail explicitly after wraparound. Added normal/race regressions for 1,100 queued chunks, stale offsets, SSE, relay live streaming, and repeated live-stream stress; all pass.
+- [x] **2026-12-11:** Documented the existing relay lifecycle in `docs/RELAY_SESSION_LIFECYCLE.md`. The document distinguishes observable session states from transient/semantic states, maps allowed transitions and cancellation ownership, and records the still-open absolute-TTL and sweeper-restart limitations. No relay behavior changed in this documentation-only step.
