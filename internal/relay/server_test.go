@@ -29,6 +29,40 @@ func newTestHTTPClient() *http.Client {
 	}
 }
 
+func TestServer_RelayRoutesRejectUnexpectedMethods(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	sess := srv.createSession()
+
+	tests := []struct {
+		name  string
+		path  string
+		allow string
+	}{
+		{name: "register", path: "/relay/register", allow: http.MethodPost},
+		{name: "state", path: "/relay/state?session=" + sess.ID, allow: http.MethodPost},
+		{name: "poll", path: "/relay/poll?session=" + sess.ID, allow: http.MethodGet},
+		{name: "data", path: "/relay/data?session=" + sess.ID, allow: http.MethodPost},
+		{name: "pull", path: "/relay/pull?session=" + sess.ID, allow: http.MethodGet},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			method := http.MethodGet
+			if tc.allow == http.MethodGet {
+				method = http.MethodPost
+			}
+			req := httptest.NewRequest(method, tc.path, nil)
+			rr := httptest.NewRecorder()
+
+			srv.ServeHTTP(rr, req)
+
+			assert.Equal(t, http.StatusMethodNotAllowed, rr.Code)
+			assert.Equal(t, tc.allow, rr.Header().Get("Allow"))
+		})
+	}
+}
+
 func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 	relayServer := NewServer()
 	defer relayServer.Stop()

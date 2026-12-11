@@ -4494,7 +4494,7 @@ async function startSenderSharing() {
   const backend = getBackendURL();
 
   try {
-    const regRes = await safeFetch(`${backend}/relay/register`);
+    const regRes = await safeFetch(`${backend}/relay/register`, { method: 'POST' });
     if (!regRes.ok) throw new Error(`Register failed: HTTP ${regRes.status}`);
     const regData = await regRes.json();
     senderSessionID = regData.session;
