@@ -65,7 +65,7 @@
   - `npx tsc --noEmit` — clean
   - `npx playwright test --config=.playwright.local.config.ts` — 8/8 Chromium E2E scenarios passing on the merged cancellation-policy commit (Client QR, Web Sender fallback, Modes 1, 1b, 2, 2b, 3, 4)
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
-  - Exact-hash branch focused verification: resumed OPFS/LAN HTTP and aborted-then-retried LAN HTTP Playwright tests pass 2/2; `npx tsc --noEmit` is clean.
+  - Exact-hash branch focused verification: resumed OPFS/LAN HTTP and aborted-then-retried LAN HTTP Playwright tests pass 2/2 in Chromium; the protected cross-browser run passed its 36 applicable cases and skips only these two browser-specific fixtures because WebKit/mobile Safari lack equivalent OPFS/abort behavior.
   - The merged cancellation-policy commit also passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 83/83, and local Chromium 8/8.
 - **Broken / In-Progress:**
   - The previous WebKit/data-channel, relay-security, and cancellation-policy work is merged and protected on `main`; the active unmerged work is exact-hash regression coverage. No known core transfer regression is introduced; full gates remain required before opening its PR.
@@ -146,8 +146,8 @@ Status: not-started; exact-hash coverage is complete on the current isolated bra
 Branch and HEAD: `codex/recovery-phase4-exact-hashes` from `origin/main` at `288a682`
 Files changed: `e2e/tests/transfer-matrix.spec.ts`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: every completed file transfer must match the source SHA-256; aborted transfers must fail visibly and a subsequent retry must not present stale or truncated bytes as complete.
-Evidence/reproducer: the existing matrix already hashes normal/direct, relay, and automatic-fallback downloads. New Chromium regressions write a real OPFS prefix plus matching `beam_resume` record before reload, and abort the first HTTP download before retrying; both final downloads match the source hash.
-Tests already run and exact results: focused local Playwright run passes 2/2 (`Resumed LAN HTTP transfer preserves the exact source hash`; `Aborted transfer reports failure and retry preserves the exact source hash`); `npx tsc --noEmit` passes.
+Evidence/reproducer: the existing matrix already hashes normal/direct, relay, and automatic-fallback downloads. New Chromium regressions write a real OPFS prefix plus matching `beam_resume` record before reload, and abort the first HTTP download before retrying; both final downloads match the source hash. The protected cross-browser run passed 36 applicable cases and identified WebKit/mobile Safari incompatibility with these fixtures.
+Tests already run and exact results: focused local Chromium Playwright run passes 2/2 (`Resumed LAN HTTP transfer preserves the exact source hash`; `Aborted transfer reports failure and retry preserves the exact source hash`); `npx tsc --noEmit` passes. The two tests explicitly skip non-Chromium browsers with a documented reason.
 Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, merge only when all required checks pass, then inspect live-stream buffering/drop behavior before changing code.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
 Exact next command or edit: run the full local gates, commit the exact-hash coverage item on this isolated branch, open its protected PR, and merge only after every required check is green.

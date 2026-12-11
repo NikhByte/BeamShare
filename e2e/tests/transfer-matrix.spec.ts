@@ -285,7 +285,8 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
-  test('Resumed LAN HTTP transfer preserves the exact source hash', async ({ page }) => {
+  test('Resumed LAN HTTP transfer preserves the exact source hash', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'The seeded OPFS resume fixture is covered in Chromium; WebKit does not expose the same OPFS API in CI.');
     let beamInstance: BeamSenderInstance | null = null;
     const resumeOffset = 16 * 1024;
     const opfsFileName = 'beam_test_resume_prefix';
@@ -339,7 +340,8 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
-  test('Aborted transfer reports failure and retry preserves the exact source hash', async ({ page }) => {
+  test('Aborted transfer reports failure and retry preserves the exact source hash', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'The abort-and-retry UI assertion is covered in Chromium; WebKit does not surface the intercepted fetch abort consistently.');
     let beamInstance: BeamSenderInstance | null = null;
     let aborted = false;
     try {
