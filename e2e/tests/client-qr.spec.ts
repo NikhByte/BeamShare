@@ -10,8 +10,13 @@ import {
 } from '../harness/cli-runner';
 import {
   createTestFile,
+  computeHash,
   cleanupTempDir,
 } from '../harness/test-helpers';
+
+async function waitForServiceWorkerReady(page: import('@playwright/test').Page) {
+  await page.waitForFunction(() => document.documentElement.getAttribute('data-sw-ready') === 'true', null, { timeout: 5000 });
+}
 
 test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
   let relayServer: RelayServerInstance | null = null;
@@ -101,5 +106,52 @@ test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
 
     // Validate that screenshot exists
     expect(fs.existsSync(screenshotPath)).toBe(true);
+  });
+
+  test('Web Sender encrypted relay HTTP fallback transfers when WebRTC is unavailable', async ({ page, browser }) => {
+    relayServer = await startRelayServer();
+    const expectedHash = computeHash(fs.readFileSync(testFilePath));
+    const receiverPage = await browser.newPage();
+
+    try {
+      await page.goto(`${relayServer.url}/`);
+      await page.evaluate(() => {
+        document.getElementById('tab-header')?.classList.remove('hidden');
+        document.getElementById('tab-send')?.click();
+      });
+      await page.locator('#sender-file-input').setInputFiles(testFilePath);
+      await page.waitForSelector('#btn-start-share:not([disabled])');
+      await page.click('#btn-start-share');
+      await expect(page.locator('#send-url-input')).toHaveValue(/enc=all/);
+
+      const shareURL = await page.inputValue('#send-url-input');
+      expect(new URL(shareURL).searchParams.get('enc')).toBe('all');
+
+      // Force only the receiver's WebRTC attempt to fail. The receiver must
+      // then use the encrypted relay HTTP path exposed by enc=all.
+      await receiverPage.addInitScript(() => {
+        (window as any).RTCPeerConnection = class {
+          constructor() {
+            throw new Error('forced WebRTC failure for relay fallback test');
+          }
+        };
+      });
+      const downloadPromise = receiverPage.waitForEvent('download', { timeout: 45000 });
+      await receiverPage.goto(shareURL);
+      await expect(receiverPage.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await waitForServiceWorkerReady(receiverPage);
+      await receiverPage.click('#btn-download');
+      await expect(receiverPage.locator('#state-done')).toBeVisible({ timeout: 45000 });
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+    } finally {
+      await receiverPage.close();
+      if (relayServer) await relayServer.stop();
+    }
   });
 });
