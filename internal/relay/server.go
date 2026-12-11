@@ -460,6 +460,7 @@ type Server struct {
 	mu                        sync.Mutex
 	failedAttemptsMu          sync.Mutex
 	failedAttempts            map[string]*failedAttempt
+	registrationAttempts      map[string]*failedAttempt
 	MaxSessions               int
 	MaxPollersPerSession      int
 	MaxDataHandlersPerSession int
@@ -478,6 +479,7 @@ func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
 	s := &Server{
 		sessions:                  make(map[string]*Session),
 		failedAttempts:            make(map[string]*failedAttempt),
+		registrationAttempts:      make(map[string]*failedAttempt),
 		sessionTTL:                ttl,
 		cleanupInterval:           cleanupInterval,
 		UploadTimeout:             30 * time.Second,
@@ -678,7 +680,7 @@ func (s *Server) SweepExpiredFailedAttempts() {
 	window := s.getRateLimitWindow()
 	s.failedAttemptsMu.Lock()
 	defer s.failedAttemptsMu.Unlock()
-	if s.failedAttempts == nil {
+	if s.failedAttempts == nil && s.registrationAttempts == nil {
 		return
 	}
 	now := time.Now()
@@ -687,6 +689,52 @@ func (s *Server) SweepExpiredFailedAttempts() {
 			delete(s.failedAttempts, ip)
 		}
 	}
+	for ip, attempt := range s.registrationAttempts {
+		if attempt == nil || now.Sub(attempt.firstSeen) > window {
+			delete(s.registrationAttempts, ip)
+		}
+	}
+}
+
+func requestIP(r *http.Request) string {
+	ip := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
+	}
+	if ip == "" {
+		return "unknown"
+	}
+	return ip
+}
+
+func (s *Server) allowRegistration(ip string) bool {
+	window := s.getRateLimitWindow()
+	s.failedAttemptsMu.Lock()
+	defer s.failedAttemptsMu.Unlock()
+	if s.registrationAttempts == nil {
+		s.registrationAttempts = make(map[string]*failedAttempt)
+	}
+	now := time.Now()
+	if len(s.registrationAttempts) >= maxFailedAttemptsEntries {
+		for k, attempt := range s.registrationAttempts {
+			if attempt == nil || now.Sub(attempt.firstSeen) > window {
+				delete(s.registrationAttempts, k)
+			}
+		}
+	}
+	attempt, ok := s.registrationAttempts[ip]
+	if !ok || now.Sub(attempt.firstSeen) > window {
+		if !ok && len(s.registrationAttempts) >= maxFailedAttemptsEntries {
+			return false
+		}
+		s.registrationAttempts[ip] = &failedAttempt{count: 1, firstSeen: now}
+		return true
+	}
+	if attempt.count >= 30 {
+		return false
+	}
+	attempt.count++
+	return true
 }
 
 func (s *Server) checkFailedAttempts(ip string) bool {
@@ -735,10 +783,7 @@ func (s *Server) recordFailedAttempt(ip string) {
 }
 
 func (s *Server) getSessionFromQuery(w http.ResponseWriter, r *http.Request, key string) *Session {
-	ip := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(ip); err == nil {
-		ip = host
-	}
+	ip := requestIP(r)
 	if !s.checkFailedAttempts(ip) {
 		if r.Method == http.MethodPost {
 			abortUploadConnection(w, http.NewResponseController(w))
@@ -937,6 +982,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.allowRegistration(requestIP(r)) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "rate limit exceeded: too many registrations", http.StatusTooManyRequests)
+		return
+	}
 	sess := s.createSession()
 	if sess == nil {
 		http.Error(w, "relay session capacity reached", http.StatusServiceUnavailable)
@@ -1067,10 +1117,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ip := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(ip); err == nil {
-		ip = host
-	}
+	ip := requestIP(r)
 	if !s.checkFailedAttempts(ip) {
 		http.Error(w, "rate limit exceeded: too many failed session lookups", http.StatusTooManyRequests)
 		return
