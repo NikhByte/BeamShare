@@ -64,6 +64,7 @@ transfers less reliable.
 - 2026-12-10: Added the low-risk `BEAM_HOST` override for multi-homed laptops so QR/link generation can advertise the receiver-facing Wi-Fi IP instead of an unreachable default-route adapter.
 - 2026-12-10: Added Web Sender `enc=all` relay HTTP fallback E2E coverage. The receiver's WebRTC was forced to fail, relay HTTP completed the transfer, and the downloaded SHA-256 matched.
 - 2026-12-11: Added and tested method guards for relay control routes: register/state/data require POST; poll/pull require GET. Invalid methods now return 405 with an `Allow` header.
+- 2026-12-11: Added relay sender-control authentication on the four sender-only relay routes. The random token is returned only during registration, sent in `X-Relay-Sender-Token`, excluded from QR/share URLs, and does not gate receiver `/api/*` links. Go relay tests and browser tests pass; session/resource bounds remain open.
 
 ## Commands for Manual Verification
 

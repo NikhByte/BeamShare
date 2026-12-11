@@ -476,6 +476,7 @@ func TestServer_DisconnectStreamCleanup(t *testing.T) {
 
 	reqUpload, err := http.NewRequestWithContext(uploadCtx, http.MethodPost, ts.URL+"/relay/data?session="+sessID, infiniteReader)
 	require.NoError(t, err)
+	reqUpload.Header.Set("X-Relay-Sender-Token", client.SenderToken)
 
 	uploadErrCh := make(chan error, 1)
 	go func() {
@@ -744,6 +745,7 @@ func TestHandleData_SenderOffsetExceedsRequestedOffset(t *testing.T) {
 	// Sender posts data starting at offset 2000
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/relay/data?session="+sessID+"&offset=2000", bytes.NewReader([]byte("data at 2000")))
 	require.NoError(t, err)
+	req.Header.Set("X-Relay-Sender-Token", client.SenderToken)
 
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
@@ -794,6 +796,7 @@ func TestRelay_ZeroSilentByteCorruptionOnOffsetMismatch(t *testing.T) {
 	// Sender uploads starting at misaligned offset 2000
 	reqUpload, err := http.NewRequest(http.MethodPost, ts.URL+"/relay/data?session="+sessID+"&offset=2000", bytes.NewReader([]byte("corrupted byte data")))
 	require.NoError(t, err)
+	reqUpload.Header.Set("X-Relay-Sender-Token", client.SenderToken)
 
 	respUpload, err := http.DefaultClient.Do(reqUpload)
 	require.NoError(t, err)
@@ -853,6 +856,7 @@ func TestRelayServer_HTTPRangeHeaderParsingAnd206Responses(t *testing.T) {
 				return
 			}
 			uploadReq.Header.Set("Content-Type", "application/octet-stream")
+			uploadReq.Header.Set("X-Relay-Sender-Token", client.SenderToken)
 
 			resp, errDo := http.DefaultClient.Do(uploadReq)
 			if errDo != nil {
@@ -1021,6 +1025,7 @@ func TestRelayServer_TransferStreamSeekingOnUnseekedUpload(t *testing.T) {
 	uploadReq, err := http.NewRequest(http.MethodPost, ts.URL+"/relay/data?session="+sessID+"&offset=0", bytes.NewReader(fullData))
 	require.NoError(t, err)
 	uploadReq.Header.Set("Content-Type", "application/octet-stream")
+	uploadReq.Header.Set("X-Relay-Sender-Token", client.SenderToken)
 
 	uploadResp, err := http.DefaultClient.Do(uploadReq)
 	require.NoError(t, err)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -28,11 +29,12 @@ type DownloadRequest struct {
 }
 
 type Session struct {
-	ID         string
-	Offer      string
-	IceServers []map[string]interface{}
-	Candidates []map[string]interface{}
-	Meta       map[string]interface{}
+	ID          string
+	SenderToken string
+	Offer       string
+	IceServers  []map[string]interface{}
+	Candidates  []map[string]interface{}
+	Meta        map[string]interface{}
 
 	AnswerReady  chan string
 	UploadReq    chan string
@@ -701,6 +703,36 @@ func (s *Server) getSessionFromQuery(w http.ResponseWriter, r *http.Request, key
 	return sess
 }
 
+// authorizeSenderSession protects sender-only relay operations without changing
+// the public receiver URL. Sessions created through the HTTP registration
+// endpoint have a token; direct in-process sessions used by legacy callers and
+// tests remain compatible because they have no token.
+func (s *Server) authorizeSenderSession(w http.ResponseWriter, r *http.Request, sess *Session) bool {
+	if sess == nil {
+		return false
+	}
+	sess.mu.Lock()
+	token := sess.SenderToken
+	sess.mu.Unlock()
+	if token == "" {
+		return true
+	}
+	supplied := r.Header.Get("X-Relay-Sender-Token")
+	if supplied == "" || len(supplied) != len(token) || subtle.ConstantTimeCompare([]byte(supplied), []byte(token)) != 1 {
+		http.Error(w, "sender authentication required", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func (s *Server) getSenderSession(w http.ResponseWriter, r *http.Request) *Session {
+	sess := s.getSessionFromQuery(w, r, "session")
+	if sess == nil || !s.authorizeSenderSession(w, r, sess) {
+		return nil
+	}
+	return sess
+}
+
 func (s *Server) createSession() *Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -751,7 +783,7 @@ func (s *Server) createSession() *Session {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-Beam-Token, Authorization, X-Relay-Sender-Token")
 	w.Header().Set("Access-Control-Allow-Private-Network", "true")
 
 	if r.Method == http.MethodOptions {
@@ -791,9 +823,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := s.createSession()
+	b := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		http.Error(w, "unable to create sender credentials", http.StatusInternalServerError)
+		return
+	}
+	sess.mu.Lock()
+	sess.SenderToken = hex.EncodeToString(b)
+	sess.mu.Unlock()
 	json.NewEncoder(w).Encode(map[string]string{
-		"session":    sess.ID,
-		"session_id": sess.ID,
+		"session":      sess.ID,
+		"session_id":   sess.ID,
+		"sender_token": sess.SenderToken,
 	})
 }
 
@@ -803,7 +844,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	sess := s.getSessionFromQuery(w, r, "session")
+	sess := s.getSenderSession(w, r)
 	if sess == nil {
 		return
 	}
@@ -929,6 +970,9 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	if !s.authorizeSenderSession(w, r, sess) {
+		return
+	}
 
 	ctxDone := sess.ensureContextDone()
 	select {
@@ -992,7 +1036,7 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	sess := s.getSessionFromQuery(w, r, "session")
+	sess := s.getSenderSession(w, r)
 	if sess == nil {
 		return
 	}
@@ -2009,7 +2053,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	sess := s.getSessionFromQuery(w, r, "session")
+	sess := s.getSenderSession(w, r)
 	if sess == nil {
 		return
 	}

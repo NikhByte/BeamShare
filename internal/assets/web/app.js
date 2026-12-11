@@ -4470,9 +4470,16 @@ let senderFile = null;
 let senderPeerConnection = null;
 let senderDataChannel = null;
 let senderSessionID = null;
+let senderControlToken = null;
 let isSenderPolling = false;
 let senderAborted = false;
 let senderEncryptionKey = null;
+
+function senderRelayHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (senderControlToken) headers['X-Relay-Sender-Token'] = senderControlToken;
+  return headers;
+}
 
 function handleSenderFileSelect(file) {
   if (!file) return;
@@ -4488,6 +4495,7 @@ function handleSenderFileSelect(file) {
 
 async function startSenderSharing() {
   senderAborted = false;
+  senderControlToken = null;
   setState('loading');
   setLoadingSub('Registering session on relay server…');
 
@@ -4498,6 +4506,7 @@ async function startSenderSharing() {
     if (!regRes.ok) throw new Error(`Register failed: HTTP ${regRes.status}`);
     const regData = await regRes.json();
     senderSessionID = regData.session;
+    senderControlToken = regData.sender_token || null;
 
     setLoadingSub('Creating WebRTC peer connection…');
     senderPeerConnection = new RTCPeerConnection({ iceServers: getIceServers({}) });
@@ -4513,7 +4522,7 @@ async function startSenderSharing() {
         try {
           await safeFetch(`${backend}/relay/state?session=${senderSessionID}`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: senderRelayHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ candidates: localCandidates })
           });
         } catch (error) {
@@ -4547,7 +4556,7 @@ async function startSenderSharing() {
     setLoadingSub('Publishing SDP offer to relay…');
     const stateRes = await safeFetch(`${backend}/relay/state?session=${senderSessionID}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: senderRelayHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         offer: senderPeerConnection.localDescription.sdp,
         candidates: localCandidates,
@@ -4844,7 +4853,9 @@ async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConn
 
   while (isSenderPolling && !senderAborted) {
     try {
-      const pollRes = await safeFetch(`${backend}/relay/poll?session=${senderSessionID}`);
+      const pollRes = await safeFetch(`${backend}/relay/poll?session=${senderSessionID}`, {
+        headers: senderRelayHeaders()
+      });
       if (!pollRes.ok) {
         if (pollRes.status === 404 || pollRes.status === 410) {
           break;
@@ -4953,6 +4964,7 @@ async function streamFileToHTTP(backend) {
       try {
         const res = await fetch(`${backend}/relay/data?session=${senderSessionID}`, {
           method: 'POST',
+          headers: senderRelayHeaders(),
           body: stream,
           duplex: 'half'
         });
@@ -5008,6 +5020,7 @@ async function streamFileToHTTP(backend) {
     });
 
     xhr.open('POST', `${backend}/relay/data?session=${senderSessionID}`, true);
+    if (senderControlToken) xhr.setRequestHeader('X-Relay-Sender-Token', senderControlToken);
     xhr.send(payload);
     await uploadPromise;
 
@@ -5063,7 +5076,7 @@ async function receiveFileFromHTTP(backend, filename) {
       return;
     }
 
-    const res = await safeFetch(url);
+    const res = await safeFetch(url, { headers: senderRelayHeaders() });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     
     document.getElementById('send-status-label').textContent = "Downloading file…";
@@ -5101,6 +5114,7 @@ async function receiveFileFromHTTP(backend, filename) {
 
 function stopSenderSharing() {
   senderAborted = true;
+  senderControlToken = null;
   isSenderPolling = false;
   
   if (senderDataChannel) {
