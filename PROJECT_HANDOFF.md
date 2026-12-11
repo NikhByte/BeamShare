@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 4 data-loss/cancellation audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, and deterministic browser cancellation cleanup. The next active item is exact-hash verification across normal, resumed, retried, cancelled, and fallback transfers. No Jules PR is in scope.
+- **Current Phase:** Recovery Phase 4 data-loss/cancellation audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, and exact-hash coverage for normal/resumed/retried/fallback transfers. The next active item is live-stream backpressure/drop auditing. No Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -58,17 +58,17 @@
 
 ## 3. Current State & Blockers
 
-- **Working (verified on the current sender-auth branch; not yet merged):**
+- **Working (verified on `origin/main` at `288a682` and the current exact-hash branch):**
   - `go vet ./...`
-  - `npm test` — 74/74 JS unit tests passing across 5 suites
+  - `npm test` — 83/83 JS unit tests passing across 5 suites
   - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
   - `npx tsc --noEmit` — clean
-  - `npx playwright test --config=.playwright.local.config.ts --output=/tmp/beamshare-playwright-results-3` — 7/7 Chromium E2E scenarios passing (Client QR, Mode 1, Mode 1b, Mode 2, Mode 2b, Mode 3, Mode 4)
+  - `npx playwright test --config=.playwright.local.config.ts` — 8/8 Chromium E2E scenarios passing on the merged cancellation-policy commit (Client QR, Web Sender fallback, Modes 1, 1b, 2, 2b, 3, 4)
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
-  - Continuation working tree: `npm test` — 75/75; `npx tsc --noEmit` — clean; `go test -race -count=1 ./...` — all packages pass; local Chromium Playwright matrix — 7/7 pass.
-  - Sender-auth/session-bound focused verification: `go test ./internal/relay -count=1` and `go test -race ./internal/relay -count=1` — pass; missing/wrong sender tokens return 401, valid sender state returns 200, receiver metadata remains accessible without sender credentials, idle eviction and busy-cap rejection pass.
+  - Exact-hash branch focused verification: resumed OPFS/LAN HTTP and aborted-then-retried LAN HTTP Playwright tests pass 2/2 in Chromium; the protected cross-browser run passed its 36 applicable cases and skips only these two browser-specific fixtures because WebKit/mobile Safari lack equivalent OPFS/abort behavior.
+  - The merged cancellation-policy commit also passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 83/83, and local Chromium 8/8.
 - **Broken / In-Progress:**
-  - The previous WebKit/data-channel work is merged and protected on `main`; the active unmerged work is this sender-auth branch. No known core transfer regression is introduced by the token change; full race, TypeScript, and local Chromium gates remain required before opening its PR.
+  - The previous WebKit/data-channel, relay-security, and cancellation-policy work is merged and protected on `main`; the active unmerged work is exact-hash regression coverage. No known core transfer regression is introduced; full gates remain required before opening its PR.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
@@ -98,6 +98,7 @@
 - [x] **Disable unsafe browser-to-CLI relay reverse upload (`internal/assets/web/app.js`):** Relay-mode HTTP reverse upload now fails visibly before creating an XHR because the current relay path is plaintext to the relay; direct WebRTC and LAN HTTP remain available, and the capability matrix is explicit.
 - [x] **Prevent concurrent reverse-upload identity mismatch (`internal/relay/server.go`):** Reject active-session upload replacement with `409 Conflict` and preserve the existing pipe/filename pairing; focused normal/race tests cover rejection and pipe identity.
 - [x] **Define browser cancellation cleanup (`internal/assets/web/app.js`):** Failed or cancelled transfers clear `beam_resume`, abort active direct-to-disk writers when supported, terminate the active Service Worker pipe, and retain the existing OPFS/IndexedDB temporary-file cleanup. The user receives an explicit error and no partial output is presented as complete; focused jsdom coverage passes 74/74.
+- [x] **Verify exact transfer hashes (`e2e/tests/transfer-matrix.spec.ts`):** Existing normal/direct, relay, and automatic-fallback tests compare SHA-256. Added a real OPFS-prefix resume test and an aborted-first-download/retry test; both pass locally and compare the final download with the source hash.
 - [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
 - [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[x]` Disabled the unsafe browser-to-CLI relay reverse-upload fallback with a visible error and documented direct WebRTC/LAN alternatives. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage.
 
@@ -140,14 +141,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 4 exact-hash verification for normal, resumed, retried, cancelled, and fallback transfers
-Status: not-started; deterministic browser cancellation cleanup is complete on the current isolated branch
-Branch and HEAD: `codex/recovery-phase4-cancellation-policy` from `origin/main` at `3bd7d5d`
-Files changed: `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
-Invariant being protected: cancellation must produce an explicit, documented partial-file outcome—either safe resumable state or deterministic cleanup—and must never present truncated bytes as a completed transfer.
-Evidence/reproducer: `showError` previously left stale `beam_resume` metadata and could leave an active Service Worker pipe or direct-to-disk writer alive after a failed transfer. The new jsdom regression proves resume metadata is removed and the cancellation error is visible.
-Tests already run and exact results: `node --test internal/assets/web/app.test.js` passes 74/74, including the new cancellation cleanup regression.
-Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, merge only when all required checks pass, then implement exact-hash coverage before changing unrelated code.
+Active item: Phase 4 live-stream silent-drop/backpressure audit
+Status: not-started; exact-hash coverage is complete on the current isolated branch
+Branch and HEAD: `codex/recovery-phase4-exact-hashes` from `origin/main` at `288a682`
+Files changed: `e2e/tests/transfer-matrix.spec.ts`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Invariant being protected: every completed file transfer must match the source SHA-256; aborted transfers must fail visibly and a subsequent retry must not present stale or truncated bytes as complete.
+Evidence/reproducer: the existing matrix already hashes normal/direct, relay, and automatic-fallback downloads. New Chromium regressions write a real OPFS prefix plus matching `beam_resume` record before reload, and abort the first HTTP download before retrying; both final downloads match the source hash. The protected cross-browser run passed 36 applicable cases and identified WebKit/mobile Safari incompatibility with these fixtures.
+Tests already run and exact results: focused local Chromium Playwright run passes 2/2 (`Resumed LAN HTTP transfer preserves the exact source hash`; `Aborted transfer reports failure and retry preserves the exact source hash`); `npx tsc --noEmit` passes. The two tests explicitly skip non-Chromium browsers with a documented reason.
+Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, merge only when all required checks pass, then inspect live-stream buffering/drop behavior before changing code.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: run the full local gates, commit the cancellation-policy item on this isolated branch, open its protected PR, and merge only after every required check is green.
+Exact next command or edit: run the full local gates, commit the exact-hash coverage item on this isolated branch, open its protected PR, and merge only after every required check is green.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
