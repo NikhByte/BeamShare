@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 3 relay security work on `codex/relay-session-bounds`, based on merged sender authentication `5393544`. The active-session cap and idle eviction are implemented and under final verification; per-session stream/memory limits remain separate.
+- **Current Phase:** Recovery Phase 3 relay security work after merged commits `5393544` (sender authentication) and `1516d0f` (session cap). The next unchecked item is explicit per-session stream/memory limits; no Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -124,14 +124,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 3 relay sender-control authentication
-Status: verifying
-Branch and HEAD: `codex/relay-session-bounds`, based on merged `main` `5393544`; commit after final gates
-Files changed: `internal/relay/server.go`, `internal/relay/server_test.go`, `PROJECT_HANDOFF.md`, `RECOVERY_PLAN.md`, `PROJECT_HEALTH_CHECKLIST.md`
-Invariant being protected: relay growth is bounded, idle/expired sessions can be reclaimed, and active polls/pipes/download requests are never evicted merely to make room for a new session.
-Evidence/reproducer: focused tests force `MaxSessions=2` and verify oldest-idle eviction, then force `MaxSessions=1` with an active pipe and verify new session creation is rejected.
-Tests already run and exact results: full relay package passes; relay race suite passes; sender-auth behavior remains green from merged `5393544`.
-Tests still required: `gofmt -l .`, `go vet ./...`, `go test -race -count=1 ./...`, `npm test`, `npx tsc --noEmit`, and `npx playwright test --config=.playwright.local.config.ts`.
-Blocker, if any: none known; per-session stream/memory limits remain open.
-Exact next command or edit: finish the full gates, commit this session-bound change, open its recovery PR, then select per-session resource limits.
+Active item: Phase 3 per-session relay resource limits
+Status: not-started
+Branch and HEAD: `main` at merged `1516d0f`; create a fresh `codex/relay-resource-limits` branch before code changes
+Files changed: none after the merged session-bound change
+Invariant being protected: one sender/receiver transfer cannot allocate unbounded pipes, pending downloads, buffered bytes, or concurrent relay handlers, and an active transfer must not be interrupted by a new quota check.
+Evidence/reproducer: session authentication is covered by merged `5393544`; active-session cap/idle eviction and busy-session rejection are covered by merged `1516d0f`.
+Tests already run and exact results: full Go race suite, Go vet, npm 78/78, TypeScript, and Chromium 8/8 passed before PR #284 merge; protected OS/Docker/cross-browser/Vercel checks also passed.
+Tests still required: define the smallest reproducible per-session exhaustion case, add a regression test, then rerun the full gates.
+Blocker, if any: none; avoid changing transfer framing or adding new fallback paths.
+Exact next command or edit: inspect pipe/pending-download ownership and choose one quota with a reproducer before implementing additional limits.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
