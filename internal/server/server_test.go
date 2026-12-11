@@ -172,6 +172,57 @@ func TestWriteLive_Truncation(t *testing.T) {
 	assert.Equal(t, part2, backlog)
 }
 
+func TestWriteLive_BackpressureDoesNotDropChunks(t *testing.T) {
+	srv, err := New("", 1024*1024)
+	require.NoError(t, err)
+
+	reader := srv.NewLiveStreamReader(context.Background(), 0)
+	defer reader.Close()
+
+	const chunkCount = 1100 // exceeds the reader's 1024-chunk queue
+	want := strings.Builder{}
+	chunks := make([][]byte, chunkCount)
+	for i := 0; i < chunkCount; i++ {
+		chunks[i] = []byte(fmt.Sprintf("chunk-%04d\n", i))
+		want.Write(chunks[i])
+	}
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		for i := 0; i < chunkCount; i++ {
+			srv.WriteLive(chunks[i])
+		}
+	}()
+
+	var got strings.Builder
+	buf := make([]byte, 64)
+	for got.Len() < want.Len() {
+		n, readErr := reader.Read(buf)
+		require.NoError(t, readErr)
+		got.Write(buf[:n])
+	}
+
+	select {
+	case <-writeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("live writer remained blocked after the subscriber drained the queue")
+	}
+	assert.Equal(t, want.String(), got.String())
+}
+
+func TestLiveStreamReader_RejectsOffsetOlderThanRetainedData(t *testing.T) {
+	srv, err := New("", MinRingBufferSize)
+	require.NoError(t, err)
+
+	srv.WriteLive(bytes.Repeat([]byte{'x'}, MinRingBufferSize+16))
+	reader := srv.NewLiveStreamReader(context.Background(), 1)
+	defer reader.Close()
+
+	_, err = reader.Read(make([]byte, 32))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "outside retained range")
+}
+
 func TestUploadPathTraversalAndPermissions(t *testing.T) {
 	srv, err := New("", 1024*1024)
 	require.NoError(t, err)
@@ -2771,4 +2822,3 @@ func TestConcurrentMetaAndDownloadWithUpdateSharedFile(t *testing.T) {
 	close(stopCh)
 	wg.Wait()
 }
-

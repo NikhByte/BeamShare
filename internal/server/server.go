@@ -46,8 +46,13 @@ type Server struct {
 	// Phase 5: Live Pipe
 	isLivePipe   bool
 	liveBuf      *RingBuffer
-	liveClients  []chan []byte
+	liveClients  []*liveClient
 	liveFinished bool
+}
+
+type liveClient struct {
+	ch   chan []byte
+	done <-chan struct{}
 }
 
 // FileMeta is the JSON response for /api/meta.
@@ -201,11 +206,12 @@ func (s *Server) WriteLive(data []byte) {
 		s.liveBuf.Write(data)
 	}
 
-	for _, ch := range s.liveClients {
-		// Non-blocking write to client channel
+	for _, client := range s.liveClients {
+		// Apply backpressure instead of silently dropping live input. A
+		// disconnected subscriber can still release the writer through done.
 		select {
-		case ch <- data:
-		default:
+		case client.ch <- data:
+		case <-client.done:
 		}
 	}
 }
@@ -216,8 +222,8 @@ func (s *Server) CloseLive() {
 	defer s.mu.Unlock()
 
 	s.liveFinished = true
-	for _, ch := range s.liveClients {
-		close(ch)
+	for _, client := range s.liveClients {
+		close(client.ch)
 	}
 	s.liveClients = nil
 }
@@ -620,6 +626,7 @@ func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	ch := make(chan []byte, 100)
+	client := &liveClient{ch: ch, done: r.Context().Done()}
 
 	var backlog []byte
 	var finished bool
@@ -630,7 +637,7 @@ func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
 	}
 	finished = s.liveFinished
 	if !finished {
-		s.liveClients = append(s.liveClients, ch)
+		s.liveClients = append(s.liveClients, client)
 	}
 	s.mu.Unlock()
 
@@ -659,7 +666,7 @@ func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		// Remove client channel
 		for i, c := range s.liveClients {
-			if c == ch {
+			if c == client {
 				s.liveClients = append(s.liveClients[:i], s.liveClients[i+1:]...)
 				break
 			}
@@ -912,8 +919,8 @@ func (s *Server) UpdateSharedFile(filePath string, fileName string, fileSize int
 	s.fileSize = fileSize
 	s.isLivePipe = false
 	s.liveFinished = true
-	for _, ch := range s.liveClients {
-		close(ch)
+	for _, client := range s.liveClients {
+		close(client.ch)
 	}
 	s.liveClients = nil
 }
@@ -964,10 +971,11 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 
 // RingBuffer is a byte-based circular buffer used to store a fixed size of the most recent live stream data.
 type RingBuffer struct {
-	buf    []byte
-	head   int // read index
-	tail   int // write index
-	isFull bool
+	buf        []byte
+	head       int // read index
+	tail       int // write index
+	isFull     bool
+	totalBytes int64 // absolute number of bytes written since creation
 }
 
 const (
@@ -990,6 +998,8 @@ func NewRingBuffer(size int) *RingBuffer {
 
 // Write appends bytes to the ring buffer, overwriting the oldest data if necessary.
 func (r *RingBuffer) Write(p []byte) (n int, err error) {
+	n = len(p)
+	r.totalBytes += int64(n)
 	if len(p) >= len(r.buf) {
 		// Just keep the last len(r.buf) bytes
 		p = p[len(p)-len(r.buf):]
@@ -997,7 +1007,7 @@ func (r *RingBuffer) Write(p []byte) (n int, err error) {
 		r.head = 0
 		r.tail = 0
 		r.isFull = true
-		return len(p), nil
+		return n, nil
 	}
 
 	avail := len(r.buf) - r.tail
@@ -1019,11 +1029,10 @@ func (r *RingBuffer) Write(p []byte) (n int, err error) {
 		r.head = r.tail
 	}
 
-	return len(p), nil
+	return n, nil
 }
 
-// Bytes returns the ordered contents of the buffer, optionally trimmed to start at the first newline.
-func (r *RingBuffer) Bytes() []byte {
+func (r *RingBuffer) orderedBytes() []byte {
 	if !r.isFull {
 		if r.tail == 0 {
 			return nil
@@ -1036,19 +1045,49 @@ func (r *RingBuffer) Bytes() []byte {
 	res := make([]byte, len(r.buf))
 	copy(res, r.buf[r.head:])
 	copy(res[len(r.buf)-r.head:], r.buf[:r.head])
-
-	// Trim to the first newline to avoid partial lines
-	idx := -1
-	for i := 0; i < len(res); i++ {
-		if res[i] == '\n' {
-			idx = i
-			break
-		}
-	}
-	if idx != -1 && idx < len(res)-1 {
-		return res[idx+1:]
-	}
 	return res
+}
+
+func trimLivePrefix(data []byte) []byte {
+	idx := bytes.IndexByte(data, '\n')
+	if idx != -1 && idx < len(data)-1 {
+		return data[idx+1:]
+	}
+	return data
+}
+
+// Bytes returns the ordered contents of the buffer, optionally trimmed to start at the first newline.
+func (r *RingBuffer) Bytes() []byte {
+	ordered := r.orderedBytes()
+	if !r.isFull {
+		return ordered
+	}
+	return trimLivePrefix(ordered)
+}
+
+// BytesFrom returns retained live data beginning at an absolute stream offset.
+// It rejects offsets older than the retained, complete-line window instead of
+// silently starting from a later byte after ring-buffer wraparound.
+func (r *RingBuffer) BytesFrom(offset int64) ([]byte, bool) {
+	ordered := r.orderedBytes()
+	rawStart := r.totalBytes - int64(len(ordered))
+	trimmed := ordered
+	if r.isFull {
+		trimmed = trimLivePrefix(ordered)
+	}
+	availableStart := rawStart + int64(len(ordered)-len(trimmed))
+	if offset < availableStart || offset > r.totalBytes {
+		return nil, false
+	}
+	idx := int(offset - availableStart)
+	result := make([]byte, len(trimmed)-idx)
+	copy(result, trimmed[idx:])
+	return result, true
+}
+
+// TotalBytes returns the absolute end offset of the stream.
+func (r *RingBuffer) TotalBytes() int64 {
+	return r.totalBytes
 }
 
 // LiveStreamReader is an io.ReadCloser that continuously streams live piped stdin
@@ -1060,6 +1099,7 @@ type LiveStreamReader struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed bool
+	err    error
 	mu     sync.Mutex
 }
 
@@ -1082,21 +1122,26 @@ func (s *Server) NewLiveStreamReader(ctx context.Context, offset int64) *LiveStr
 
 	var backlog []byte
 	if s.liveBuf != nil {
-		backlog = s.liveBuf.Bytes()
+		if offset > 0 {
+			var ok bool
+			backlog, ok = s.liveBuf.BytesFrom(offset)
+			if !ok {
+				r.err = fmt.Errorf("live stream offset %d is outside retained range ending at %d", offset, s.liveBuf.TotalBytes())
+			}
+		} else {
+			backlog = s.liveBuf.Bytes()
+		}
 	}
 
-	if offset > 0 {
-		if offset < int64(len(backlog)) {
-			r.buf = make([]byte, len(backlog)-int(offset))
-			copy(r.buf, backlog[offset:])
-		}
-	} else if len(backlog) > 0 {
+	if r.err == nil && len(backlog) > 0 {
 		r.buf = make([]byte, len(backlog))
 		copy(r.buf, backlog)
+	} else if len(backlog) > 0 {
+		r.buf = nil
 	}
 
 	if !s.liveFinished {
-		s.liveClients = append(s.liveClients, r.ch)
+		s.liveClients = append(s.liveClients, &liveClient{ch: r.ch, done: r.ctx.Done()})
 	} else {
 		close(r.ch)
 	}
@@ -1107,6 +1152,9 @@ func (s *Server) NewLiveStreamReader(ctx context.Context, offset int64) *LiveStr
 func (r *LiveStreamReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if r.err != nil {
+		return 0, r.err
 	}
 
 	r.mu.Lock()
@@ -1163,7 +1211,7 @@ func (r *LiveStreamReader) Close() error {
 
 	r.srv.mu.Lock()
 	for i, c := range r.srv.liveClients {
-		if c == r.ch {
+		if c.ch == r.ch {
 			r.srv.liveClients = append(r.srv.liveClients[:i], r.srv.liveClients[i+1:]...)
 			break
 		}

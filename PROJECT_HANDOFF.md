@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 4 data-loss/cancellation audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, and exact-hash coverage for normal/resumed/retried/fallback transfers. The next active item is live-stream backpressure/drop auditing. No Jules PR is in scope.
+- **Current Phase:** Recovery Phase 4 data-loss/cancellation audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, exact-hash coverage, and live-stream backpressure/offset handling. The next active item is Phase 5 relay session-state/lifecycle auditing. No Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -55,10 +55,11 @@
 - **Browser-to-CLI Relay Reverse Upload Safety (2026-12-11):** Traced the relay reverse-upload path and confirmed browser multipart bytes are plaintext to the relay while the CLI saves the raw pull stream. Disabled only that unsafe HTTP fallback with a visible error; direct WebRTC and direct LAN HTTP remain available. Added a jsdom regression proving no XMLHttpRequest is attempted, with no new transport or speculative fallback.
 - **Concurrent Reverse Upload Identity (2026-12-11):** `/api/upload` now returns `409 Conflict` when a session already owns an upload pipe and leaves the original pipe untouched. This prevents the poll filename and pull byte stream from being paired across concurrent requests. Updated stale replacement tests; focused relay race and full repository race gates pass.
 - **Relay Abuse/Auth/Isolation Gate (2026-12-11):** Added table-driven tests for missing and cross-session tokens on state, poll, data, and pull, plus an HTTP registration-cap test proving a busy single-slot relay returns 503 without evicting the active session. Focused normal and race tests pass.
+- **Live Stream Reliability (2026-12-11):** Replaced silent non-blocking live-client drops with cancellation-aware backpressure. `RingBuffer` now tracks absolute byte positions and `NewLiveStreamReader` rejects offsets outside the retained complete-line range instead of silently skipping data after wraparound. Added queue-drain, stale-offset, SSE, relay-live, and repeated race coverage.
 
 ## 3. Current State & Blockers
 
-- **Working (verified on `origin/main` at `288a682` and the current exact-hash branch):**
+- **Working (verified on `origin/main` at `b564338` and the current live-stream branch):**
   - `go vet ./...`
   - `npm test` — 83/83 JS unit tests passing across 5 suites
   - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
@@ -66,9 +67,10 @@
   - `npx playwright test --config=.playwright.local.config.ts` — 8/8 Chromium E2E scenarios passing on the merged cancellation-policy commit (Client QR, Web Sender fallback, Modes 1, 1b, 2, 2b, 3, 4)
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
   - Exact-hash branch focused verification: resumed OPFS/LAN HTTP and aborted-then-retried LAN HTTP Playwright tests pass 2/2 in Chromium; the protected cross-browser run passed its 36 applicable cases and skips only these two browser-specific fixtures because WebKit/mobile Safari lack equivalent OPFS/abort behavior.
-  - The merged cancellation-policy commit also passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 83/83, and local Chromium 8/8.
+  - Live-stream focused verification: server and integration live tests pass under `-race`, including 10 repetitions of the live-stream suite.
+  - The merged cancellation/exact-hash gates passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 83/83, and local Chromium 10/10.
 - **Broken / In-Progress:**
-  - The previous WebKit/data-channel, relay-security, and cancellation-policy work is merged and protected on `main`; the active unmerged work is exact-hash regression coverage. No known core transfer regression is introduced; full gates remain required before opening its PR.
+  - The previous WebKit/data-channel, relay-security, cancellation-policy, and exact-hash work is merged and protected on `main`; the active unmerged work is live-stream reliability. No known core transfer regression is introduced; full gates remain required before opening its PR.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
@@ -103,6 +105,7 @@
 - [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[x]` Disabled the unsafe browser-to-CLI relay reverse-upload fallback with a visible error and documented direct WebRTC/LAN alternatives. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage.
 
 ### Phase C — P2 Code Deduplication & Server Lifecycle Hardening
+- [x] **Fix live-stream drops and stale relay offsets (`internal/server/server.go`):** Live subscribers now receive cancellation-aware backpressure instead of silently dropped chunks. Ring-buffer absolute byte positions make stale post-wrap offsets return an explicit error. Focused normal/race, repeated stress, SSE, and relay-live integration tests pass.
 - [ ] **Harden standalone relay server lifecycle (`cmd/relay/main.go`, `internal/relay/server.go`):** Replace bare `http.ListenAndServe` in `cmd/relay/main.go` with an `http.Server` with `ReadHeaderTimeout` / `IdleTimeout` and graceful `SIGINT`/`SIGTERM` shutdown calling `srv.Stop()`. In `internal/relay/server.go`, make `Stop()` + `startSweeperLocked()` restart-safe (don't reuse a closed `stopChan`) and refresh `sess.expiresAt` while an active transfer is streaming so long transfers aren't aborted by `sessionTTL`.
 - [ ] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Make `handleUploadFile()` in `app.js` delegate its WebRTC branch to `uploadFileP2P()` (respecting SCTP chunk size limits and `try/catch` error UI) instead of duplicating the chunk loop; unify `streamFileP2P` + `cmd/beam/main_test.go` onto `streamFile` (or `internal/p2p.StreamSender`) so only one battle-tested P2P file streamer exists.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
@@ -141,14 +144,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 4 live-stream silent-drop/backpressure audit
-Status: not-started; exact-hash coverage is complete on the current isolated branch
-Branch and HEAD: `codex/recovery-phase4-exact-hashes` from `origin/main` at `288a682`
-Files changed: `e2e/tests/transfer-matrix.spec.ts`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
-Invariant being protected: every completed file transfer must match the source SHA-256; aborted transfers must fail visibly and a subsequent retry must not present stale or truncated bytes as complete.
-Evidence/reproducer: the existing matrix already hashes normal/direct, relay, and automatic-fallback downloads. New Chromium regressions write a real OPFS prefix plus matching `beam_resume` record before reload, and abort the first HTTP download before retrying; both final downloads match the source hash. The protected cross-browser run passed 36 applicable cases and identified WebKit/mobile Safari incompatibility with these fixtures.
-Tests already run and exact results: focused local Chromium Playwright run passes 2/2 (`Resumed LAN HTTP transfer preserves the exact source hash`; `Aborted transfer reports failure and retry preserves the exact source hash`); `npx tsc --noEmit` passes. The two tests explicitly skip non-Chromium browsers with a documented reason.
-Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, merge only when all required checks pass, then inspect live-stream buffering/drop behavior before changing code.
+Active item: Phase 5 relay session-state and lifecycle audit
+Status: not-started; live-stream backpressure and absolute-offset handling are complete on the current isolated branch
+Branch and HEAD: `codex/recovery-phase4-live-stream` from `origin/main` at `b564338`
+Files changed: `internal/server/server.go`, `internal/server/server_test.go`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Invariant being protected: live input must never be silently dropped; a slow subscriber must either apply backpressure until it drains/cancels, and a relay resume offset older than retained data must fail explicitly rather than skip bytes.
+Evidence/reproducer: `WriteLive` previously used a non-blocking channel send with a silent default, and `NewLiveStreamReader` interpreted relay offsets relative to the current ring contents. The new queue-drain test pushes 1,100 chunks through a bounded reader without loss; the stale-offset test forces ring wrap and asserts an explicit error.
+Tests already run and exact results: `go test ./internal/server -run 'Test(LiveStream|WriteLive)' -count=1` passes; the same focused suite passes under `-race` and 10 repetitions; `go test -race ./internal/integration -run 'TestEndToEnd.*Live' -count=1` passes.
+Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, merge only when all required checks pass, then inspect Phase 5 relay state transitions and lifecycle restart behavior.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
 Exact next command or edit: run the full local gates, commit the exact-hash coverage item on this isolated branch, open its protected PR, and merge only after every required check is green.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.

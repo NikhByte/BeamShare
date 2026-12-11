@@ -85,6 +85,7 @@ transfers less reliable.
 - 2026-12-11: Defined deterministic cancellation cleanup for browser transfers: failures clear `beam_resume`, abort direct-to-disk writers when supported, terminate the active Service Worker pipe, and retain the existing OPFS/IndexedDB temporary-file cleanup. The focused jsdom suite passes 74/74; exact-hash cancellation/resume E2E remains open.
 - 2026-12-11: Added Chromium exact-hash regressions for a real OPFS/LAN HTTP resume and an aborted-first-download followed by retry. Both paths pass against the source SHA-256; normal/direct, relay, and automatic fallback hash checks were already green. Full storage-layer cancellation E2E remains open.
 - 2026-12-11: Cross-browser verification reached 36 applicable passes; WebKit/mobile Safari cannot run the new Chromium-specific OPFS/abort fixtures consistently, so those two recovery tests are explicitly skipped there. Existing cross-browser transfer cases remain enabled.
+- 2026-12-11: Fixed live-stream silent drops by replacing the non-blocking discard path with cancellation-aware backpressure. Ring-buffer writes now track absolute offsets and reject stale post-wrap relay resumes. Focused normal/race tests, 10x race repetition, and live SSE/relay integration tests pass.
 
 ## Commands for Manual Verification
 
