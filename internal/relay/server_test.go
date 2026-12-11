@@ -63,6 +63,55 @@ func TestServer_RelayRoutesRejectUnexpectedMethods(t *testing.T) {
 	}
 }
 
+func TestServer_SenderControlTokenDoesNotLeakIntoReceiverAccess(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	registerResp, err := http.Post(ts.URL+"/relay/register", "application/json", nil)
+	require.NoError(t, err)
+	defer registerResp.Body.Close()
+	require.Equal(t, http.StatusOK, registerResp.StatusCode)
+	var registration struct {
+		Session     string `json:"session"`
+		SenderToken string `json:"sender_token"`
+	}
+	require.NoError(t, json.NewDecoder(registerResp.Body).Decode(&registration))
+	require.NotEmpty(t, registration.Session)
+	require.NotEmpty(t, registration.SenderToken)
+
+	stateURL := ts.URL + "/relay/state?session=" + registration.Session
+	stateBody := bytes.NewBufferString(`{"offer":"offer","meta":{"name":"file.txt","size":3}}`)
+	unauthReq, err := http.NewRequest(http.MethodPost, stateURL, bytes.NewReader(stateBody.Bytes()))
+	require.NoError(t, err)
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	require.NoError(t, err)
+	unauthResp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, unauthResp.StatusCode)
+
+	wrongReq, err := http.NewRequest(http.MethodPost, stateURL, bytes.NewBufferString(`{"offer":"offer"}`))
+	require.NoError(t, err)
+	wrongReq.Header.Set("X-Relay-Sender-Token", "wrong-token")
+	wrongResp, err := http.DefaultClient.Do(wrongReq)
+	require.NoError(t, err)
+	wrongResp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, wrongResp.StatusCode)
+
+	authReq, err := http.NewRequest(http.MethodPost, stateURL, bytes.NewBufferString(`{"offer":"offer","meta":{"name":"file.txt","size":3}}`))
+	require.NoError(t, err)
+	authReq.Header.Set("X-Relay-Sender-Token", registration.SenderToken)
+	authResp, err := http.DefaultClient.Do(authReq)
+	require.NoError(t, err)
+	authResp.Body.Close()
+	assert.Equal(t, http.StatusOK, authResp.StatusCode)
+
+	metaResp, err := http.Get(ts.URL + "/api/meta?s=" + registration.Session)
+	require.NoError(t, err)
+	defer metaResp.Body.Close()
+	assert.Equal(t, http.StatusOK, metaResp.StatusCode)
+}
+
 func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 	relayServer := NewServer()
 	defer relayServer.Stop()
@@ -1066,6 +1115,7 @@ func TestServer_LongPollingUnblockedAndGoroutinesCleanedOnExpiration(t *testing.
 				errChan <- -1
 				return
 			}
+			req.Header.Set("X-Relay-Sender-Token", sess.SenderToken)
 			httpClient := newTestHTTPClient()
 			defer httpClient.CloseIdleConnections()
 
@@ -1366,6 +1416,7 @@ func TestServer_UploadAndPullContextCancellation(t *testing.T) {
 
 		reqPull, err := http.NewRequestWithContext(pullCtx, http.MethodGet, ts.URL+"/relay/pull?session="+sessID, nil)
 		require.NoError(t, err)
+		reqPull.Header.Set("X-Relay-Sender-Token", srv.getSession(sessID).SenderToken)
 
 		pullErrCh := make(chan error, 1)
 		go func() {

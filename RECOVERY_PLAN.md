@@ -112,9 +112,9 @@ Rules:
 
 ### Phase 3 — Secure and Bound the Relay (P1)
 
-- [ ] Add a cryptographically random sender-control token during `/relay/register`.
-- [ ] Require sender authentication for `/relay/state`, `/relay/poll`, `/relay/data`, and `/relay/pull`.
-- [ ] Keep receiver access separate from sender-control authority.
+- [x] Add a cryptographically random sender-control token during `/relay/register`.
+- [x] Require sender authentication for `/relay/state`, `/relay/poll`, `/relay/data`, and `/relay/pull`.
+- [x] Keep receiver access separate from sender-control authority.
 - [ ] Enforce HTTP methods on every relay route.
 - [ ] Add a maximum active-session count with deterministic expired/LRU eviction.
 - [ ] Add per-session limits for pending downloads, reverse uploads, pipes, buffered bytes, and concurrent handlers.
@@ -268,3 +268,4 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-09:** On `codex/recovery-phase1-webkit-webrtc-flake`, moved receiver `ondatachannel` registration ahead of remote-description/answer/candidate work so an early channel event cannot be lost. Added a deterministic early-event unit test; JavaScript tests pass 76/76, TypeScript is clean, the full Go race suite passes, Firefox passes 7/7, and WebKit Mode 1b passes 10/10 locally with retries disabled. The old code also passed 10/10 locally, so CI remains the final flake confirmation.
 - [x] **2026-12-09:** Committed the early data-channel capture fix as `4c4057c8`, pushed `codex/recovery-phase1-webkit-webrtc-flake`, and opened main-bound PR #277 for the full protected matrix.
 - [x] **2026-12-10:** PR #277 protected evidence is clean at checkpoint `5776a083`: Linux, macOS, Windows, Docker, and Vercel pass; Playwright run `48295800582` passes all 28 cases without retry. Added the final agent-switch checkpoint; its documentation-only push requires one last check rerun before squash merge.
+- [x] **2026-12-11:** On `codex/relay-sender-auth`, added per-registration random sender tokens, constant-time auth for relay state/poll/data/pull, CORS exposure for the sender header, and Go/browser token propagation. Tests cover 401 for missing/wrong tokens, successful authenticated state, receiver access without sender credentials, and token absence from QR/share URLs. Session/resource bounds remain the next Phase 3 item.

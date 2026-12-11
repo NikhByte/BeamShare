@@ -1201,24 +1201,28 @@ describe('Gaze Web Sender Test Suite', () => {
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
     let registerMethod = null;
+    let stateHeaders = null;
     global.fetch = window.fetch = async (url, options) => {
       const urlStr = url.toString();
       externalRequests.push(urlStr);
       if (urlStr.includes('/relay/register')) registerMethod = options?.method || 'GET';
+      if (urlStr.includes('/relay/state')) stateHeaders = options?.headers || null;
       if (urlStr.includes('/poll')) return { ok: false, status: 404 };
-      return { ok: true, json: async () => ({ session: 'mock-session-123' }) };
+      return { ok: true, json: async () => ({ session: 'mock-session-123', sender_token: 'sender-token-for-test' }) };
     };
     global.fetch = window.fetch;
 
     await app.startSenderSharing();
 
     assert.equal(registerMethod, 'POST', 'relay registration must use POST');
+    assert.equal(stateHeaders['X-Relay-Sender-Token'], 'sender-token-for-test');
 
     const urlInput = document.getElementById('send-url-input');
     const shareURL = urlInput.value || "http://localhost/";
     const hash = new URL(shareURL).hash;
 
     assert.equal(hash.startsWith('#k='), true);
+    assert.equal(urlInput.value.includes('sender-token-for-test'), false);
 
     // Verify the fragment is valid base64url and resolves to 32 bytes (256-bit)
     const b64 = hash.substring(3).replace(/-/g, '+').replace(/_/g, '/');

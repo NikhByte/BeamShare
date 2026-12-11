@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 1 on `codex/recovery-phase1-webkit-webrtc-flake`, based on protected `main` at `5ca38c22`. PR #277 removes the receiver data-channel event race and has a clean 28/28 protected browser run; only the final handoff-documentation rerun and merge remain.
+- **Current Phase:** Recovery Phase 3 relay security work on `codex/relay-sender-auth`, based on merged `main` at `401b2ca7`. Sender-control authentication is implemented and under final verification; session/resource bounds remain a separate unchecked item.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -44,9 +44,11 @@
   - Keep CLI WebRTC and LAN HTTP plaintext while encrypting remote relay HTTP (`enc=relay`), and encrypt both WebRTC + relay HTTP fallback for Web Sender (`enc=all`), preserving compatibility with `#k=`-only `legacy` links.
   - Use `.playwright.local.config.ts` pointing to `/usr/bin/google-chrome` for local Chromium E2E runs without breaking `playwright.config.ts` for CI.
 
+- **Relay Sender Authentication (2026-12-11, branch `codex/relay-sender-auth`):** Added a cryptographically random per-registration sender token, constant-time header validation on `/relay/state`, `/relay/poll`, `/relay/data`, and `/relay/pull`, CORS support for `X-Relay-Sender-Token`, and token propagation through the Go client and browser sender. Receiver `/api/*` access and QR/share URLs remain token-free. Added regression coverage for missing/wrong/correct tokens and browser header/link behavior.
+
 ## 3. Current State & Blockers
 
-- **Working (verified as of commit `f8c15afd`):**
+- **Working (verified on the current sender-auth branch; not yet merged):**
   - `go vet ./...`
   - `npm test` — 74/74 JS unit tests passing across 5 suites
   - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
@@ -54,8 +56,9 @@
   - `npx playwright test --config=.playwright.local.config.ts --output=/tmp/beamshare-playwright-results-3` — 7/7 Chromium E2E scenarios passing (Client QR, Mode 1, Mode 1b, Mode 2, Mode 2b, Mode 3, Mode 4)
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
   - Continuation working tree: `npm test` — 75/75; `npx tsc --noEmit` — clean; `go test -race -count=1 ./...` — all packages pass; local Chromium Playwright matrix — 7/7 pass.
+  - Sender-auth focused verification: `go test ./internal/relay -count=1` — pass; `npm test` — 78/78; missing/wrong sender tokens return 401, valid sender state returns 200, and receiver metadata remains accessible without sender credentials.
 - **Broken / In-Progress:**
-  - PR #277 is open and mergeable. Its code head `5776a083` passed Linux, macOS, Windows, Docker, Vercel, and Playwright 28/28 without retry. This final documentation checkpoint will trigger one last required-check rerun before merge.
+  - The previous WebKit/data-channel work is merged and protected on `main`; the active unmerged work is this sender-auth branch. No known core transfer regression is introduced by the token change; full race, TypeScript, and local Chromium gates remain required before opening its PR.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
@@ -74,7 +77,8 @@
 
 ### Phase B — P1 Security, Auth & Reliability Fixes (Active Jules P1 Insights + Audit)
 - [x] **Guard reverse uploads against hijacking/clobbering (`internal/server/server.go`, `cmd/beam/main.go`):** Atomic `O_EXCL` creation adds numeric suffixes on collisions; relay/WebRTC uploads preserve the active share, while HTTP adopts a file only for an idle receive-only server.
-- [ ] **Authenticate relay sender control routes & bound sessions (`internal/relay/server.go`, `internal/relay/client.go`):** `/relay/state`, `/relay/poll`, `/relay/data`, `/relay/pull` currently authorize only by `?session=<id>` with no sender secret, and `createSession()` has no max-session cap. Add a per-session sender secret/token (`X-Relay-Sender-Token` / `?sender_token=`) for sender-only endpoints, bound `s.sessions` capacity with LRU/expired eviction, and cap active connections/memory per session.
+- [x] **Authenticate relay sender control routes (`internal/relay/server.go`, `internal/relay/client.go`, `internal/assets/web/app.js`):** `/relay/register` returns a random sender token; state/poll/data/pull require `X-Relay-Sender-Token` for registered sessions; Go and browser senders propagate it; receiver `/api/*` routes and QR links remain public to the receiver.
+- [ ] **Bound relay sessions and per-session resources (`internal/relay/server.go`):** Add max-session/expired-LRU eviction and explicit active-connection, pipe, pending-download, and buffered-byte limits. This remains intentionally separate from the authentication change.
 - [ ] **Bound WebRTC signaling & reverse-upload memory (`internal/signaling/signaling.go`, `internal/assets/web/app.js`):** `[x]` `/api/signal/answer` now has a tested 1 MiB limit. `[ ]` Sanitize `reverseName`, remove unbounded `reverseChunks` buffering, and finish auditing encrypted buffer accumulation.
 - [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
 - [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage and verify reverse relay upload encryption/error handling.
@@ -118,14 +122,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 1 WebKit WebRTC flake and early data-channel event race
+Active item: Phase 3 relay sender-control authentication
 Status: verifying
-Branch and HEAD: `codex/recovery-phase1-webkit-webrtc-flake`; code fix `4c4057c8`, prior pushed checkpoint `5776a083`, plus the final handoff-only commit from this run
-Files changed: `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, `docs/CAPABILITY_MATRIX.md`, `RECOVERY_PLAN.md`, `PROJECT_HANDOFF.md`
-Invariant being protected: an incoming RTC data channel cannot be lost because it opens before answer/candidate HTTP work completes
-Evidence/reproducer: protected run `48293315088` passed only after retrying WebKit Mode 1b; code inspection confirms late `ondatachannel` registration. Local unmodified Mode 1b passed 10/10, so the intermittent CI failure was not deterministically reproduced.
-Tests already run and exact results: new deterministic early-event unit test passes; `npm test` 76/76; TypeScript clean; full Go race suite passes; post-fix WebKit Mode 1b 10/10 with retries disabled; full Firefox suite 7/7; PR run `48295800582` passes Playwright 28/28 without retry; Linux/macOS/Windows/Docker/Vercel all green
-Tests still required: final required-check rerun caused by this handoff-only commit
-Blocker, if any: none
-Exact next command or edit: run `gh pr checks 277`; when every required check is green, squash-merge PR #277, update local `main`, then select the highest-priority unchecked Phase 1/P1 item after re-reading this file and Jules insights
-Do not touch: do not merge the active autonomous storage PR or add new transports/storage paths during the freeze
+Branch and HEAD: `codex/relay-sender-auth`, based on `origin/main` `401b2ca7`; commit after final gates
+Files changed: `internal/relay/server.go`, `internal/relay/client.go`, `internal/assets/web/app.js`, `internal/relay/server_test.go`, `internal/relay/relay_test.go`, `internal/assets/web/app.test.js`, `PROJECT_HANDOFF.md`, `RECOVERY_PLAN.md`, `PROJECT_HEALTH_CHECKLIST.md`
+Invariant being protected: a receiver may use the share URL, but knowing the session ID alone cannot control the sender or open sender-only relay streams; the token must never enter the QR/share URL.
+Evidence/reproducer: new relay test covers missing/wrong/correct token; receiver `/api/meta?s=...` stays accessible; browser unit test observes the header and asserts the token is absent from the share link.
+Tests already run and exact results: focused relay auth/transfer tests pass; full `go test ./internal/relay -count=1` passes; `npm test` passes 78/78.
+Tests still required: `gofmt -l .`, `go vet ./...`, `go test -race -count=1 ./...`, `npx tsc --noEmit`, and `npx playwright test --config=.playwright.local.config.ts`.
+Blocker, if any: none known; session/resource bounds are intentionally the next separate checklist item.
+Exact next command or edit: finish the full gates, commit this focused authentication change, then open the recovery PR and select the separate session/resource-bounds item.
+Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
