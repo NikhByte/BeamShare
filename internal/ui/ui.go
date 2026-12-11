@@ -115,7 +115,7 @@ func PrintReceiverURL(url string) {
 }
 
 // PrintQR renders a proper, scannable QR code for the given URL using the
-// go-qrcode library. The image is drawn with UTF-8 half-block characters
+// go-qrcode library. The image is drawn as UTF-8 half-block art
 // so each terminal cell represents two pixel rows.
 func PrintQR(content string) {
 	fmt.Printf("  %s\n\n", colorize(bold+white, "Or scan the QR code:"))

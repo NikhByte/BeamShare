@@ -1246,6 +1246,10 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 	// ── Print QR ─────────────────────────────────────────────────────────────
 	var qrURL string
+	// Keep the default QR compact and let the receiver fetch the offer from the
+	// authenticated signaling endpoint. The old embedded-SDP form remains an
+	// opt-in compatibility mode for environments that explicitly need it.
+	embedSDPInQR := os.Getenv("BEAM_EMBED_SDP_IN_QR") == "1"
 	if relClient != nil {
 		baseHost := relayURL
 		if receiverURL != "" {
@@ -1258,7 +1262,10 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			qrURL += "&backend=" + url.QueryEscape(relayURL)
 		}
 		if session != nil {
-			qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+			qrURL += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
+			if embedSDPInQR {
+				qrURL += "&sdp=" + session.CompressedOffer()
+			}
 			if len(parsedTurnServers) > 0 {
 				qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
 				if parsedTurnUsername != "" {
@@ -1275,7 +1282,10 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			baseHost := strings.TrimRight(receiverURL, "/")
 			qrURL = fmt.Sprintf("%s/?backend=%s&token=%s", baseHost, url.QueryEscape(localURLWithToken), token)
 			if session != nil {
-				qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+				qrURL += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
+				if embedSDPInQR {
+					qrURL += "&sdp=" + session.CompressedOffer()
+				}
 				if len(parsedTurnServers) > 0 {
 					qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
 					if parsedTurnUsername != "" {
@@ -1290,9 +1300,16 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			qrURL = localURLWithToken
 			if session != nil {
 				if strings.Contains(qrURL, "?") {
-					qrURL += fmt.Sprintf("&mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+					qrURL += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
 				} else {
-					qrURL += fmt.Sprintf("/?mode=webrtc&sdp=%s&timeout=%d", session.CompressedOffer(), discoveryTimeout.Milliseconds())
+					qrURL += fmt.Sprintf("/?mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
+				}
+				if embedSDPInQR {
+					separator := "&"
+					if !strings.Contains(qrURL, "?") {
+						separator = "?"
+					}
+					qrURL += separator + "sdp=" + session.CompressedOffer()
 				}
 				if len(parsedTurnServers) > 0 {
 					qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))

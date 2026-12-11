@@ -30,7 +30,13 @@ cat app.log | ./bin/beam
 
 # Run the standalone fallback relay server
 PORT=8080 ./bin/relay
+
+# On a laptop with multiple network adapters, advertise the receiver-facing IP
+BEAM_HOST=192.168.1.25 ./bin/beam send path/to/file.zip
 ```
+
+`BEAM_HOST` changes the IP printed in the link and QR code; Beam still listens
+on all interfaces. Use the address on the same reachable LAN as the receiver.
 
 ## Security Layers
 
@@ -38,7 +44,7 @@ Only security controls verified in the codebase are listed below:
 
 - **Ephemeral Session Token Authentication**: `beam` generates a 256-bit random session token (`crypto/rand`) at startup and requires it via `X-Beam-Token` header, `Authorization: Bearer <token>`, or `?token=` query parameter on `/api/*` endpoints. Unauthenticated requests return `401 Unauthorized`. (`internal/server/server.go`, `cmd/beam/main.go`)
 - **Strict CORS & Private Network Access (PNA) Isolation**: `internal/server/server.go` restricts `Access-Control-Allow-Origin` to exact local/LAN origins and handles PNA preflight headers.
-- **End-to-End AES-256-GCM Encryption**: Payloads sent over WebRTC or through the relay are encrypted with a 32-byte AES-GCM key. The key is passed in the URL hash fragment (`#k=...`), which browsers do not send to servers. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
+- **Transport-scoped AES-256-GCM Encryption**: Browser-sender WebRTC and relay HTTP payloads use 32-byte AES-GCM framing. CLI direct WebRTC and local HTTP fallback are currently plaintext; the share key is passed in the URL hash fragment (`#k=...`), which browsers do not send to servers. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
 - **Bounded Frame Allocation**: `DecryptingReader` enforces a 128KB maximum frame size limit before allocating buffers to prevent OOM crashes from malformed frame headers. (`internal/relay/crypto.go`)
 - **Filename & Path Sanitization**: Untrusted upload filenames are stripped using `filepath.Base` and cleaned before writing to disk. (`internal/server/sanitize.go`, `internal/fileutil/fileutil.go`)
 - **Offline Client-Side QR Generation**: QR codes are rendered locally in SVG/Canvas (`internal/assets/web/qrcode.min.js`, `internal/assets/web/app.js`) with no third-party API calls.
@@ -77,6 +83,6 @@ All numbers below were measured locally against `bin/beam` (raw output saved in 
 # Go unit & race-detector suite
 go test -race ./...
 
-# Web UI & Service Worker unit tests (67 tests across 5 suites)
+# Web UI & Service Worker unit tests (78 tests across 5 suites)
 npm test
 ```

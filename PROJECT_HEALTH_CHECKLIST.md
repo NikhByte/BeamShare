@@ -1,0 +1,94 @@
+# BeamShare Project Health Checklist
+
+This is the practical recovery checklist. It intentionally avoids new transports,
+protocol redesigns, large refactors, and speculative hardening until the core
+product is stable.
+
+## Working Rules
+
+- Keep `main` stable; do not merge speculative or autonomous PRs without review.
+- Prefer small, local fixes over new abstractions or parallel implementations.
+- Fix reproducible user-visible failures first.
+- Do not claim a path works unless it has a repeatable test or an explicit limitation.
+- Treat complex fallback/storage behavior as experimental until it is proven by a real transfer test.
+- If an over-engineered path breaks a core transfer, comment out or disable that path with a clear reason and preserve the code for later review; do not delete it or replace the working core path with another fallback.
+- Keep the simplest known-good path first: direct WebRTC, then basic LAN HTTP, then relay only when explicitly needed.
+- Keep this checklist and `PROJECT_HANDOFF.md` updated after each change.
+
+## Checklist
+
+- [x] Verify the existing core flows: CLI → browser WebRTC, LAN HTTP, relay HTTP, and fallback. Chromium Modes 1, 1b, 2, 2b, 3, and 4 passed with exact-hash assertions where applicable.
+- [x] Confirm the simplest direct paths remain the default before testing optional fallbacks. Default QR links use `mode=webrtc` and let the receiver fetch signaling; LAN and relay HTTP remain fallback paths.
+- [x] Automated browser checks are green: `npm test` 78/78 and the Chromium transfer checklist passes.
+- [ ] Fix only reproducible correctness bugs.
+- [x] Ensure failed transfers show a clear error instead of hanging or presenting corrupt output as complete. Added a receiver regression test for failed metadata fetches; sender streaming failures were already covered.
+- [x] Correct the README's encryption claim to match the currently implemented transports.
+- [ ] Reduce the terminal QR footprint by about 50% while preserving mobile scanability.
+- [x] Correct remaining UI/documentation claims about encryption, reliability, and fallback guarantees. README and Gaze UI copy now describe route-dependent encryption and best-effort fallback honestly.
+- [x] Add only small regression tests for bugs that are actually found. Added focused tests for the early data-channel race and failed receiver metadata requests.
+- [x] Keep the repository buildable and understandable from a clean checkout. Current build, vet, race, TypeScript, JS, and Chromium gates pass.
+- [ ] Avoid protocol redesigns, new transports, storage backends, and broad rewrites.
+- [x] Re-run the core verification suite after each implementation change. Latest full gate passed on 2026-12-10.
+- [x] Reassess the checklist after repeated green core-flow runs. Three fresh Chromium matrix runs passed all 7 scenarios (21/21 total); physical QR scanning remains an external check.
+
+## Current Audit Note
+
+The current working tree contains two focused fixes: capture the WebRTC
+data-channel event before signaling work completes, and keep the default QR
+payload compact by fetching the offer through authenticated signaling. Both have
+deterministic coverage and do not add a transport or fallback path. No existing
+transfer path has been commented out because no reproducible core-transfer
+regression has been demonstrated in this audit.
+
+## New Finding: WebRTC Opening Delay
+
+The normal CLI QR includes `timeout=10000`. The receiver uses that value as the
+maximum ICE-gathering wait before POSTing its SDP answer, so a mobile receiver
+can wait about 10 seconds before the data channel opens even when the transfer
+will succeed. The local Playwright harness uses `--discovery-timeout=1`, so its
+passing matrix does not expose the normal 10-second delay. This is a signaling
+latency issue, not evidence of a broken data channel. A safe fix must preserve
+cross-network ICE candidates; simply removing the wait could make NAT/TURN
+transfers less reliable.
+
+## Verification Log
+
+- 2026-12-10: `npm test` — 78/78 passed, including the receiver failure-state and balanced ICE startup regressions.
+- 2026-12-10: Chromium checklist — all checks passed.
+- Automated confirmation complete: Go build/vet/race suite, TypeScript, and Chromium transfer checks all pass. Manual phone scanning and physical-device hash checks remain external checks.
+- 2026-12-10: The first Braille-based QR compression was reverted because mobile scanning failed. The safer fix now keeps standard half-block rendering and shortens the QR by omitting embedded SDP by default; embedded SDP remains opt-in via `BEAM_EMBED_SDP_IN_QR=1`. Local verification: UI tests, Beam tests, TypeScript, and Chromium E2E 7/7 passed. Mobile scan confirmation is still pending.
+- 2026-12-10: Full automated gate passed: both Go binaries built; `go vet ./...`; `go test -race -count=1 ./...`; `npm test` 76/76; `npx tsc --noEmit`; Chromium E2E 7/7.
+- 2026-12-10: Final post-cleanup gate passed: Go race suite, `npm test` 77/77, TypeScript, and Chromium E2E 7/7.
+- 2026-12-10: Stability reassessment passed: three consecutive fresh Chromium matrix runs completed 21/21 scenarios with exact-hash transfer assertions where applicable.
+- 2026-12-10: Balanced WebRTC startup fix implemented: the receiver now waits for the first local ICE candidate or a 1.5-second cap instead of the sender's full 10-second discovery timeout. Existing HTTP fallback remains unchanged; direct transfer coverage passed 7/7.
+- 2026-12-10: Added the low-risk `BEAM_HOST` override for multi-homed laptops so QR/link generation can advertise the receiver-facing Wi-Fi IP instead of an unreachable default-route adapter.
+- 2026-12-10: Added Web Sender `enc=all` relay HTTP fallback E2E coverage. The receiver's WebRTC was forced to fail, relay HTTP completed the transfer, and the downloaded SHA-256 matched.
+
+## Commands for Manual Verification
+
+Run from the repository root:
+
+```bash
+gofmt -l .
+go vet ./...
+go test -race -count=1 ./...
+npm test
+npx tsc --noEmit
+npx playwright test --config=.playwright.local.config.ts --output=/tmp/beamshare-playwright-results
+```
+
+For a clean checkout, also build both binaries first:
+
+```bash
+go build -o bin/beam ./cmd/beam
+go build -o bin/relay ./cmd/relay
+```
+
+Manual behavior checks:
+
+1. Send a small file over direct WebRTC and verify the downloaded hash.
+2. Send the same file through LAN HTTP and verify the hash.
+3. Send with the relay enabled and verify both the direct path and relay fallback.
+4. Try an invalid or expired link and confirm the UI reports a visible failure.
+5. Try an empty file and a file with a non-ASCII filename.
+6. Interrupt a transfer and confirm it does not report success or leave an unexplained corrupted output.
