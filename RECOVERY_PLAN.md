@@ -135,7 +135,7 @@ Rules:
 - [x] Serialize reverse WebRTC writes and EOF so close cannot race pending writes.
 - [x] Queue chunks while the save picker is pending so they are written in order, or reject the transfer visibly when the bounded no-picker path cannot accept it.
 - [x] Remove unbounded `reverseChunks` buffering and sanitize all browser-provided filenames; the no-picker fallback is capped at 64 MiB.
-- [ ] Make cancellation delete or retain partial files according to an explicit resume policy.
+- [x] Make cancellation delete or retain partial files according to an explicit resume policy: failed or cancelled browser transfers clear `beam_resume`, discard temporary IndexedDB/OPFS/Service Worker state, abort direct-to-disk writers when supported, and never call `showDone`; successful transfers already clear resume metadata.
 - [ ] Verify exact hashes after normal, resumed, retried, cancelled, and fallback transfers.
 - [ ] Fix live-stream silent drops with backpressure or sequence-aware buffering.
 - [ ] Track absolute live-stream offsets after ring-buffer wrap and reject offsets older than retained data.
@@ -280,3 +280,4 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-11:** Audited browser-to-CLI relay reverse upload and confirmed the browser multipart body is plaintext to the relay while the CLI saves the raw pull stream. Disabled only that unsafe HTTP fallback with a visible error and documented direct WebRTC/LAN as the supported alternatives. Added a jsdom regression proving no XMLHttpRequest is attempted; no new transport or speculative fallback was added.
 - [x] **2026-12-11:** Rejected concurrent relay reverse-upload requests with `409 Conflict` while an active upload pipe exists, preserving the original filename/pipe pairing. Updated stale replacement tests to assert pipe preservation; focused relay race and full repository race gates pass.
 - [x] **2026-12-11:** Added the relay abuse/authentication/exhaustion/session-isolation gate: table-driven missing/cross-session token checks cover state, poll, data, and pull; an HTTP registration test proves a busy `MaxSessions` slot returns 503 without evicting the active session. Focused tests pass normally and under `-race`; the next ordered item is explicit cancellation/partial-file policy.
+- [x] **2026-12-11:** Defined and implemented deterministic browser cancellation cleanup: `showError` clears stale `beam_resume`, aborts an active direct-to-disk writer when supported, sends `ABORT` to the active Service Worker pipe, and preserves the existing OPFS/IndexedDB cleanup. A jsdom regression proves stale resume metadata is removed and the user sees an explicit cancellation error; exact-hash resume/cancellation E2E remains open.

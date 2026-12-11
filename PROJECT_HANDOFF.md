@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 4 data-loss/cancellation audit after completing relay auth, bounds, reverse-upload safety, identity pairing, and abuse/isolation coverage. The next active item is explicit cancellation and partial-file policy. No Jules PR is in scope.
+- **Current Phase:** Recovery Phase 4 data-loss/cancellation audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, and deterministic browser cancellation cleanup. The next active item is exact-hash verification across normal, resumed, retried, cancelled, and fallback transfers. No Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -97,6 +97,7 @@
 - [x] **Bound WebRTC signaling & reverse-upload memory (`internal/signaling/signaling.go`, `internal/assets/web/app.js`):** `/api/signal/answer` retains its tested 1 MiB limit. Reverse metadata/chunks/EOF are serialized, `reverseName` is sanitized, and the no-picker `reverseChunks` fallback is capped at 64 MiB; oversized transfers fail visibly before buffering.
 - [x] **Disable unsafe browser-to-CLI relay reverse upload (`internal/assets/web/app.js`):** Relay-mode HTTP reverse upload now fails visibly before creating an XHR because the current relay path is plaintext to the relay; direct WebRTC and LAN HTTP remain available, and the capability matrix is explicit.
 - [x] **Prevent concurrent reverse-upload identity mismatch (`internal/relay/server.go`):** Reject active-session upload replacement with `409 Conflict` and preserve the existing pipe/filename pairing; focused normal/race tests cover rejection and pipe identity.
+- [x] **Define browser cancellation cleanup (`internal/assets/web/app.js`):** Failed or cancelled transfers clear `beam_resume`, abort active direct-to-disk writers when supported, terminate the active Service Worker pipe, and retain the existing OPFS/IndexedDB temporary-file cleanup. The user receives an explicit error and no partial output is presented as complete; focused jsdom coverage passes 74/74.
 - [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
 - [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[x]` Disabled the unsafe browser-to-CLI relay reverse-upload fallback with a visible error and documented direct WebRTC/LAN alternatives. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage.
 
@@ -139,14 +140,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 4 explicit cancellation and partial-file policy
-Status: not-started; Phase 3 relay security and isolation gate is complete on the current working branch
-Branch and HEAD: `codex/recovery-phase3-abuse-tests` from `origin/main` at `df2ddc5`
-Files changed: `internal/relay/server_test.go`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Active item: Phase 4 exact-hash verification for normal, resumed, retried, cancelled, and fallback transfers
+Status: not-started; deterministic browser cancellation cleanup is complete on the current isolated branch
+Branch and HEAD: `codex/recovery-phase4-cancellation-policy` from `origin/main` at `3bd7d5d`
+Files changed: `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: cancellation must produce an explicit, documented partial-file outcome—either safe resumable state or deterministic cleanup—and must never present truncated bytes as a completed transfer.
-Evidence/reproducer: the relay abuse/auth/isolation tests now cover all sender-control routes and busy registration behavior. The next unchecked Phase 4 item is cancellation cleanup/partial-file policy across browser storage and relay/HTTP paths.
-Tests already run and exact results: focused relay tests pass normally and under `-race`; prior branch full gates and protected PR #292 are green and merged as `df2ddc5`.
-Tests still required: run the final local gate for this test/documentation PR, open a protected PR, merge only when all required checks pass, then inspect cancellation behavior before changing code.
+Evidence/reproducer: `showError` previously left stale `beam_resume` metadata and could leave an active Service Worker pipe or direct-to-disk writer alive after a failed transfer. The new jsdom regression proves resume metadata is removed and the cancellation error is visible.
+Tests already run and exact results: `node --test internal/assets/web/app.test.js` passes 74/74, including the new cancellation cleanup regression.
+Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, merge only when all required checks pass, then implement exact-hash coverage before changing unrelated code.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: run the final local gates, then commit this relay abuse/isolation checklist item on the isolated recovery branch.
+Exact next command or edit: run the full local gates, commit the cancellation-policy item on this isolated branch, open its protected PR, and merge only after every required check is green.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.

@@ -82,6 +82,7 @@ transfers less reliable.
 - 2026-12-11: Audited browser-to-CLI relay reverse upload and confirmed the browser multipart body is plaintext to the relay while the CLI saves the raw pull stream. Disabled only that unsafe HTTP fallback with a visible error and documented direct WebRTC/LAN as the supported alternatives. Added a jsdom regression proving no XMLHttpRequest is attempted; no new transport or speculative fallback was added.
 - 2026-12-11: Rejected concurrent relay reverse-upload requests with `409 Conflict` while an active upload pipe exists, preserving the original filename/pipe pairing. Updated stale replacement tests to assert pipe preservation; focused relay race and full repository race gates pass.
 - 2026-12-11: Added the relay abuse/authentication/exhaustion/session-isolation gate: missing and cross-session sender tokens are rejected on state/poll/data/pull, valid ownership remains accepted, and a busy single-slot registration returns 503 without evicting the active session. Focused tests pass normally and under `-race`.
+- 2026-12-11: Defined deterministic cancellation cleanup for browser transfers: failures clear `beam_resume`, abort direct-to-disk writers when supported, terminate the active Service Worker pipe, and retain the existing OPFS/IndexedDB temporary-file cleanup. The focused jsdom suite passes 74/74; exact-hash cancellation/resume E2E remains open.
 
 ## Commands for Manual Verification
 
