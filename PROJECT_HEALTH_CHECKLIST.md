@@ -46,6 +46,12 @@ no memory ceiling. The fix serializes that path, sanitizes the filename, and
 fails visibly above a 64 MiB in-memory limit; the relay's existing single-slot
 replacement semantics remain unchanged.
 
+The relay lifecycle audit now has a concrete implementation contract in
+`docs/RELAY_SESSION_LIFECYCLE.md`. It documents the current implicit states and
+transitions without adding a speculative state enum. It also calls out two
+known limits still requiring code work: absolute session TTL during active
+transfers and sweeper restart safety.
+
 ## New Finding: WebRTC Opening Delay
 
 The normal CLI QR includes `timeout=10000`. The receiver uses that value as the
@@ -86,6 +92,7 @@ transfers less reliable.
 - 2026-12-11: Added Chromium exact-hash regressions for a real OPFS/LAN HTTP resume and an aborted-first-download followed by retry. Both paths pass against the source SHA-256; normal/direct, relay, and automatic fallback hash checks were already green. Full storage-layer cancellation E2E remains open.
 - 2026-12-11: Cross-browser verification reached 36 applicable passes; WebKit/mobile Safari cannot run the new Chromium-specific OPFS/abort fixtures consistently, so those two recovery tests are explicitly skipped there. Existing cross-browser transfer cases remain enabled.
 - 2026-12-11: Fixed live-stream silent drops by replacing the non-blocking discard path with cancellation-aware backpressure. Ring-buffer writes now track absolute offsets and reject stale post-wrap relay resumes. Focused normal/race tests, 10x race repetition, and live SSE/relay integration tests pass.
+- 2026-12-11: Documented the current relay session lifecycle in `docs/RELAY_SESSION_LIFECYCLE.md`, including observable states, legal transitions, pipe/control ownership, cancellation/expiry behavior, and explicit known limits. This was documentation-only; no speculative state machine or transport/fallback was added.
 
 ## Commands for Manual Verification
 
