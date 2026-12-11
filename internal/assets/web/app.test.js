@@ -1200,15 +1200,19 @@ describe('Gaze Web Sender Test Suite', () => {
     app.handleSenderFileSelect({ name: 'test.txt', size: 1024, type: 'text/plain' });
     // Intercept fetch / network calls to verify no external requests are made
     let externalRequests = [];
-    global.fetch = window.fetch = async (url) => {
+    let registerMethod = null;
+    global.fetch = window.fetch = async (url, options) => {
       const urlStr = url.toString();
       externalRequests.push(urlStr);
+      if (urlStr.includes('/relay/register')) registerMethod = options?.method || 'GET';
       if (urlStr.includes('/poll')) return { ok: false, status: 404 };
       return { ok: true, json: async () => ({ session: 'mock-session-123' }) };
     };
     global.fetch = window.fetch;
 
     await app.startSenderSharing();
+
+    assert.equal(registerMethod, 'POST', 'relay registration must use POST');
 
     const urlInput = document.getElementById('send-url-input');
     const shareURL = urlInput.value || "http://localhost/";
