@@ -1469,6 +1469,34 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(app.shouldDecryptTransport('http'), false, 'direct LAN HTTP sends plaintext');
   });
 
+  test('relay reverse HTTP upload is visibly disabled until it has end-to-end encryption', async () => {
+    const key = Buffer.alloc(32, 3).toString('base64url');
+    window.history.replaceState({}, '', `/?s=relay-session&enc=relay#k=${key}`);
+    window.GAZE_BACKEND_URL = 'http://relay.test';
+
+    const originalXHR = global.XMLHttpRequest;
+    global.XMLHttpRequest = window.XMLHttpRequest = class {
+      constructor() {
+        throw new Error('unsafe relay reverse upload attempted');
+      }
+    };
+
+    try {
+      const file = new window.File([new Uint8Array([1, 2, 3])], 'reverse.bin');
+      await app.handleUploadFile({ target: { files: [file] } });
+
+      assert.equal(document.getElementById('state-error').classList.contains('hidden'), false);
+      assert.match(
+        document.getElementById('error-msg').textContent,
+        /Relay reverse upload is disabled.*direct WebRTC or LAN HTTP/
+      );
+      assert.equal(app.isRelayReverseUploadDisabled(), true);
+    } finally {
+      global.XMLHttpRequest = originalXHR;
+      window.XMLHttpRequest = originalXHR;
+    }
+  });
+
   test('web sender links decrypt both WebRTC and relay HTTP fallback while legacy links remain compatible', () => {
     const key = Buffer.alloc(32, 2).toString('base64url');
     window.history.replaceState({}, '', `/?s=web-session&enc=all&mode=webrtc#k=${key}`);

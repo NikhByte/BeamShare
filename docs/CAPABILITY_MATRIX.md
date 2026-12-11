@@ -1,6 +1,6 @@
 # BeamShare Capability Matrix
 
-Last reconciled: 2026-12-09 against `main` at `d7ab06b2` and the active recovery branch.
+Last reconciled: 2026-12-11 against `main` at `d8df182` and the active recovery branch.
 
 This document is intentionally conservative. A capability is not “verified” merely because its unit tests pass or code exists.
 
@@ -32,7 +32,7 @@ This document is intentionally conservative. A capability is not “verified” 
 |---|---|---|---|---|---|---|
 | Browser receiver | CLI sender | Direct LAN HTTP multipart | Plain HTTP | Go integration test verifies upload then download hash | **Verified** | Browser-driven E2E and public-origin PNA behavior are not verified. |
 | Browser receiver | CLI sender | Direct WebRTC | Plain data channel | Component tests only | **Broken** | Async writes can race EOF/close; chunks arriving during the save picker can be stranded. |
-| Browser receiver | CLI sender | Relay upload/pull | Plaintext to relay | Relay component tests only | **Broken** | Violates the advertised end-to-end encryption claim; concurrent upload identity pairing also needs hardening. |
+| Browser receiver | CLI sender | Relay upload/pull | **Unsupported; disabled** | Explicit jsdom disabled-path regression; relay component path remains available for forward transfers | **Unsupported** | No encrypted browser-to-CLI relay protocol exists yet. Use direct WebRTC or direct LAN HTTP. Concurrent upload identity pairing remains under audit. |
 | Browser sender | Browser receiver | Reverse WebRTC upload | Plain/implementation-dependent control path | Component tests only | **Broken** | Unbounded buffering and write/EOF sequencing risks remain. |
 
 ## Live Stream Matrix
@@ -67,7 +67,7 @@ This document is intentionally conservative. A capability is not “verified” 
 ## Known Documentation Mismatches
 
 - README says WebRTC payloads are AES-GCM encrypted, but CLI direct WebRTC currently sends plaintext.
-- UI claims complete zero-cloud end-to-end encryption, while local HTTP is plaintext and reverse relay uploads are readable by the relay.
+- UI claims complete zero-cloud end-to-end encryption, while local HTTP is plaintext and browser-to-CLI relay reverse uploads are intentionally disabled until an encrypted protocol exists.
 - “Always gets through” fallback language is stronger than the verified browser/network matrix.
 - Cross-browser workflow success does not yet prove every storage, upload, resume, and cancellation path in each browser.
 - Earlier GitHub runs `48289700240` and `48289773791` were red because QR SDP minification removed Firefox's mandatory `a=sctp-port` attribute. Protected run `48293315088` confirms the corrected producer, with one separately tracked WebKit retry.
@@ -79,7 +79,7 @@ These claims must be corrected or the implementations upgraded before the recove
 - [ ] Two-browser Web Sender → Web Receiver encrypted WebRTC exact-hash E2E.
 - [ ] Web Sender `enc=all` relay HTTP fallback exact-hash E2E.
 - [ ] Browser → CLI direct WebRTC upload with serialized writes and EOF.
-- [ ] Encrypted browser → CLI reverse relay upload, or an explicit disabled-path test.
+- [x] Browser → CLI relay reverse upload is explicitly disabled with a visible error until an encrypted protocol exists.
 - [ ] `beam receive` against a standalone encrypted relay session.
 - [ ] Resume before, on, and after encryption frame boundaries.
 - [ ] Targeted Firefox/WebKit request-stream, storage, and download tests.

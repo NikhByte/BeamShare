@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 3 relay security/resource-bound audit after merged auth/session/poll, data/pull, and reverse-upload hardening. Registration and failed-lookup rate limits are now covered; the next active item is reverse relay encryption/unsupported-path truth. No Jules PR is in scope.
+- **Current Phase:** Recovery Phase 3 relay security/resource-bound audit after merged auth/session/poll, data/pull, and reverse-upload hardening. Relay reverse HTTP upload is explicitly disabled until encrypted; concurrent upload identity is protected; the next active item is abuse/authentication/exhaustion/session-isolation coverage. No Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -52,6 +52,8 @@
 - **Relay Method Guards (2026-12-11, already present on `main`):** Verified register/state/data require POST and poll/pull require GET; invalid methods return 405 with `Allow`, covered by `TestServer_RelayRoutesRejectUnexpectedMethods` under normal and race tests. Reconciled the stale unchecked recovery-plan entry without changing relay code.
 - **Per-Session Data/Pull Bounds (2026-12-11, branch `codex/recovery-phase3-data-pull-bounds`):** Added configurable default-one active handler slots for `/relay/data` and `/relay/pull`; excess handlers receive `429 Retry-After: 1` without interrupting the active pipe. Existing single-slot pending-download/upload/data pipe ownership and streaming/no-accumulation behavior remain intact. Added normal, race, and 20x race stress regressions.
 - **Registration/Lookup Rate Limits (2026-12-11, branch `codex/recovery-phase3-registration-rate-limit`):** Added a separate per-IP registration-attempt window matching the existing 30-per-minute failed-lookup policy. Excess registrations return `429 Retry-After: 60`; the bounded map is swept with failed-lookup records, and separate IPs remain independent. Added normal, race, 20x race, and expiry-cleanup regressions.
+- **Browser-to-CLI Relay Reverse Upload Safety (2026-12-11):** Traced the relay reverse-upload path and confirmed browser multipart bytes are plaintext to the relay while the CLI saves the raw pull stream. Disabled only that unsafe HTTP fallback with a visible error; direct WebRTC and direct LAN HTTP remain available. Added a jsdom regression proving no XMLHttpRequest is attempted, with no new transport or speculative fallback.
+- **Concurrent Reverse Upload Identity (2026-12-11):** `/api/upload` now returns `409 Conflict` when a session already owns an upload pipe and leaves the original pipe untouched. This prevents the poll filename and pull byte stream from being paired across concurrent requests. Updated stale replacement tests; focused relay race and full repository race gates pass.
 
 ## 3. Current State & Blockers
 
@@ -92,8 +94,10 @@
 - [x] **Bound per-session data/pull handlers and bytes (`internal/relay/server.go`):** `/relay/data` and `/relay/pull` have configurable default-one active handler slots with `429 Retry-After: 1` for excess callers. Pending downloads and each direction's pipe pair remain single-slot/replacement-owned; data/pull bodies stream through `io.Pipe` without accumulating server buffers.
 - [x] **Rate-limit registration and failed session lookups (`internal/relay/server.go`):** Registrations and failed lookups are capped at 30 attempts per IP per one-minute window; registration excess returns 429 with `Retry-After: 60`. Both maps are bounded and swept; existing session-enumeration tests and new registration isolation/expiry tests pass.
 - [x] **Bound WebRTC signaling & reverse-upload memory (`internal/signaling/signaling.go`, `internal/assets/web/app.js`):** `/api/signal/answer` retains its tested 1 MiB limit. Reverse metadata/chunks/EOF are serialized, `reverseName` is sanitized, and the no-picker `reverseChunks` fallback is capped at 64 MiB; oversized transfers fail visibly before buffering.
+- [x] **Disable unsafe browser-to-CLI relay reverse upload (`internal/assets/web/app.js`):** Relay-mode HTTP reverse upload now fails visibly before creating an XHR because the current relay path is plaintext to the relay; direct WebRTC and LAN HTTP remain available, and the capability matrix is explicit.
+- [x] **Prevent concurrent reverse-upload identity mismatch (`internal/relay/server.go`):** Reject active-session upload replacement with `409 Conflict` and preserve the existing pipe/filename pairing; focused normal/race tests cover rejection and pipe identity.
 - [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
-- [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage and verify reverse relay upload encryption/error handling.
+- [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[x]` Disabled the unsafe browser-to-CLI relay reverse-upload fallback with a visible error and documented direct WebRTC/LAN alternatives. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage.
 
 ### Phase C — P2 Code Deduplication & Server Lifecycle Hardening
 - [ ] **Harden standalone relay server lifecycle (`cmd/relay/main.go`, `internal/relay/server.go`):** Replace bare `http.ListenAndServe` in `cmd/relay/main.go` with an `http.Server` with `ReadHeaderTimeout` / `IdleTimeout` and graceful `SIGINT`/`SIGTERM` shutdown calling `srv.Stop()`. In `internal/relay/server.go`, make `Stop()` + `startSweeperLocked()` restart-safe (don't reuse a closed `stopChan`) and refresh `sess.expiresAt` while an active transfer is streaming so long transfers aren't aborted by `sessionTTL`.
@@ -134,14 +138,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 3 browser-to-CLI reverse relay encryption truth
-Status: registration/lookup rate-limit implementation complete; protected PR verification pending
-Branch and HEAD: `codex/recovery-phase3-registration-rate-limit` from `origin/main` at `878ecfe`
-Files changed: `internal/relay/server.go`, `internal/relay/server_test.go`, and the three recovery documents
-Invariant being protected: public registration cannot be used for unbounded session creation from one IP, failed session enumeration is throttled, and rate-limit state is bounded and expires.
-Evidence/reproducer: `/relay/register` previously had no per-IP attempt limit; the new separate counter rejects attempt 31 in the same one-minute window with 429 while a different IP remains allowed. Failed lookup throttling remains 30 per IP per window.
-Tests already run and exact results: focused normal/race tests pass; the registration/lookup suite passes 20 repetitions under `-race`.
-Tests still required: run the full release gate, inspect protected checks, merge only when green, then audit reverse relay encryption and documentation.
+Active item: Phase 3 relay abuse/authentication/exhaustion/session-isolation tests
+Status: not-started; reverse relay safety and concurrent upload identity are complete on the current working branch
+Branch and HEAD: `codex/recovery-phase3-reverse-upload-safety` from `origin/main` at `d8df182`
+Files changed: `internal/relay/server.go`, `internal/relay/server_test.go`, `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, `docs/CAPABILITY_MATRIX.md`, `PROJECT_HEALTH_CHECKLIST.md`, `RECOVERY_PLAN.md`, and this handoff
+Invariant being protected: public relay clients cannot bypass sender authentication, exhaust bounded session/handler resources, or mutate another session; supported transfer paths fail explicitly rather than silently pairing or buffering data.
+Evidence/reproducer: the previous relay upload replacement behavior could leave a queued filename for one request while `/relay/pull` read the replacement request's pipe. The current handler rejects the second upload with 409 and leaves the first pipe authoritative. Registration, poll, data/pull, and concurrent-upload regressions now cover the existing bounds.
+Tests already run and exact results: focused browser test 73/73; full JavaScript suite 82/82; focused relay normal/race tests pass; full relay race and full repository race suites pass; `go vet`, TypeScript, and both Go builds pass.
+Tests still required: run local Chromium Playwright with `.playwright.local.config.ts`, run the final full gate after documentation/branch commit, open a protected PR, and merge only after all required checks pass.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: run the full local gates, open the protected PR, then inspect browser-to-CLI reverse relay encryption and either harden it or explicitly disable/document the unsupported path.
+Exact next command or edit: run `npx playwright test --config=.playwright.local.config.ts --output=/tmp/beamshare-playwright-reverse-upload-safety`, then commit the completed item on the isolated recovery branch.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.

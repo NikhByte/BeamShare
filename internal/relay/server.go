@@ -1979,7 +1979,11 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			sessCtx := sess.ctx
 			sessDone := sessCtx.Done()
 			if sess.UploadPipeR != nil || sess.UploadPipeW != nil {
-				sess.closeUploadPipesIfMatchLocked(sess.UploadPipeR, sess.UploadPipeW, fmt.Errorf("replaced by new upload request"))
+				sess.mu.Unlock()
+				abortUploadConnection(w, rc)
+				http.Error(w, "upload already active", http.StatusConflict)
+				_ = rc.Flush()
+				return
 			}
 			pr, pw := io.Pipe()
 			sess.UploadPipeR = pr
