@@ -706,6 +706,17 @@ func findFreePort() (int, error) {
 }
 
 func GetLocalIP() string {
+	// Multi-homed laptops often have a default route on USB Ethernet, VPN, or
+	// a virtual adapter while the receiver is reachable over Wi-Fi. Allow the
+	// user to select the advertised address without changing the bind address.
+	if configured := strings.TrimSpace(os.Getenv("BEAM_HOST")); configured != "" {
+		if ip := net.ParseIP(configured); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				return ip4.String()
+			}
+		}
+	}
+
 	conn, err := net.DialTimeout("udp", "8.8.8.8:80", 200*time.Millisecond)
 	if err == nil {
 		defer conn.Close()

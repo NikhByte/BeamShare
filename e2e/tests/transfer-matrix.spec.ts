@@ -129,7 +129,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       const parsed = await beamInstance.parsedPromise;
       const url = new URL(parsed.webrtcURL);
       expect(url.searchParams.get('enc')).toBe('relay');
-      expect(url.searchParams.get('sdp')).toBeTruthy();
+      expect(url.searchParams.get('mode')).toBe('webrtc');
       url.searchParams.set('no_stun', '1');
 
       const downloadPromise = page.waitForEvent('download', { timeout: 45000 });

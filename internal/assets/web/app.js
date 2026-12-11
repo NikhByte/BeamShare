@@ -3294,6 +3294,34 @@ async function decompressOffer(base64Str) {
   return new TextDecoder().decode(decompressed);
 }
 
+function captureIncomingDataChannel(peerConnection) {
+  let capturedChannel = null;
+  let resolveCaptured;
+  const captured = new Promise((resolve) => {
+    resolveCaptured = resolve;
+  });
+
+  peerConnection.ondatachannel = (event) => {
+    if (capturedChannel) return;
+    capturedChannel = event.channel;
+    resolveCaptured(capturedChannel);
+  };
+
+  return {
+    wait(timeoutMs = 30000) {
+      if (capturedChannel) return Promise.resolve(capturedChannel);
+
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('data channel timeout')), timeoutMs);
+        captured.then((channel) => {
+          clearTimeout(timer);
+          resolve(channel);
+        });
+      });
+    }
+  };
+}
+
 // ── WebRTC P2P mode ───────────────────────────────────────────────────────────
 async function startWebRTC() {
   setState('webrtc');
@@ -3340,6 +3368,9 @@ async function startWebRTC() {
   // 2. Create peer connection and set remote description.
   const iceServers = params.get('no_stun') ? [] : getIceServers(offer);
   const pc = new RTCPeerConnection({ iceServers });
+  // Register before applying the remote description. Fast implementations can
+  // emit `datachannel` while answer/candidate requests are still in flight.
+  const incomingDataChannel = captureIncomingDataChannel(pc);
 
   // Also fetch file meta in parallel.
   const metaPromise = authFetch(apiPath('/api/meta')).then(r => r.json());
@@ -3352,24 +3383,16 @@ async function startWebRTC() {
   await pc.setLocalDescription(answer);
 
   setWebRTCSub('Gathering network candidates…');
-  // Wait for ICE gathering.
-  await new Promise((resolve) => {
-    if (pc.iceGatheringState === 'complete') { resolve(); return; }
-    pc.addEventListener('icegatheringstatechange', () => {
-      if (pc.iceGatheringState === 'complete') resolve();
-    });
-    
-    // Default to 10 seconds (10000 ms) unless overridden by the sender's offer payload/query param
-    let waitTime = 10000;
-    const urlTimeout = params.get('timeout');
-    if (urlTimeout) {
-      waitTime = parseInt(urlTimeout, 10);
-    } else if (offer.timeout) {
-      waitTime = offer.timeout;
-    }
-    if (waitTime > 60000) waitTime = 60000;
-    setTimeout(resolve, waitTime);
-  });
+  // Do not block the answer on the sender's full discovery timeout. A first
+  // candidate is enough to start negotiation on normal LAN/mobile paths, and
+  // the existing HTTP fallback remains available if a late NAT/TURN candidate
+  // is needed. Full receiver-side trickle ICE can be added later without
+  // making the common path wait ten seconds.
+  const configuredTimeout = Number.parseInt(params.get('timeout') || offer.timeout, 10);
+  const maxInitialICEWait = Number.isFinite(configuredTimeout) && configuredTimeout > 0
+    ? Math.min(configuredTimeout, 1500)
+    : 1500;
+  await waitForInitialICECandidate(pc, [], maxInitialICEWait);
 
   // 4. POST answer to sender.
   setWebRTCSub('Sending answer to sender…');
@@ -3394,13 +3417,7 @@ async function startWebRTC() {
 
   // 6. Wait for data channel from sender.
   setWebRTCSub('Waiting for data channel…');
-  const dc = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('data channel timeout')), 30000);
-    pc.ondatachannel = (e) => {
-      clearTimeout(timer);
-      resolve(e.channel);
-    };
-  });
+  const dc = await incomingDataChannel.wait();
   markStep('step-open');
   webrtcDataChannel = dc;
 
@@ -5533,8 +5550,10 @@ function generateQRCodeDataURL(text) {
 }
 
 function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750) {
+  const localSDP = peerConnection?.localDescription?.sdp || '';
+  const hasCandidateInLocalSDP = /(?:^|\r?\n)a=candidate:/.test(localSDP);
   if (!peerConnection || peerConnection.iceGatheringState === undefined ||
-      peerConnection.iceGatheringState === 'complete' || candidates.length > 0) {
+      peerConnection.iceGatheringState === 'complete' || candidates.length > 0 || hasCandidateInLocalSDP) {
     return Promise.resolve();
   }
 
@@ -5617,6 +5636,7 @@ if (typeof module !== 'undefined' && module.exports) {
     supportsStreamingRequestBodies,
     parseSessionInput,
     getIceServers,
-    renderClientQRCode
+    renderClientQRCode,
+    captureIncomingDataChannel
   };
 }

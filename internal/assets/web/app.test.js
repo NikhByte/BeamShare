@@ -201,6 +201,16 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.equal(decompressed, originalSDP);
   });
 
+  test('WebRTC receiver captures a data channel that opens before signaling completes', async () => {
+    const peerConnection = {};
+    const capture = app.captureIncomingDataChannel(peerConnection);
+    const earlyChannel = { label: 'beam-file', readyState: 'open' };
+
+    peerConnection.ondatachannel({ channel: earlyChannel });
+
+    assert.equal(await capture.wait(10), earlyChannel);
+  });
+
   test('UI State Transitions', () => {
     app.setState('loading');
     assert.equal(document.getElementById('state-loading').classList.contains('hidden'), false);
@@ -212,6 +222,25 @@ describe('Gaze Web Receiver Test Suite', () => {
 
     app.setState('done');
     assert.equal(document.getElementById('state-done').classList.contains('hidden'), false);
+  });
+
+  test('receiver shows a visible error when the sender metadata request fails', async () => {
+    window.__BEAM_TEST_ENV__ = false;
+    const failingFetch = async () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({ error: 'sender unavailable' }),
+    });
+    global.fetch = window.fetch = failingFetch;
+
+    try {
+      await app.bootstrap();
+
+      assert.equal(document.getElementById('state-error').classList.contains('hidden'), false);
+      assert.match(document.getElementById('error-msg').textContent, /Could not reach the sender|HTTP 503/i);
+    } finally {
+      window.__BEAM_TEST_ENV__ = true;
+    }
   });
 
   test('Service Worker Registration & data-sw-ready attribute', async () => {
@@ -1683,6 +1712,17 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(mockDC.bufferedAmountLowThreshold, 0, 'Threshold should default to 0');
     assert.equal(resolved, true, 'Promise should resolve instantly when buffer drains to 0');
     assert.equal(listeners.size, 0, 'Listener should be cleaned up after resolving');
+  });
+
+  test('waitForInitialICECandidate does not wait when local SDP already has a candidate', async () => {
+    const peerConnection = {
+      iceGatheringState: 'gathering',
+      localDescription: { sdp: 'v=0\r\na=candidate:1 1 UDP 1 192.168.1.2 1234 typ host\r\n' },
+      addEventListener: () => { throw new Error('should resolve before listeners are added'); },
+      removeEventListener: () => {}
+    };
+
+    await app.waitForInitialICECandidate(peerConnection, [], 1000);
   });
 
   test('Client-side QR code generation renders SVG locally without external network requests', async () => {
