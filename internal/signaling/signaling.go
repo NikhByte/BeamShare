@@ -572,7 +572,10 @@ func minifySDP(sdp string) string {
 	candidatesInserted := false
 
 	for _, line := range lines {
-		// Remove unneeded verbosity (preserve a=sctp-port as required by RFC 8841 / Firefox)
+		// Remove unneeded verbosity
+		// Keep a=sctp-port: it is mandatory for an SDP data-channel media
+		// section. Chromium and WebKit accept an offer without it, but Firefox
+		// rejects the remote description before ICE negotiation starts.
 		if strings.HasPrefix(line, "a=extmap") || strings.HasPrefix(line, "a=msid") || strings.HasPrefix(line, "a=ice-options") || strings.HasPrefix(line, "b=") {
 			continue
 		}

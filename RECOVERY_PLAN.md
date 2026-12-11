@@ -80,20 +80,20 @@ Rules:
 - [x] Verify staged and unstaged changes line by line; preserve the already verified continuation fixes. Verified 2026-12-09: unstaged tree clean, staged diff passes `git diff --cached --check`.
 - [x] Commit the staged recovery batch with a clear message. Committed as `e2496f63` after the previously verified `f8c15afd` batch.
 - [x] Push the known-good commits only after confirming the remote has not advanced unexpectedly. Pushed `39a75037..e2496f63` to `origin/main` on 2026-12-09.
-- [ ] Create a recovery branch/worktree convention: `codex/recovery-*` or `antigravity/recovery-*`; stop direct multi-agent edits on `main`.
-- [ ] Add branch protection or a documented equivalent: required CI, no force-push, reviewed PRs, and no autonomous merge bypass.
+- [x] Create a recovery branch/worktree convention: `codex/recovery-*` or `antigravity/recovery-*`; stop direct multi-agent edits on `main`. Documented in `docs/RECOVERY_WORKFLOW.md`; first branch is `codex/recovery-phase1-capability-matrix`.
+- [x] Add branch protection or a documented equivalent: strict Linux/macOS/Windows tests, Docker verification, Playwright matrix, PR-only changes, resolved conversations, linear history, admin enforcement, and no force-push/deletion. Approval count is temporarily zero because the repository has only one collaborator; raise it when a second reviewer is added.
 
 **Exit gate:** clean writable repository, no unexplained mode changes, all recovery work committed, local and remote history understood.
 
 ### Phase 1 — Freeze Scope and Establish the Truth (P0/P1)
 
-- [ ] Announce a feature freeze until Phase 8 passes.
-- [ ] Inventory every advertised capability from README, CLI help, UI, deployment files, and release notes.
-- [ ] Build a transfer matrix covering sender, receiver, transport, encryption, fallback, resume, reverse upload, storage target, and browser.
-- [ ] Mark each matrix cell `verified`, `broken`, `untested`, or `not supported`.
+- [x] Announce a feature freeze until Phase 8 passes. Enforced in agent instructions and `docs/RECOVERY_WORKFLOW.md`.
+- [x] Inventory every advertised capability from README, CLI help, UI, deployment files, and release notes. Recorded in `docs/CAPABILITY_MATRIX.md`.
+- [x] Build a transfer matrix covering sender, receiver, transport, encryption, fallback, resume, reverse upload, storage target, and browser.
+- [x] Mark each matrix cell `verified`, `broken`, `untested`, or `not supported`.
 - [ ] Disable or clearly label broken paths instead of leaving silent fallback behavior.
-- [ ] Identify production implementations that are not exercised by tests and tests that target unused implementations.
-- [ ] Reconcile active Jules insights with this checklist; close stale items only with evidence.
+- [x] Identify production implementations that are not exercised by tests and tests that target unused implementations. Matrix records browser sender, reverse upload, live stream, storage, and `beam receive` gaps; duplicate-path removal remains Phase 6 work.
+- [x] Reconcile active Jules insights with this checklist; close stale items only with evidence. Active P1/P2 items are represented; Jules status itself is not changed without its own evidence workflow.
 
 **Exit gate:** one truthful capability matrix and no unsupported capability presented as working.
 
@@ -260,3 +260,11 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-09:** Created the recovery plan from the post-PR regression audit, Jules backlog, browser/relay findings, and current Git blocker. No product behavior changed in this documentation step.
 - [x] **2026-12-09:** User repaired `.git` ownership. Verified ownership, a clean unstaged tree, staged diff integrity, and that `origin/main` had not advanced beyond `39a75037` before committing.
 - [x] **2026-12-09:** Committed the verified continuation and recovery documentation as `e2496f63`, then pushed both local recovery commits through `e2496f63` to `origin/main`.
+- [x] **2026-12-09:** Protected `main`, moved work to `codex/recovery-phase1-capability-matrix`, documented worktree/PR discipline and feature freeze, and created the truthful capability matrix. GitHub E2E evidence revealed a current Firefox direct-WebRTC failure (26/28 tests pass).
+- [x] **2026-12-09:** Committed the Phase 0/1 controls as `ab339518`, pushed the isolated branch, and opened PR #275. Verified that all five protected checks are attached; the PR remains blocked while checks run and the Firefox defect is addressed.
+- [x] **2026-12-09:** Diagnosed Firefox direct-WebRTC failure from CI traces: optical-handshake SDP minification deleted mandatory `a=sctp-port`, so Firefox rejected the remote description before ICE. Preserved the attribute, added a regression test, and verified focused Firefox WebRTC 2/2 plus the complete local Firefox suite 7/7. Protected CI is pending.
+- [x] **2026-12-09:** Committed the Firefox interoperability repair as `50454e23`, pushed `codex/recovery-phase1-firefox-webrtc`, and opened stacked PR #276 against the capability-matrix branch.
+- [x] **2026-12-09:** Folded PR #276 into PR #275; Linux, macOS, Windows, Docker, and the cross-browser matrix passed; squash-merged the recovery controls and Firefox repair to protected `main` as `5ca38c22`. Cross-browser run `48293315088` reported one WebKit Mode 1b retry.
+- [x] **2026-12-09:** On `codex/recovery-phase1-webkit-webrtc-flake`, moved receiver `ondatachannel` registration ahead of remote-description/answer/candidate work so an early channel event cannot be lost. Added a deterministic early-event unit test; JavaScript tests pass 76/76, TypeScript is clean, the full Go race suite passes, Firefox passes 7/7, and WebKit Mode 1b passes 10/10 locally with retries disabled. The old code also passed 10/10 locally, so CI remains the final flake confirmation.
+- [x] **2026-12-09:** Committed the early data-channel capture fix as `4c4057c8`, pushed `codex/recovery-phase1-webkit-webrtc-flake`, and opened main-bound PR #277 for the full protected matrix.
+- [x] **2026-12-10:** PR #277 protected evidence is clean at checkpoint `5776a083`: Linux, macOS, Windows, Docker, and Vercel pass; Playwright run `48295800582` passes all 28 cases without retry. Added the final agent-switch checkpoint; its documentation-only push requires one last check rerun before squash merge.
