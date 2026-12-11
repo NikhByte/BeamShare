@@ -118,6 +118,7 @@ Rules:
 - [ ] Enforce HTTP methods on every relay route.
 - [x] Add a maximum active-session count with deterministic expired/LRU eviction.
 - [ ] Add per-session limits for pending downloads, reverse uploads, pipes, buffered bytes, and concurrent handlers.
+- [x] Add a bounded long-poll handler count per session; excess polls return 429 and cancellation releases the slot.
 - [ ] Add registration and failed-lookup rate limits suitable for public deployment.
 - [ ] Encrypt browser-to-CLI reverse relay uploads end to end or temporarily disable that path and correct the documentation.
 - [ ] Prevent concurrent reverse uploads from pairing one filename with another upload’s bytes.
@@ -270,3 +271,4 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-10:** PR #277 protected evidence is clean at checkpoint `5776a083`: Linux, macOS, Windows, Docker, and Vercel pass; Playwright run `48295800582` passes all 28 cases without retry. Added the final agent-switch checkpoint; its documentation-only push requires one last check rerun before squash merge.
 - [x] **2026-12-11:** On `codex/relay-sender-auth`, added per-registration random sender tokens, constant-time auth for relay state/poll/data/pull, CORS exposure for the sender header, and Go/browser token propagation. Tests cover 401 for missing/wrong tokens, successful authenticated state, receiver access without sender credentials, and token absence from QR/share URLs. Session/resource bounds remain the next Phase 3 item.
 - [x] **2026-12-11:** On `codex/relay-session-bounds`, added configurable `MaxSessions` (default 1000), expired-first cleanup, oldest-idle eviction, and busy-session protection for active polls/pipes/pending downloads. New registrations return 503 when all slots are busy; focused normal and race tests pass. Per-session connection/pipe/buffer quotas remain open.
+- [x] **2026-12-11:** On `codex/relay-resource-limits`, added configurable `MaxPollersPerSession` (default 32). Excess polls return 429 with `Retry-After: 1`, cancellation releases the slot, and the full relay/race tests pass. Data/pull handler and byte quotas remain open.

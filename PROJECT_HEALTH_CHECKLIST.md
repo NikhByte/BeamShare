@@ -66,6 +66,7 @@ transfers less reliable.
 - 2026-12-11: Added and tested method guards for relay control routes: register/state/data require POST; poll/pull require GET. Invalid methods now return 405 with an `Allow` header.
 - 2026-12-11: Added relay sender-control authentication on the four sender-only relay routes. The random token is returned only during registration, sent in `X-Relay-Sender-Token`, excluded from QR/share URLs, and does not gate receiver `/api/*` links. Go relay tests and browser tests pass; session/resource bounds remain open.
 - 2026-12-11: Added a configurable relay session cap with expired-first cleanup, oldest-idle eviction, and busy-session protection. Focused normal and race relay tests pass; per-session connection/pipe/buffer quotas remain open.
+- 2026-12-11: Added a conservative per-session long-poll cap. Excess polls return 429 with a retry hint, cancellation releases capacity, and relay/race tests pass; data/pull byte quotas remain open.
 
 ## Commands for Manual Verification
 

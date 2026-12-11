@@ -145,6 +145,45 @@ func TestServer_MaxSessionsRejectsWhenAllSessionsAreBusy(t *testing.T) {
 	pw.Close()
 }
 
+func TestServer_MaxPollersPerSessionReturnsTooManyRequests(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	srv.MaxPollersPerSession = 1
+	sess := srv.createSession()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	pollCtx, cancelPoll := context.WithCancel(context.Background())
+	defer cancelPoll()
+	firstReq, err := http.NewRequestWithContext(pollCtx, http.MethodGet, ts.URL+"/relay/poll?session="+sess.ID, nil)
+	require.NoError(t, err)
+	firstDoneCh := make(chan struct{}, 1)
+	go func() {
+		resp, requestErr := http.DefaultClient.Do(firstReq)
+		if requestErr == nil && resp != nil {
+			resp.Body.Close()
+		}
+		firstDoneCh <- struct{}{}
+	}()
+	require.Eventually(t, func() bool { return sess.ActivePollers() == 1 }, time.Second, 10*time.Millisecond)
+
+	secondReq, err := http.NewRequest(http.MethodGet, ts.URL+"/relay/poll?session="+sess.ID, nil)
+	require.NoError(t, err)
+	secondResp, err := http.DefaultClient.Do(secondReq)
+	require.NoError(t, err)
+	defer secondResp.Body.Close()
+	assert.Equal(t, http.StatusTooManyRequests, secondResp.StatusCode)
+	assert.Equal(t, "1", secondResp.Header.Get("Retry-After"))
+
+	cancelPoll()
+	select {
+	case <-firstDoneCh:
+	case <-time.After(time.Second):
+		t.Fatal("first poll did not close after cancellation")
+	}
+	require.Eventually(t, func() bool { return sess.ActivePollers() == 0 }, time.Second, 10*time.Millisecond)
+}
+
 func TestServer_RapidSuccessiveDownloadRequestsQueued(t *testing.T) {
 	relayServer := NewServer()
 	defer relayServer.Stop()

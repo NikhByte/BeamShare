@@ -60,6 +60,21 @@ type Session struct {
 	lastUsed        atomic.Int64
 }
 
+func (s *Session) tryAcquirePoller(limit int) bool {
+	if limit <= 0 {
+		return true
+	}
+	for {
+		current := s.activePollers.Load()
+		if int(current) >= limit {
+			return false
+		}
+		if s.activePollers.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
 // ActivePollers returns the number of active long-polling connections waiting on the session.
 func (s *Session) ActivePollers() int {
 	return int(s.activePollers.Load())
@@ -413,6 +428,7 @@ type Server struct {
 	failedAttemptsMu         sync.Mutex
 	failedAttempts           map[string]*failedAttempt
 	MaxSessions              int
+	MaxPollersPerSession     int
 }
 
 func NewServer() *Server {
@@ -433,6 +449,7 @@ func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
 		rateLimitWindow:          1 * time.Minute,
 		rateLimitCleanupInterval: rlInterval,
 		MaxSessions:              1000,
+		MaxPollersPerSession:     32,
 		stopChan:                 make(chan struct{}),
 	}
 	s.startSweeper()
@@ -1039,6 +1056,15 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeSenderSession(w, r, sess) {
 		return
 	}
+	maxPollers := s.MaxPollersPerSession
+	if maxPollers <= 0 {
+		maxPollers = 32
+	}
+	if !sess.tryAcquirePoller(maxPollers) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many active pollers for session", http.StatusTooManyRequests)
+		return
+	}
 
 	ctxDone := sess.ensureContextDone()
 	select {
@@ -1054,7 +1080,6 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess.activePollers.Add(1)
 	defer sess.activePollers.Add(-1)
 
 	for {
