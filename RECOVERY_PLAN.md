@@ -115,7 +115,7 @@ Rules:
 - [x] Add a cryptographically random sender-control token during `/relay/register`.
 - [x] Require sender authentication for `/relay/state`, `/relay/poll`, `/relay/data`, and `/relay/pull`.
 - [x] Keep receiver access separate from sender-control authority.
-- [ ] Enforce HTTP methods on every relay route.
+- [x] Enforce HTTP methods on every relay route; register/state/data require POST and poll/pull require GET, with 405/Allow regression coverage.
 - [x] Add a maximum active-session count with deterministic expired/LRU eviction.
 - [ ] Add per-session limits for pending downloads, reverse uploads, pipes, buffered bytes, and concurrent handlers.
 - [x] Add a bounded long-poll handler count per session; excess polls return 429 and cancellation releases the slot.
@@ -274,3 +274,4 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-11:** On `codex/relay-resource-limits`, added configurable `MaxPollersPerSession` (default 32). Excess polls return 429 with `Retry-After: 1`, cancellation releases the slot, and the full relay/race tests pass. Data/pull handler and byte quotas remain open.
 - [x] **2026-12-11:** Audited relay data/pull resource ownership and documented the existing bounds: one pending download, one pipe pair per direction, streaming request bodies, and bounded state/frame inputs. No speculative concurrent-stream quota was added because the existing replacement semantics protect transfer correctness; reverse-upload hardening is the next focused item.
 - [x] **2026-12-11:** On `codex/reverse-upload-hardening`, serialized browser reverse-upload metadata/chunks/EOF, sanitized filenames, rejected declared-size mismatches, and capped the no-picker fallback at 64 MiB. Added jsdom regressions; `npm test` passes 81/81. Full protected gates are required before merge.
+- [x] **2026-12-11:** Reconciled the already-merged relay method guards: focused normal and race tests pass, and `RECOVERY_PLAN.md` now records register/state/data as POST-only and poll/pull as GET-only. No relay code changed in this documentation repair; per-session data/pull bounds are next.
