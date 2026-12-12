@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 7 test-gate hardening after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, exact-hash coverage, live-stream backpressure/offset handling, and the Phase 6 deduplication audit. The active item is proving encrypted relay resume at AES-GCM frame boundaries; no Jules PR is in scope.
+- **Current Phase:** Recovery Phase 7 test-gate hardening after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, exact-hash coverage, live-stream backpressure/offset handling, and the Phase 6 deduplication audit. The active item is expanding cancellation/storage boundary coverage; no Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -59,7 +59,7 @@
 
 ## 3. Current State & Blockers
 
-- **Working (verified on `codex/recovery-phase7-storage-boundaries` at `5c5f10e`):**
+- **Working (verified on `codex/recovery-phase7-cancellation-boundaries` at `0f4e98f`):**
   - `go vet ./...`
   - `npm test` — 85/85 JS unit tests passing across 5 suites
   - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
@@ -70,6 +70,7 @@
   - Live-stream focused verification: server and integration live tests pass under `-race`, including 10 repetitions of the live-stream suite.
   - The current boundary-test gates passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 85/85, TypeScript, and local Chromium 10/10.
   - `TestEncryptedRelayResumeUsesPlaintextOffsetWithoutTruncatingFrames` now covers plaintext resume offsets 65,535, 65,536, and 65,537 bytes (before, at, and after the 64 KiB AES-GCM frame boundary), normally and under `-race`.
+  - The Chromium aborted-download regression now also proves `beam_resume` is cleared and no `beam_temp*` OPFS entry remains before retry; the retry still matches the source hash.
 - **Broken / In-Progress:**
   - The previous WebKit/data-channel, relay-security, cancellation-policy, exact-hash, live-stream, lifecycle documentation, atomic upload identity, authenticated lease, sweeper lifecycle, poller ownership, stale-poll, and stress work is merged and protected on `main`; the active unmerged work hardens standalone relay HTTP lifecycle.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
@@ -127,6 +128,7 @@
 - [x] **Capture incoming WebRTC data channels before signaling awaits:** Register `ondatachannel` immediately after peer creation so fast browsers cannot emit the event before the receiver starts listening; deterministic unit test added and WebKit Mode 1b repeated 10/10 locally.
 - [x] **Add E2E test for Web Sender `enc=all` HTTP relay fallback:** `e2e/tests/client-qr.spec.ts` forces receiver WebRTC failure, completes the encrypted relay HTTP transfer, and compares the downloaded SHA-256 with the source; Chromium case 2 passes.
 - [x] **Cover encrypted relay resume frame boundaries (`internal/relay/relay_test.go`, commit `5c5f10e`):** Resume offsets one byte before, exactly at, and one byte after the 64 KiB AES-GCM plaintext frame boundary; each case verifies the returned suffix hash/bytes and rejects a plaintext `Content-Length` on the encrypted range response. Normal and race-focused tests plus the full local gate pass.
+- [x] **Assert OPFS cleanup after an aborted HTTP download (`e2e/tests/transfer-matrix.spec.ts`, commit `0f4e98f`):** The Chromium abort-and-retry case now waits for `beam_resume` to clear and all `beam_temp*` OPFS entries to disappear before retrying; the retried file still matches the source hash.
 - [ ] **Add integration tests for `cmd/relay` and `beam receive <code>`:** Test the standalone `relay` binary end-to-end (startup, `/relay/*` + `/api/*`, graceful shutdown) and test `beam receive <relay-url>` against an AES-GCM encrypted relay session.
 - [ ] **Add E2E stream cancellation, resume & multi-browser tests:** Add Playwright tests covering aborted/cancelled downloads (verifying Service Worker / OPFS cleanup and zero leaked goroutines) and verify `webkit` / `firefox` E2E compatibility when Playwright browsers are installed.
 - [ ] **Upgrade CI workflows (`.github/workflows/ci.yml`, `.github/workflows/e2e.yml`):** Enable `go test -race ./...` (on Linux/macOS), `go vet ./...`, `npx tsc --noEmit`, fail-fast exit code propagation, and automated validation of `Dockerfile` / `render.yaml` / `vercel.json`.
@@ -159,12 +161,12 @@
 
 Active item: Phase 7 storage and cancellation boundary coverage
 Status: complete locally; protected review pending
-Branch and HEAD: `codex/recovery-phase7-storage-boundaries` at `5c5f10e`, from merged `origin/main` at `bdcb96d`
-Files changed: `internal/relay/relay_test.go`, then this handoff/checklist documentation update
-Invariant being protected: encrypted relay resume offsets are plaintext byte offsets; restarting at any offset around the 64 KiB frame boundary must return exactly the requested suffix without truncation or a false plaintext content length.
-Evidence/reproducer: the previous regression covered only one arbitrary offset. The new table-driven regression exercises 65,535, 65,536, and 65,537 byte offsets through the real relay HTTP range, encrypted upload, and decrypting reader path.
-Tests already run and exact results: focused normal and `-race` tests pass; `go vet ./...`, full `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 85/85, `npx tsc --noEmit`, and local Chromium Playwright 10/10 pass.
-Tests still required: push the branch, open the protected PR, and wait for every required check before merging; then select the next unchecked Phase 7 item.
+Branch and HEAD: `codex/recovery-phase7-cancellation-boundaries` at `0f4e98f`, from merged `origin/main` at `38684ee`
+Files changed: `e2e/tests/transfer-matrix.spec.ts`, then this handoff/checklist documentation update
+Invariant being protected: a failed browser transfer must report failure, clear resumable metadata, remove its temporary OPFS file, and leave a retry starting from a clean target; no partial output may be presented as complete.
+Evidence/reproducer: the Chromium abort-and-retry test now intercepts the first `/api/download`, waits for the visible error, checks `localStorage.getItem('beam_resume') === null`, enumerates OPFS to require no `beam_temp*` entries, then retries and compares the final SHA-256 with the source.
+Tests already run and exact results: focused cancellation Playwright 1/1 passes; `go vet ./...`, full `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 85/85, `npx tsc --noEmit`, and local Chromium Playwright 10/10 pass.
+Tests still required: push the branch, open the protected PR, and wait for every required check before merging; then continue with the remaining Service Worker, IndexedDB, picker, relay, and WebRTC cancellation boundaries.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: commit the documentation update, push `codex/recovery-phase7-storage-boundaries`, open the protected PR, and merge only after every required check is green; then inspect the remaining cancellation/storage gate.
+Exact next command or edit: commit the documentation update, push `codex/recovery-phase7-cancellation-boundaries`, open the protected PR, and merge only after every required check is green; then inspect the remaining cancellation/storage gate.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
