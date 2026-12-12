@@ -6,6 +6,16 @@ The sender runs a Go CLI (`beam`) that embeds a zero-install web receiver (`Gaze
 
 ![Gaze Web Receiver UI](docs/media/gaze_ui.png)
 
+## Supported scope
+
+The supported product is **`beam send <file>` (CLI) → browser receiver, one file at a time**. The following are **experimental**: they are labelled in the UI and CLI, may break, and are not hardened yet:
+
+- Sending from a browser (the "Send File" tab)
+- Sending a file back to the laptop from the receiver page
+- Live stdin streaming (`cat app.log | beam`)
+
+Current state, known problems and next steps: [`STATUS.md`](STATUS.md).
+
 ## Install and Run
 
 ### Prerequisites
@@ -25,7 +35,7 @@ go build -o bin/relay ./cmd/relay
 # Send a file (starts local server, prints QR code and session URL)
 ./bin/beam send path/to/file.zip
 
-# Stream stdin live to a browser
+# Stream stdin live to a browser (experimental)
 cat app.log | ./bin/beam
 
 # Run the standalone fallback relay server
