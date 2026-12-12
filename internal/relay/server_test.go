@@ -303,6 +303,24 @@ func TestServer_MaxPollersPerSessionReturnsTooManyRequests(t *testing.T) {
 	require.Eventually(t, func() bool { return sess.ActivePollers() == 0 }, time.Second, 10*time.Millisecond)
 }
 
+func TestServer_ImmediateDownloadPollReleasesPoller(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	sess := srv.createSession()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	require.True(t, sess.EnqueueDownload(DownloadRequest{Offset: 12}))
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/relay/poll?session="+sess.ID, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Eventually(t, func() bool { return sess.ActivePollers() == 0 }, time.Second, 5*time.Millisecond)
+}
+
 func TestServer_MaxDataHandlersPerSessionReturnsTooManyRequests(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
