@@ -3600,6 +3600,57 @@ func TestSession_UploadRequestKeepsFilenameAndPipeIdentity(t *testing.T) {
 	sess.CloseUploadPipes(fmt.Errorf("test cleanup"))
 }
 
+func TestServer_AuthenticatedDataTransferRefreshesSessionExpiry(t *testing.T) {
+	srv := NewServerWithConfig(40*time.Millisecond, 5*time.Millisecond)
+	defer srv.Stop()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	sess := srv.createSession()
+	sess.mu.Lock()
+	sess.SenderToken = "test-sender-token"
+	sess.mu.Unlock()
+	dataR, dataW := io.Pipe()
+	sess.SetPipes(dataR, dataW)
+	bodyR, bodyW := io.Pipe()
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/relay/data?session="+sess.ID, bodyR)
+	require.NoError(t, err)
+	req.Header.Set("X-Relay-Sender-Token", sess.SenderToken)
+	respCh := make(chan *http.Response, 1)
+	errCh := make(chan error, 1)
+	initialLastUsed := sess.lastUsed.Load()
+	go func() {
+		resp, doErr := ts.Client().Do(req)
+		if doErr != nil {
+			errCh <- doErr
+			return
+		}
+		respCh <- resp
+	}()
+
+	require.Eventually(t, func() bool {
+		return sess.lastUsed.Load() > initialLastUsed
+	}, time.Second, time.Millisecond, "authenticated data handler did not start")
+
+	// The lease heartbeat must keep an authenticated but temporarily idle
+	// transfer alive past the 40ms session TTL.
+	time.Sleep(100 * time.Millisecond)
+	assert.NotNil(t, srv.GetSession(sess.ID), "active authenticated transfer should renew its session")
+
+	require.NoError(t, bodyW.Close())
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case resp := <-respCh:
+		resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("authenticated data handler did not finish after request EOF")
+	}
+	dataR.Close()
+}
+
 func TestServer_GoroutineLeakPrevention(t *testing.T) {
 	srv := NewServerWithConfig(50*time.Millisecond, 10*time.Millisecond)
 	defer srv.Stop()
