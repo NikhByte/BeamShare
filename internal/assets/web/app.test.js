@@ -1607,6 +1607,78 @@ describe('Gaze Web Sender Test Suite', () => {
     }
   });
 
+  test('status line names the transport: Direct, LAN or Via relay', () => {
+    window.history.replaceState({}, '', '/?token=abc&mode=webrtc');
+    window.GAZE_BACKEND_URL = undefined;
+    assert.equal(app.transportLabel('webrtc'), 'Direct');
+    assert.equal(app.transportLabel('http'), 'LAN');
+    assert.equal(app.httpModeDesc('OPFS'), 'LAN HTTP (OPFS)');
+
+    const local = 'http://192.168.1.20:8080/?token=abc';
+    window.history.replaceState({}, '', `/?s=relay-session&local=${encodeURIComponent(local)}&enc=relay`);
+    assert.equal(app.transportLabel('http'), 'Via relay');
+    assert.equal(app.httpModeDesc('SW Pipe'), 'Via relay (SW Pipe)');
+
+    window.GAZE_BACKEND_URL = local;
+    assert.equal(app.transportLabel('http'), 'LAN', 'relay page that reached the LAN server directly');
+    window.GAZE_BACKEND_URL = undefined;
+  });
+
+  test('plain-HTTP LAN pages are detected as insecure contexts', () => {
+    const original = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    try {
+      Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true });
+      assert.equal(app.isInsecureContext(), true);
+      Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+      assert.equal(app.isInsecureContext(), false);
+    } finally {
+      if (original) Object.defineProperty(window, 'isSecureContext', original);
+      else delete window.isSecureContext;
+    }
+  });
+
+  test('OPFS temp cleanup waits longer for larger files, up to 10 minutes', () => {
+    assert.equal(app.opfsCleanupDelay(0), 5000);
+    assert.equal(app.opfsCleanupDelay(64 * 1024), 6000);
+    assert.equal(app.opfsCleanupDelay(500 * 1024 * 1024), 15000);
+    assert.equal(app.opfsCleanupDelay(1e15), 10 * 60 * 1000);
+  });
+
+  test('stale beam_temp OPFS files are swept but resumable and recent ones are kept', async () => {
+    const now = Date.now();
+    const entries = new Map([
+      ['beam_temp_old', now - 2 * 60 * 60 * 1000],
+      ['beam_temp_resume', now - 2 * 60 * 60 * 1000],
+      ['beam_temp_recent', now - 60 * 1000],
+      ['unrelated.txt', now - 2 * 60 * 60 * 1000],
+    ]);
+    const root = {
+      async *entries() {
+        for (const [name, lastModified] of entries) {
+          yield [name, { getFile: async () => ({ lastModified }) }];
+        }
+      },
+      async removeEntry(name) { entries.delete(name); },
+    };
+    const storage = { getDirectory: async () => root };
+    Object.defineProperty(global.navigator, 'storage', { value: storage, configurable: true });
+    const resumeStorage = {
+      getItem: () => JSON.stringify({ name: 'f', size: 1, offset: 1, opfsFileName: 'beam_temp_resume' }),
+      removeItem: () => {},
+      setItem: () => {}
+    };
+    const originalLocalStorage = Object.getOwnPropertyDescriptor(global, 'localStorage');
+    Object.defineProperty(global, 'localStorage', { value: resumeStorage, configurable: true, writable: true });
+    try {
+      const removed = await app.sweepStaleOPFSTempFiles(now);
+      assert.deepEqual(removed, ['beam_temp_old']);
+      assert.deepEqual([...entries.keys()].sort(), ['beam_temp_recent', 'beam_temp_resume', 'unrelated.txt']);
+    } finally {
+      if (originalLocalStorage) Object.defineProperty(global, 'localStorage', originalLocalStorage);
+      delete global.navigator.storage;
+    }
+  });
+
   test('web sender links decrypt both WebRTC and relay HTTP fallback while legacy links remain compatible', () => {
     const key = Buffer.alloc(32, 2).toString('base64url');
     window.history.replaceState({}, '', `/?s=web-session&enc=all&mode=webrtc#k=${key}`);

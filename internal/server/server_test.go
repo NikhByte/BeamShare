@@ -2822,3 +2822,53 @@ func TestConcurrentMetaAndDownloadWithUpdateSharedFile(t *testing.T) {
 	close(stopCh)
 	wg.Wait()
 }
+
+func captureServerStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	done := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	fn()
+	w.Close()
+	os.Stdout = old
+	return <-done
+}
+
+func TestDownloadReportsLANHTTPCompletion(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "report.bin")
+	if err := os.WriteFile(p, bytes.Repeat([]byte("x"), 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := captureServerStdout(t, func() {
+		req := httptest.NewRequest(http.MethodGet, "/api/download?token="+srv.Token(), nil)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK || rr.Body.Len() != 4096 {
+			t.Fatalf("status=%d len=%d", rr.Code, rr.Body.Len())
+		}
+	})
+	if !strings.Contains(out, "Transfer complete via LAN HTTP: 4.0 KB") {
+		t.Fatalf("expected LAN HTTP completion summary, got %q", out)
+	}
+
+	out = captureServerStdout(t, func() {
+		req := httptest.NewRequest(http.MethodHead, "/api/download?token="+srv.Token(), nil)
+		srv.ServeHTTP(httptest.NewRecorder(), req)
+	})
+	if strings.Contains(out, "Transfer complete") {
+		t.Fatalf("HEAD must not report a completed transfer, got %q", out)
+	}
+}

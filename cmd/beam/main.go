@@ -587,11 +587,7 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 
 	elapsed := time.Since(start)
 	sentInSession := totalSent - offset
-	fmt.Printf("\n  ✅ P2P Transfer Complete! Sent %s in %.1fs (avg %s)\n",
-		ui.FormatBytes(sentInSession),
-		elapsed.Seconds(),
-		ui.FormatSpeed(sentInSession, elapsed),
-	)
+	fmt.Printf("\n  %s\n", ui.TransferSummary(ui.PathDirectWebRTC, sentInSession, elapsed))
 	return nil
 }
 
@@ -779,6 +775,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 							} else {
 								fmt.Println("\n  [Relay] Bridge active! Streaming data via relay...")
 							}
+							relayStart := time.Now()
 							if isLive {
 								r := srv.NewLiveStreamReader(mainCtx, cmd.Offset)
 								err = relClient.UploadReaderAtOffset(mainCtx, r, cmd.Offset)
@@ -790,8 +787,10 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 								if mainCtx.Err() == nil {
 									fmt.Printf("  Error uploading via relay: %v\n", err)
 								}
+							} else if isLive {
+								fmt.Println("  ✅ Transfer complete via relay")
 							} else {
-								fmt.Println("  ✅ Relay Transfer Complete!")
+								fmt.Printf("  %s\n", ui.TransferSummary(ui.PathRelay, fileSize-cmd.Offset, time.Since(relayStart)))
 							}
 						} else if cmd.Action == "upload" {
 							cleanName := relay.SanitizeFilename(cmd.Filename)
