@@ -101,6 +101,7 @@ transfers less reliable.
 - 2026-12-12: Added a 25-iteration relay data-cancellation stress regression and ran the focused lifecycle trio 20× under `-race`; blocked writers release their handler slot and both pipe owners. Full local gates pass; only the remaining request-body/pipe edge audit is open.
 - 2026-12-12: Completed the relay owner/cancellation audit and hardened the standalone relay binary with bounded HTTP header/idle timeouts plus signal-driven graceful shutdown and relay cleanup. Added timeout configuration coverage; full gates are pending on the lifecycle branch.
 - 2026-12-12: Deduplicated the browser WebRTC upload branch by delegating `handleUploadFile()` to the tested `uploadFileP2P()` implementation with visible error handling; CLI streamer deduplication remains open.
+- 2026-12-12: Consolidated CLI WebRTC streaming on `streamFile()`, removed the unused duplicate algorithm and semaphore, migrated the focused streamer tests, and passed the full local Go/JS/TypeScript/build/Chromium gates; protected review is pending.
 
 ## Commands for Manual Verification
 
