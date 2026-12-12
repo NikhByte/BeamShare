@@ -156,7 +156,7 @@ Rules:
 
 ### Phase 6 — Remove Duplicate Implementations (P2)
 
-- [ ] Keep one production CLI WebRTC file streamer; migrate tests and delete `streamFileP2P` or the redundant alternative.
+- [x] Keep one production CLI WebRTC file streamer: removed the unused duplicate `streamFileP2P` algorithm and semaphore, and migrated its focused tests to the production `streamFile()` implementation.
 - [ ] Keep one browser WebRTC upload implementation and make all call sites use it.
 - [ ] Keep one AES-GCM frame parser with the same limits for HTTP and WebRTC.
 - [ ] Keep one QR generation path used by both production and tests.
@@ -293,3 +293,4 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-12:** Added repeated relay cancellation stress coverage. Twenty-five iterations cancel a blocked data writer and verify the handler slot and both pipe owners are released; the focused lifecycle trio passes 20× under `-race`, and the full local gates pass. The remaining open audit is request-body/pipe edge ownership.
 - [x] **2026-12-12:** Completed the relay owner/cancellation audit and hardened `cmd/relay`: bounded `http.Server` header/idle timeouts, supervised serving, and bounded graceful `SIGINT`/`SIGTERM` shutdown calling relay cleanup. Added standalone timeout configuration coverage; full gates are required before PR.
 - [x] **2026-12-12:** Deduplicated the browser WebRTC upload branch: `handleUploadFile()` now delegates to the tested `uploadFileP2P()` implementation and surfaces failures visibly. The CLI `streamFileP2P` duplicate remains a separate Phase 6 item.
+- [x] **2026-12-12:** Consolidated CLI WebRTC streaming on `streamFile()`. Removed the unused `streamFileP2P` implementation and semaphore, migrated its memory/backpressure/cancellation/EOF tests, and confirmed the focused streamer suite passes.
