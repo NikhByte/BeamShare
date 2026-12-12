@@ -3868,43 +3868,11 @@ async function handleUploadFile(e) {
   if (!file) return;
 
   if (transferMode === 'webrtc' && webrtcDataChannel && webrtcDataChannel.readyState === 'open') {
-    webrtcDataChannel.send("UPLOAD_META:" + file.name + ":" + file.size);
-    document.getElementById('dl-label').textContent = "Uploading to Laptop…";
-    setState('downloading');
-    startTime = Date.now();
-    receivedBytes = 0;
-    updateProgress(0);
-
-    const chunkSize = 65536;
-    let offset = 0;
-    const total = file.size;
-
-    while (offset < total) {
-      if (webrtcDataChannel.readyState !== 'open') {
-        throw new Error("Data channel is no longer open");
-      }
-      const chunkBlob = file.slice(offset, offset + chunkSize);
-      const chunkBuffer = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsArrayBuffer(chunkBlob);
-      });
-
-      if (webrtcDataChannel.bufferedAmount > 1024 * 1024) {
-        await waitForBufferedAmountLow(webrtcDataChannel, 512 * 1024);
-      }
-      webrtcDataChannel.send(chunkBuffer);
-      offset += chunkBuffer.byteLength;
-
-      updateProgress(offset / total);
-      updateDLStats(offset, total);
-      updateSpeed(offset);
+    try {
+      await uploadFileP2P(file, webrtcDataChannel);
+    } catch (err) {
+      showError(`WebRTC upload failed: ${err.message || String(err)}`);
     }
-
-    await waitForBufferedAmountLow(webrtcDataChannel, 0);
-    webrtcDataChannel.send("UPLOAD_EOF");
-    showDone(file.name, file.size, "WebRTC P2P Upload");
   } else {
     if (isRelayReverseUploadDisabled()) {
       showError("Relay reverse upload is disabled until end-to-end encryption is available. Use direct WebRTC or LAN HTTP.");
