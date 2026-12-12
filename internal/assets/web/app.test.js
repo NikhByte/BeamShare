@@ -1401,6 +1401,56 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(document.getElementById('error-msg').textContent, 'Transfer cancelled; partial data was discarded.');
   });
 
+  test('IndexedDB fallback clears buffered chunks when the live transfer fails', async () => {
+    window.showSaveFilePicker = undefined;
+    let clearCount = 0;
+    const db = {
+      objectStoreNames: { contains: () => false },
+      createObjectStore: () => {},
+      transaction: () => {
+        const tx = {
+          objectStore: () => ({
+            count: () => {
+              const request = {};
+              setTimeout(() => {
+                request.result = 0;
+                request.onsuccess?.({ target: request });
+              }, 0);
+              return request;
+            },
+            clear: () => { clearCount++; }
+          }),
+          oncomplete: null,
+          onerror: null
+        };
+        setTimeout(() => tx.oncomplete?.(), 0);
+        return tx;
+      }
+    };
+    window.indexedDB = global.indexedDB = {
+      open: () => {
+        const request = {};
+        setTimeout(() => {
+          request.result = db;
+          request.onupgradeneeded?.({ target: { result: db } });
+          request.onsuccess?.({ target: { result: db } });
+        }, 0);
+        return request;
+      }
+    };
+    class MockEventSource {
+      close() {}
+    }
+    window.EventSource = global.EventSource = MockEventSource;
+
+    await app.startHTTPSSE();
+    app.showError('Stream cancelled; buffered data was discarded.');
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    assert.equal(clearCount >= 2, true, 'IndexedDB must be cleared on initialization and failure cleanup');
+    assert.equal(document.getElementById('error-msg').textContent, 'Stream cancelled; buffered data was discarded.');
+  });
+
   test('createOPFSWriter uses createWritable when available', async () => {
     let written = [];
     const mockFileHandle = {
@@ -1554,6 +1604,78 @@ describe('Gaze Web Sender Test Suite', () => {
     } finally {
       global.XMLHttpRequest = originalXHR;
       window.XMLHttpRequest = originalXHR;
+    }
+  });
+
+  test('status line names the transport: Direct, LAN or Via relay', () => {
+    window.history.replaceState({}, '', '/?token=abc&mode=webrtc');
+    window.GAZE_BACKEND_URL = undefined;
+    assert.equal(app.transportLabel('webrtc'), 'Direct');
+    assert.equal(app.transportLabel('http'), 'LAN');
+    assert.equal(app.httpModeDesc('OPFS'), 'LAN HTTP (OPFS)');
+
+    const local = 'http://192.168.1.20:8080/?token=abc';
+    window.history.replaceState({}, '', `/?s=relay-session&local=${encodeURIComponent(local)}&enc=relay`);
+    assert.equal(app.transportLabel('http'), 'Via relay');
+    assert.equal(app.httpModeDesc('SW Pipe'), 'Via relay (SW Pipe)');
+
+    window.GAZE_BACKEND_URL = local;
+    assert.equal(app.transportLabel('http'), 'LAN', 'relay page that reached the LAN server directly');
+    window.GAZE_BACKEND_URL = undefined;
+  });
+
+  test('plain-HTTP LAN pages are detected as insecure contexts', () => {
+    const original = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    try {
+      Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true });
+      assert.equal(app.isInsecureContext(), true);
+      Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+      assert.equal(app.isInsecureContext(), false);
+    } finally {
+      if (original) Object.defineProperty(window, 'isSecureContext', original);
+      else delete window.isSecureContext;
+    }
+  });
+
+  test('OPFS temp cleanup waits longer for larger files, up to 10 minutes', () => {
+    assert.equal(app.opfsCleanupDelay(0), 5000);
+    assert.equal(app.opfsCleanupDelay(64 * 1024), 6000);
+    assert.equal(app.opfsCleanupDelay(500 * 1024 * 1024), 15000);
+    assert.equal(app.opfsCleanupDelay(1e15), 10 * 60 * 1000);
+  });
+
+  test('stale beam_temp OPFS files are swept but resumable and recent ones are kept', async () => {
+    const now = Date.now();
+    const entries = new Map([
+      ['beam_temp_old', now - 2 * 60 * 60 * 1000],
+      ['beam_temp_resume', now - 2 * 60 * 60 * 1000],
+      ['beam_temp_recent', now - 60 * 1000],
+      ['unrelated.txt', now - 2 * 60 * 60 * 1000],
+    ]);
+    const root = {
+      async *entries() {
+        for (const [name, lastModified] of entries) {
+          yield [name, { getFile: async () => ({ lastModified }) }];
+        }
+      },
+      async removeEntry(name) { entries.delete(name); },
+    };
+    const storage = { getDirectory: async () => root };
+    Object.defineProperty(global.navigator, 'storage', { value: storage, configurable: true });
+    const resumeStorage = {
+      getItem: () => JSON.stringify({ name: 'f', size: 1, offset: 1, opfsFileName: 'beam_temp_resume' }),
+      removeItem: () => {},
+      setItem: () => {}
+    };
+    const originalLocalStorage = Object.getOwnPropertyDescriptor(global, 'localStorage');
+    Object.defineProperty(global, 'localStorage', { value: resumeStorage, configurable: true, writable: true });
+    try {
+      const removed = await app.sweepStaleOPFSTempFiles(now);
+      assert.deepEqual(removed, ['beam_temp_old']);
+      assert.deepEqual([...entries.keys()].sort(), ['beam_temp_recent', 'beam_temp_resume', 'unrelated.txt']);
+    } finally {
+      if (originalLocalStorage) Object.defineProperty(global, 'localStorage', originalLocalStorage);
+      delete global.navigator.storage;
     }
   });
 
@@ -2917,7 +3039,7 @@ describe('Unified TransferStorageSink & Verified Resume Checkpoints Suite', () =
     confirmResult = true
   } = {}) {
     const dom = new JSDOM(htmlContent, {
-      url: 'http://localhost:8080/?s=test-sess',
+      url: 'http://localhost:8080/?token=test-token',
       beforeParse(win) {
         win.__BEAM_TEST_ENV__ = true;
       }
@@ -3489,7 +3611,7 @@ describe('Unified TransferStorageSink & Verified Resume Checkpoints Suite', () =
 
     assert.deepEqual(m2.sentMessages, [`OFFSET:${ONE_MIB}`]);
     assert.equal(h2.document.getElementById('state-done').classList.contains('hidden'), false);
-    assert.ok(h2.document.getElementById('done-meta').textContent.includes('WebRTC P2P (OPFS)'));
+    assert.ok(h2.document.getElementById('done-meta').textContent.includes('Direct WebRTC (OPFS)'));
     assert.equal(opfsRoot.createdNames.length, 1);
     const saved = await extractSavedBytes(h2.savedBlobs[0]);
     assert.equal(sha256Hex(saved), expectedSha256);

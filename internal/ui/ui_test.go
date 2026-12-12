@@ -179,3 +179,11 @@ func TestDisplayRoutines_NoPanic(t *testing.T) {
 	assert.Contains(t, output, "beam.local")
 	assert.Contains(t, output, "multicast lookup failed")
 }
+
+func TestTransferSummaryNamesThePath(t *testing.T) {
+	got := TransferSummary(PathRelay, 2*1024*1024, 2*time.Second)
+	want := "✅ Transfer complete via relay: 2.0 MB in 2.0s (avg 1.0 MB/s)"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

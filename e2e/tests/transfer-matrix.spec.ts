@@ -1,6 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as os from 'os';
 import {
   startBeamSender,
   startRelayServer,
@@ -193,6 +194,60 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
+  test('Plain-HTTP LAN page (not a secure context) lets the browser download the file to disk', async ({ page }) => {
+    // Serve the page from a real LAN address instead of localhost, which
+    // browsers treat as secure. This is what a phone on the same Wi-Fi sees.
+    const lanIP = Object.values(os.networkInterfaces())
+      .flat()
+      .find((a) => a && a.family === 'IPv4' && !a.internal)?.address;
+    test.skip(!lanIP, 'no non-loopback IPv4 address on this machine');
+
+    let beamInstance: BeamSenderInstance | null = null;
+    try {
+      beamInstance = startBeamSender({ filePath: testFilePath, env: { BEAM_HOST: lanIP! } });
+      const parsed = await beamInstance.parsedPromise;
+
+      // The QR link (with mode=webrtc), on the LAN address.
+      const lanURL = new URL(parsed.webrtcURL);
+      lanURL.hostname = lanIP!;
+      const errors: string[] = [];
+      page.on('pageerror', err => errors.push(err.message));
+      let sawDialog = false;
+      page.on('dialog', dialog => { sawDialog = true; dialog.dismiss(); });
+
+      await page.goto(lanURL.toString());
+      expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
+
+      // WebRTC is skipped here: the HTTP link is already direct and only a
+      // native browser download can stream to disk on this page.
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await expect(page.locator('#mode-label')).toHaveText('LAN');
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
+      await page.click('#btn-download');
+      const download = await downloadPromise;
+      expect(download.suggestedFilename()).toBe(path.basename(testFilePath));
+      expect(download.url()).toContain('/api/download');
+
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 15000 });
+      await expect(page.locator('#done-title')).toHaveText('Download started');
+
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+
+      // The sender reports which path the transfer used.
+      await expect.poll(() => beamInstance!.getOutput(), { timeout: 10000 })
+        .toContain('Transfer complete via LAN HTTP');
+      expect(sawDialog).toBe(false);
+      expect(errors).toEqual([]);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
   test('Mode 2b: Relay share link prefers plaintext LAN HTTP without decrypting it', async ({ page }) => {
     const relayInstance = await startRelayServer();
     const beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
@@ -363,6 +418,20 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
       await expect(page.locator('#error-msg')).toContainText(/Download failed|Could not reach/i);
 
+      // A failed transfer must not leave resumable metadata or an OPFS temp
+      // file that a later retry could append to accidentally.
+      await expect.poll(async () => page.evaluate(async () => {
+        const root = await (navigator.storage as any).getDirectory();
+        const tempNames: string[] = [];
+        for await (const [name] of root.entries()) {
+          if (name.startsWith('beam_temp')) tempNames.push(name);
+        }
+        return {
+          resume: localStorage.getItem('beam_resume'),
+          tempNames,
+        };
+      }), { timeout: 10000 }).toEqual({ resume: null, tempNames: [] });
+
       const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
       await page.click('#btn-retry');
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
@@ -375,6 +444,131 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       if (downloadPath) {
         expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
       }
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
+  // Picker cancellation is exercised against the real browser storage stack:
+  // the CLI sender, LAN HTTP stream, OPFS, Service Worker, and download are
+  // all real. Only the native save dialog is replaced, because automation
+  // cannot click "Cancel" on it; the stub rejects with the same AbortError a
+  // browser raises when the user dismisses the picker. Playwright also sets
+  // navigator.webdriver, which production uses to skip the picker entirely,
+  // so the page-level getter is overridden to reach the picker branch.
+  async function installCancelledSavePicker(page: Page, opts: { disableOPFS?: boolean } = {}) {
+    await page.addInitScript(({ disableOPFS }) => {
+      Object.defineProperty(Navigator.prototype, 'webdriver', {
+        configurable: true,
+        get: () => false,
+      });
+      const calls: Array<{ suggestedName?: string }> = [];
+      (window as any).__pickerCalls = calls;
+      (window as any).showSaveFilePicker = async (options?: { suggestedName?: string }) => {
+        calls.push({ suggestedName: options?.suggestedName });
+        throw new DOMException('The user aborted a request.', 'AbortError');
+      };
+      if (disableOPFS && typeof StorageManager !== 'undefined') {
+        // Remove only the OPFS entry point so the next existing fallback runs.
+        delete (StorageManager.prototype as any).getDirectory;
+      }
+    }, { disableOPFS: !!opts.disableOPFS });
+  }
+
+  test('Cancelled save picker falls back to OPFS and preserves the exact source hash', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'showSaveFilePicker is a Chromium-only API; Firefox and WebKit never reach the picker branch.');
+    let beamInstance: BeamSenderInstance | null = null;
+    try {
+      beamInstance = startBeamSender({ filePath: testFilePath });
+      const parsed = await beamInstance.parsedPromise;
+
+      await installCancelledSavePicker(page);
+      const errors: string[] = [];
+      page.on('pageerror', err => errors.push(err.message));
+      page.on('dialog', dialog => dialog.accept());
+
+      await page.goto(parsed.localURL);
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      expect(await page.evaluate(() => navigator.webdriver)).toBe(false);
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.click('#btn-download');
+
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#state-error')).toBeHidden();
+      await expect(page.locator('#done-title')).toHaveText(/Transfer complete/i);
+      await expect(page.locator('#done-meta')).toContainText('LAN HTTP (OPFS)');
+
+      // The cancelled picker was really reached, exactly once, for this file.
+      expect(await page.evaluate(() => (window as any).__pickerCalls)).toEqual([
+        { suggestedName: path.basename(testFilePath) },
+      ]);
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+
+      // A completed fallback transfer leaves no resumable metadata behind.
+      expect(await page.evaluate(() => localStorage.getItem('beam_resume'))).toBeNull();
+
+      // ...and no beam_temp_* file in origin-private storage once the browser
+      // has saved the download (#326).
+      await expect.poll(async () => page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory();
+        const names: string[] = [];
+        for await (const [name] of (root as any).entries()) {
+          if (name.startsWith('beam_temp')) names.push(name);
+        }
+        return names;
+      }), { timeout: 20000 }).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
+  test('Cancelled save picker without OPFS falls back to the Service Worker pipe', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'showSaveFilePicker is a Chromium-only API; Firefox and WebKit never reach the picker branch.');
+    let beamInstance: BeamSenderInstance | null = null;
+    try {
+      beamInstance = startBeamSender({ filePath: testFilePath });
+      const parsed = await beamInstance.parsedPromise;
+
+      await installCancelledSavePicker(page, { disableOPFS: true });
+      const errors: string[] = [];
+      page.on('pageerror', err => errors.push(err.message));
+      page.on('dialog', dialog => dialog.accept());
+
+      await page.goto(parsed.localURL);
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await waitForServiceWorkerReady(page);
+      expect(await page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
+      expect(await page.evaluate(() => typeof (navigator.storage as any).getDirectory)).toBe('undefined');
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.click('#btn-download');
+
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#state-error')).toBeHidden();
+      await expect(page.locator('#done-title')).toHaveText(/Transfer complete/i);
+      await expect(page.locator('#done-meta')).toContainText('LAN HTTP (SW Pipe)');
+
+      expect(await page.evaluate(() => (window as any).__pickerCalls)).toEqual([
+        { suggestedName: path.basename(testFilePath) },
+      ]);
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+
+      expect(await page.evaluate(() => localStorage.getItem('beam_resume'))).toBeNull();
+      expect(errors).toEqual([]);
     } finally {
       if (beamInstance) await beamInstance.stop();
     }

@@ -258,6 +258,7 @@ func TestEncryptedRelayResumeUsesPlaintextOffsetWithoutTruncatingFrames(t *testi
 	relaySrv := NewServer()
 	ts := httptest.NewServer(relaySrv)
 	defer ts.Close()
+	defer relaySrv.Stop()
 
 	testData := make([]byte, 150*1024)
 	_, err := io.ReadFull(rand.Reader, testData)
@@ -268,65 +269,69 @@ func TestEncryptedRelayResumeUsesPlaintextOffsetWithoutTruncatingFrames(t *testi
 	key := make([]byte, 32)
 	_, err = io.ReadFull(rand.Reader, key)
 	require.NoError(t, err)
-	client := NewClient(ts.URL)
-	client.Key = key
-	sessionID, err := client.Register(context.Background())
-	require.NoError(t, err)
-	require.NoError(t, client.PushState(context.Background(), "offer", nil, map[string]interface{}{
-		"name":            "resume.dat",
-		"size":            float64(len(testData)),
-		"relay_encrypted": true,
-	}, nil))
 
-	const offset = 70 * 1024
-	receivedCh := make(chan []byte, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		req, reqErr := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+sessionID, nil)
-		if reqErr != nil {
-			errCh <- reqErr
-			return
-		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		resp, doErr := http.DefaultClient.Do(req)
-		if doErr != nil {
-			errCh <- doErr
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusPartialContent {
-			errCh <- fmt.Errorf("unexpected status %d", resp.StatusCode)
-			return
-		}
-		if resp.Header.Get("Content-Length") != "" {
-			errCh <- fmt.Errorf("encrypted range declared plaintext Content-Length %q", resp.Header.Get("Content-Length"))
-			return
-		}
-		decReader, decErr := NewDecryptingReader(resp.Body, key)
-		if decErr != nil {
-			errCh <- decErr
-			return
-		}
-		body, readErr := io.ReadAll(decReader)
-		if readErr != nil {
-			errCh <- readErr
-			return
-		}
-		receivedCh <- body
-	}()
+	for _, offset := range []int{64*1024 - 1, 64 * 1024, 64*1024 + 1} {
+		t.Run(fmt.Sprintf("offset_%d", offset), func(t *testing.T) {
+			client := NewClient(ts.URL)
+			client.Key = key
+			sessionID, err := client.Register(context.Background())
+			require.NoError(t, err)
+			require.NoError(t, client.PushState(context.Background(), "offer", nil, map[string]interface{}{
+				"name":            "resume.dat",
+				"size":            float64(len(testData)),
+				"relay_encrypted": true,
+			}, nil))
 
-	cmd, err := client.Poll(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, int64(offset), cmd.Offset)
-	require.NoError(t, client.UploadDataAtOffset(context.Background(), filePath, cmd.Offset))
+			receivedCh := make(chan []byte, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				req, reqErr := http.NewRequest(http.MethodGet, ts.URL+"/api/download?s="+sessionID, nil)
+				if reqErr != nil {
+					errCh <- reqErr
+					return
+				}
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+				resp, doErr := http.DefaultClient.Do(req)
+				if doErr != nil {
+					errCh <- doErr
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusPartialContent {
+					errCh <- fmt.Errorf("unexpected status %d", resp.StatusCode)
+					return
+				}
+				if resp.Header.Get("Content-Length") != "" {
+					errCh <- fmt.Errorf("encrypted range declared plaintext Content-Length %q", resp.Header.Get("Content-Length"))
+					return
+				}
+				decReader, decErr := NewDecryptingReader(resp.Body, key)
+				if decErr != nil {
+					errCh <- decErr
+					return
+				}
+				body, readErr := io.ReadAll(decReader)
+				if readErr != nil {
+					errCh <- readErr
+					return
+				}
+				receivedCh <- body
+			}()
 
-	select {
-	case received := <-receivedCh:
-		require.Equal(t, testData[offset:], received)
-	case err := <-errCh:
-		t.Fatal(err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("encrypted resume timed out")
+			cmd, err := client.Poll(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, int64(offset), cmd.Offset)
+			require.NoError(t, client.UploadDataAtOffset(context.Background(), filePath, cmd.Offset))
+
+			select {
+			case received := <-receivedCh:
+				require.Equal(t, testData[offset:], received)
+			case err := <-errCh:
+				t.Fatal(err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("encrypted resume timed out")
+			}
+		})
 	}
 }
 

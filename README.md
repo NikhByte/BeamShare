@@ -6,6 +6,16 @@ The sender runs a Go CLI (`beam`) that embeds a zero-install web receiver (`Gaze
 
 ![Gaze Web Receiver UI](docs/media/gaze_ui.png)
 
+## Supported scope
+
+The supported product is **`beam send <file>` (CLI) → browser receiver, one file at a time**. The following are **experimental**: they are labelled in the UI and CLI, may break, and are not hardened yet:
+
+- Sending from a browser (the "Send File" tab)
+- Sending a file back to the laptop from the receiver page
+- Live stdin streaming (`cat app.log | beam`)
+
+Current state, known problems and next steps: [`STATUS.md`](STATUS.md).
+
 ## Install and Run
 
 ### Prerequisites
@@ -25,7 +35,7 @@ go build -o bin/relay ./cmd/relay
 # Send a file (starts local server, prints QR code and session URL)
 ./bin/beam send path/to/file.zip
 
-# Stream stdin live to a browser
+# Stream stdin live to a browser (experimental)
 cat app.log | ./bin/beam
 
 # Run the standalone fallback relay server
@@ -37,6 +47,45 @@ BEAM_HOST=192.168.1.25 ./bin/beam send path/to/file.zip
 
 `BEAM_HOST` changes the IP printed in the link and QR code; Beam still listens
 on all interfaces. Use the address on the same reachable LAN as the receiver.
+
+### The relay
+
+By default `beam` also registers with a hosted relay at
+`https://beamshare.onrender.com` so a receiver on another network can reach
+you. The relay is only a fallback: the receiver page tries the LAN link and
+direct WebRTC first, and file bytes go through the relay only when both fail.
+
+- File bytes sent through the relay are end-to-end encrypted with AES-256-GCM.
+  The key is in the link's `#k=` fragment, which browsers do not send to servers.
+- The relay sees the file name, its size, your LAN link (with its session token)
+  and the WebRTC connection details.
+- It runs on a free plan and sleeps when idle; `beam` waits up to a minute for it
+  to wake and prints the LAN link in the meantime.
+- Turn it off with `--no-relay` (or `--relay none`), or use your own relay with
+  `--relay https://your-relay.example` (run one with `PORT=8080 ./bin/relay`).
+
+### Options
+
+| Flag | Meaning |
+|---|---|
+| `--no-relay` | Do not use the relay (same as `--relay none`) |
+| `--relay <url>` | Relay to use as a fallback (default `https://beamshare.onrender.com`) |
+| `--receiver <url>`, `--receiver-url <url>` | Custom receiver page URL |
+| `--key <key>`, `-k <key>` | Decryption key for `beam receive` |
+| `--stun-server <url>` | Custom STUN server (repeatable) |
+| `--turn-server <url>`, `--turn-username`, `--turn-credential` | Custom TURN server |
+| `--discovery-timeout <s>` | ICE gathering timeout in seconds (default 10, max 60) |
+| `--buffer-size <bytes>` | Live pipe backlog size (experimental) |
+
+| Environment variable | Meaning |
+|---|---|
+| `BEAM_RELAY_URL` | Same as `--relay` |
+| `BEAM_RECEIVER_URL` | Same as `--receiver` |
+| `BEAM_HOST` | IP address to advertise in the LAN link |
+| `BEAM_DISCOVERY_TIMEOUT` | Same as `--discovery-timeout` |
+| `BEAM_EMBED_SDP_IN_QR=1` | Embed the WebRTC offer in the QR code |
+| `BEAM_PRINT_QR_URL=1` | Also print the URL encoded in the QR code |
+| `NO_COLOR=1` | Disable colored output |
 
 ## Security Layers
 

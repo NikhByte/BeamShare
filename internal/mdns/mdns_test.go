@@ -1,7 +1,9 @@
 package mdns
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"net"
 	"strings"
 	"testing"
@@ -422,5 +424,24 @@ func TestBroadcaster_StartIfacesError(t *testing.T) {
 	}
 	if mockRegCalled {
 		t.Fatalf("expected registerFunc to not be called on interface error")
+	}
+}
+
+func TestFilterActiveInterfacesIsQuietByDefault(t *testing.T) {
+	t.Setenv("BEAM_DEBUG", "")
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	FilterActiveInterfaces([]net.Interface{{Name: "lo", Flags: net.FlagUp | net.FlagLoopback}, {Name: "down0"}}, nil)
+	if buf.Len() != 0 {
+		t.Fatalf("expected no log output without BEAM_DEBUG, got %q", buf.String())
+	}
+
+	t.Setenv("BEAM_DEBUG", "1")
+	FilterActiveInterfaces([]net.Interface{{Name: "lo", Flags: net.FlagUp | net.FlagLoopback}}, nil)
+	if !strings.Contains(buf.String(), "skipping interface lo") {
+		t.Fatalf("expected debug output with BEAM_DEBUG=1, got %q", buf.String())
 	}
 }

@@ -1074,3 +1074,32 @@ body {
 }
 .gaze-subtext span { color: #d4d4d8; }
 
+
+/* Features outside the supported CLI-to-browser path */
+.experimental-badge {
+  display: inline-block;
+  margin-left: 0.4rem;
+  padding: 0.05rem 0.4rem;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  border-radius: 999px;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.08);
+  font-family: 'Geist Mono', monospace;
+  font-size: 0.65rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+.experimental-note {
+  margin-top: 1rem;
+  max-width: 28rem;
+  color: var(--zinc-500);
+  font-size: 0.8rem;
+  line-height: 1.5;
+  text-align: center;
+}
+.experimental-note span {
+  font-family: 'Geist Mono', monospace;
+  color: var(--subtle);
+}

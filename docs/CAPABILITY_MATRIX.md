@@ -2,6 +2,8 @@
 
 Last reconciled: 2026-12-11 against `main` at `d8df182` and the active recovery branch.
 
+**Scope (2026-12-12):** only CLI `beam send` → browser receiver is supported. Browser sender, reverse upload and live stream rows below are experimental and are not being hardened; see `STATUS.md`.
+
 This document is intentionally conservative. A capability is not “verified” merely because its unit tests pass or code exists.
 
 ## Status Definitions
