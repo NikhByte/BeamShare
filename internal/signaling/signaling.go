@@ -387,9 +387,40 @@ func ParseICEURL(rawURL string) (scheme, hostPort string, err error) {
 	return scheme, net.JoinHostPort(host, port), nil
 }
 
-// CheckNAT returns true if the host is behind a NAT, i.e., public IP != local IP.
-// It queries the provided STUN URL and times out after 500ms.
+// NATStatus is the result of a STUN probe.
+type NATStatus int
+
+const (
+	// NATUnknown means the probe failed or timed out.
+	NATUnknown NATStatus = iota
+	// NATNone means the public address matches the local address.
+	NATNone
+	// NATMapped means the public address differs from the local address.
+	NATMapped
+)
+
+func (s NATStatus) String() string {
+	switch s {
+	case NATNone:
+		return "none"
+	case NATMapped:
+		return "mapped"
+	default:
+		return "unknown"
+	}
+}
+
+// CheckNAT returns true only when a STUN probe positively shows that the
+// public IP differs from localIP. Errors and timeouts are not treated as NAT.
+// Being behind NAT is not a reason to force the relay: direct WebRTC and the
+// LAN link usually still work.
 func CheckNAT(stunURL string, localIP string) bool {
+	return DetectNAT(stunURL, localIP) == NATMapped
+}
+
+// DetectNAT queries the STUN server and compares the mapped public IP with
+// localIP. It times out after 500ms and returns NATUnknown on any error.
+func DetectNAT(stunURL string, localIP string) NATStatus {
 	var targetAddr string
 	if _, hostPort, err := ParseICEURL(stunURL); err == nil {
 		targetAddr = hostPort
@@ -398,12 +429,12 @@ func CheckNAT(stunURL string, localIP string) bool {
 	} else if stunURL != "" {
 		targetAddr = net.JoinHostPort(stunURL, "3478")
 	} else {
-		return true // assume NAT on invalid/empty target
+		return NATUnknown
 	}
 
 	c, err := stun.Dial("udp", targetAddr)
 	if err != nil {
-		return true // assume NAT on error
+		return NATUnknown
 	}
 	defer c.Close()
 
@@ -418,17 +449,23 @@ func CheckNAT(stunURL string, localIP string) bool {
 		if err := xorAddr.GetFrom(res.Message); err != nil {
 			return
 		}
-		ipCh <- xorAddr.IP.String()
+		select {
+		case ipCh <- xorAddr.IP.String():
+		default:
+		}
 	})
 	if err != nil {
-		return true // assume NAT on error
+		return NATUnknown
 	}
 
 	select {
 	case publicIP := <-ipCh:
-		return publicIP != localIP
+		if publicIP == localIP {
+			return NATNone
+		}
+		return NATMapped
 	case <-time.After(500 * time.Millisecond):
-		return true // assume NAT on timeout
+		return NATUnknown
 	}
 }
 

@@ -115,6 +115,31 @@ func (c *Client) Register(ctx context.Context) (string, error) {
 	return c.SessionID, nil
 }
 
+// RegisterWithRetry registers with the relay and keeps retrying with backoff
+// until it succeeds or ctx ends. A relay on a free hosting plan sleeps when idle
+// and can take about a minute to wake, so a single short attempt is not enough.
+// Each attempt is bounded by attemptTimeout.
+func (c *Client) RegisterWithRetry(ctx context.Context, attemptTimeout time.Duration, backoff BackoffConfig) (string, error) {
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		id, err := c.Register(attemptCtx)
+		cancel()
+		if err == nil {
+			return id, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("relay unreachable: %w", lastErr)
+		}
+		select {
+		case <-time.After(backoff.CalculateBackoff(attempt)):
+		case <-ctx.Done():
+			return "", fmt.Errorf("relay unreachable: %w", lastErr)
+		}
+	}
+}
+
 func (c *Client) setSenderAuth(req *http.Request) {
 	if c.SenderToken != "" {
 		req.Header.Set("X-Relay-Sender-Token", c.SenderToken)

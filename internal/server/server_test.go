@@ -2872,3 +2872,9 @@ func TestDownloadReportsLANHTTPCompletion(t *testing.T) {
 		t.Fatalf("HEAD must not report a completed transfer, got %q", out)
 	}
 }
+
+func TestNewRejectsDirectory(t *testing.T) {
+	if _, err := New(t.TempDir(), 0); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected New to reject a directory, got %v", err)
+	}
+}
