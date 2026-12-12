@@ -110,6 +110,7 @@ transfers less reliable.
 - 2026-12-12: Extended the Chromium aborted-download regression to verify cancellation cleanup: `beam_resume` is cleared and all temporary `beam_temp*` OPFS entries are gone before retry; the retry still matches the source hash. Focused 1/1 and full 10/10 Chromium checks pass in commit `0f4e98f`.
 - 2026-12-12: Added IndexedDB fallback cancellation coverage: the no-picker live-stream path clears its store during setup and again when `showError()` handles failure. The focused regression and full JavaScript suite pass 86/86 in commit `fd98a8e`; Service Worker ABORT/cancel/error/TTL coverage was also reconciled as already present.
 - 2026-12-12: Picker cancellation remains intentionally open. A jsdom-only fixture was tried but did not reach the intended OPFS/IndexedDB capability branch, so it was discarded without commit; the next agent should use a browser-boundary fixture instead of weakening the production path for test convenience.
+- 2026-12-12: Closed picker cancellation with two Chromium Playwright cases at the real browser boundary: a cancelled `showSaveFilePicker()` falls back to OPFS, or to the Service Worker pipe when OPFS is unavailable, with no error state, cleared `beam_resume`, and the exact source SHA-256. 30× repeat 60/60; full local gate passes (JS 86/86, Chromium 12/12). New finding: a successful OPFS download leaves its `beam_temp_*` file in OPFS.
 
 ## Commands for Manual Verification
 
