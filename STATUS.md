@@ -27,17 +27,17 @@ Details per transport: [`docs/CAPABILITY_MATRIX.md`](docs/CAPABILITY_MATRIX.md).
 - Almost every real network is reported as "NAT", so the CLI forces the relay even when direct would work.
 - The relay sleeps on the free plan; the first share of the day can time out.
 - No TURN server by default.
-- The https relay page's probe of the LAN HTTP server likely fails under Chrome's local network rules (#319).
+- The https relay page's probe of the LAN HTTP server likely fails under Chrome's local network rules (#330).
 - pion debug lines leak into CLI output.
-- The `beam_temp_*` OPFS file stays behind after a successful download (#315).
+- The `beam_temp_*` OPFS file stays behind after a successful download (#326).
 
 ## Next, in order
 
-1. **Real-world default path:** relay health and wake-up (#318), relay-vs-direct decision, TURN story, silence debug logs, #315, then a real two-device smoke test (laptop on Wi-Fi, phone on cellular) recorded with path, time and SHA-256. That test is the release gate.
-2. **Simplify before hardening more:** `PROTOCOL.md` (#316), one encryption scheme for every transport, fewer browser storage targets, then split `app.js` and `runSend`.
-3. **Ship v0.1.0:** binaries and install script (#324), README matches verified behaviour (#323), CI on one Go version with `-race` (#317).
+1. **Real-world default path:** relay health and wake-up (#329), relay-vs-direct decision, TURN story, silence debug logs, #326, then a real two-device smoke test (laptop on Wi-Fi, phone on cellular) recorded with path, time and SHA-256. That test is the release gate.
+2. **Simplify before hardening more:** `PROTOCOL.md` (#327), one encryption scheme for every transport, fewer browser storage targets, then split `app.js` and `runSend`.
+3. **Ship v0.1.0:** binaries and install script (#335), README matches verified behaviour (#334), CI on one Go version with `-race` (#328).
 
-Also open: #320 (bounded memory), #321 (show which transport is in use), #322 (Firefox/WebKit receiver tests).
+Also open: #331 (bounded memory), #332 (show which transport is in use), #333 (Firefox/WebKit receiver tests).
 
 ## History
 
