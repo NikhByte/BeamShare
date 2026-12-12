@@ -163,13 +163,13 @@
 ## Active Switching Block
 
 Active item: Phase 7 storage and cancellation boundary coverage
-Status: complete locally; protected review pending
-Branch and HEAD: `codex/recovery-phase7-cancellation-storage-more` at `fd98a8e`, from merged `origin/main` at `44bcfe6`
-Files changed: `internal/assets/web/app.test.js`, then this handoff/checklist documentation update
-Invariant being protected: storage fallbacks must clear buffered data on failure; an IndexedDB-backed transfer must not retain chunks after the user-visible error state.
-Evidence/reproducer: the no-picker live-stream test uses a real IndexedDB lifecycle mock, starts `startHTTPSSE()`, invokes the normal `showError()` cleanup, and verifies the store clear runs during setup and failure cleanup. The Service Worker production-worker suite already proves its independent cancellation events remove stream ownership.
-Tests already run and exact results: focused IndexedDB test passes; `npm test` 86/86 passes; prior local `go vet ./...`, full `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npx tsc --noEmit`, and Chromium Playwright 10/10 remain green.
-Tests still required: push the branch, open the protected PR, and wait for every required check before merging; then continue with picker, relay, and WebRTC cancellation boundaries.
+Status: not-started; picker boundary under inspection
+Branch and HEAD: `codex/recovery-phase7-picker-cancellation` at `61eafd5`, from merged `origin/main`
+Files changed: none; the attempted picker-only jsdom fixture was discarded because it did not reach the intended storage branch and was not committed.
+Invariant being protected: cancelling the save picker must leave the transfer usable through an existing storage fallback, without a false success or an unexplained error.
+Evidence/reproducer: production code catches `showSaveFilePicker()` rejection and proceeds to Service Worker, OPFS, or IndexedDB. A first jsdom attempt could not reliably model the browser storage capability boundary, so picker cancellation remains unverified rather than being marked complete.
+Tests already run and exact results: validated merged PRs #311–#313 cover encrypted resume boundaries, OPFS cleanup, IndexedDB failure cleanup, and Service Worker cancellation; their protected checks passed. No uncommitted picker test remains.
+Tests still required: create a stable picker-cancellation test at the browser boundary, then run the full local gate and protected PR checks before marking this item complete.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: commit the documentation update, push `codex/recovery-phase7-cancellation-storage-more`, open the protected PR, and merge only after every required check is green; then inspect the remaining cancellation/storage gate.
+Exact next command or edit: start from `e2e/tests/transfer-matrix.spec.ts` or a narrowly scoped browser fixture that can control `showSaveFilePicker()` and a real storage target; do not commit a jsdom-only approximation unless it reaches the same production branch.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
