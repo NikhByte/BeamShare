@@ -19,7 +19,7 @@ Current state, known problems and next steps: [`STATUS.md`](STATUS.md).
 ## Install and Run
 
 ### Prerequisites
-- Go 1.21+
+- Go 1.24+
 - Node.js 20+ (only required for running the web unit tests or Playwright E2E suite)
 
 ### Build
