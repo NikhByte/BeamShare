@@ -105,6 +105,7 @@ transfers less reliable.
 - 2026-12-12: Consolidated browser AES-GCM frame parsing on `AESGCMFrameParser` for HTTP and WebRTC, preserving the 1 MiB limit and EOF validation; added parser edge-case coverage and passed the full local Go/JS/TypeScript/build/Chromium gates, including 85/85 JavaScript and 10/10 Chromium cases. Protected review is pending.
 - 2026-12-12: Consolidated browser QR generation on the local `qrcodegen` encoder, removed duplicate legacy encoders and the QRious branch, and passed the full local Go/JS/TypeScript/build/Chromium gates, including 85/85 JavaScript and 10/10 Chromium cases. Protected review is pending.
 - 2026-12-12: Removed the proven-dead `showQRError()` helper after confirming zero production/test call sites; full gates are pending on the dead-code audit branch.
+- 2026-12-12: Reconciled the stale checklist: existing `e2e/tests/client-qr.spec.ts` already covers Web Sender `enc=all` encrypted relay HTTP fallback with forced WebRTC failure and exact SHA-256 verification; local and protected matrices pass.
 
 ## Commands for Manual Verification
 

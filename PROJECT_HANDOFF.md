@@ -102,7 +102,7 @@
 - [x] **Define browser cancellation cleanup (`internal/assets/web/app.js`):** Failed or cancelled transfers clear `beam_resume`, abort active direct-to-disk writers when supported, terminate the active Service Worker pipe, and retain the existing OPFS/IndexedDB temporary-file cleanup. The user receives an explicit error and no partial output is presented as complete; focused jsdom coverage passes 74/74.
 - [x] **Verify exact transfer hashes (`e2e/tests/transfer-matrix.spec.ts`):** Existing normal/direct, relay, and automatic-fallback tests compare SHA-256. Added a real OPFS-prefix resume test and an aborted-first-download/retry test; both pass locally and compare the final download with the source hash.
 - [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
-- [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[x]` Disabled the unsafe browser-to-CLI relay reverse-upload fallback with a visible error and documented direct WebRTC/LAN alternatives. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage.
+- [x] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** Added tested request-body-stream detection plus TypeError-only XHR fallback, disabled the unsafe browser-to-CLI relay reverse-upload fallback with a visible error, and verified Web Sender `enc=all` HTTP fallback with an exact-hash Chromium E2E.
 
 ### Phase C — P2 Code Deduplication & Server Lifecycle Hardening
 - [x] **Fix live-stream drops and stale relay offsets (`internal/server/server.go`):** Live subscribers now receive cancellation-aware backpressure instead of silently dropped chunks. Ring-buffer absolute byte positions make stale post-wrap offsets return an explicit error. Focused normal/race, repeated stress, SSE, and relay-live integration tests pass.
@@ -124,7 +124,7 @@
 ### Phase D — Testing & CI/CD Hardening
 - [x] **Restore Firefox direct WebRTC compatibility:** Preserve mandatory `a=sctp-port` through QR SDP compression. Regression test passes under `-race`; focused Firefox Modes 1/1b pass 2/2 and the full Firefox suite passes 7/7 locally.
 - [x] **Capture incoming WebRTC data channels before signaling awaits:** Register `ondatachannel` immediately after peer creation so fast browsers cannot emit the event before the receiver starts listening; deterministic unit test added and WebKit Mode 1b repeated 10/10 locally.
-- [ ] **Add E2E test for Web Sender `enc=all` HTTP relay fallback:** Verify in Playwright Chromium that a Web Sender session falling back to `streamFileToHTTP` -> `startHTTPDownload` transfers encrypted chunks and saves an exact hash-matched file.
+- [x] **Add E2E test for Web Sender `enc=all` HTTP relay fallback:** `e2e/tests/client-qr.spec.ts` forces receiver WebRTC failure, completes the encrypted relay HTTP transfer, and compares the downloaded SHA-256 with the source; Chromium case 2 passes.
 - [ ] **Add integration tests for `cmd/relay` and `beam receive <code>`:** Test the standalone `relay` binary end-to-end (startup, `/relay/*` + `/api/*`, graceful shutdown) and test `beam receive <relay-url>` against an AES-GCM encrypted relay session.
 - [ ] **Add E2E stream cancellation, resume & multi-browser tests:** Add Playwright tests covering aborted/cancelled downloads (verifying Service Worker / OPFS cleanup and zero leaked goroutines) and verify `webkit` / `firefox` E2E compatibility when Playwright browsers are installed.
 - [ ] **Upgrade CI workflows (`.github/workflows/ci.yml`, `.github/workflows/e2e.yml`):** Enable `go test -race ./...` (on Linux/macOS), `go vet ./...`, `npx tsc --noEmit`, fail-fast exit code propagation, and automated validation of `Dockerfile` / `render.yaml` / `vercel.json`.
@@ -155,14 +155,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 6 proven-dead code cleanup
-Status: browser upload, CLI streaming, AES-GCM frame parsing, and QR generation now each have one authoritative implementation; the proven-dead QR error helper is removed and needs the local gates plus protected review
-Branch and HEAD: `codex/recovery-phase6-dead-code-audit` from `origin/main` at `1af0efa`
-Files changed: `internal/assets/web/app.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Active item: Phase 7 storage and cancellation boundary coverage
+Status: Phase 6 browser/CLI deduplication is merged, the proven-dead QR helper is removed, and the stale `enc=all` checklist is reconciled; the next concrete gap is storage-layer resume/cancellation coverage
+Branch and HEAD: `codex/recovery-phase6-next-dead-code` from `origin/main` at `fe1ddae`
+Files changed: `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
-Evidence/reproducer: `showQRError()` is defined but has no call sites in production or tests and is not exported; the active `renderQRCode()` error handling remains unchanged.
-Tests already run and exact results: the preceding QR branch passed `npm test` (85/85), full Go/TypeScript/build gates, and local Chromium Playwright (10/10). This dead-code branch still requires the local gates and protected review.
-Tests still required: run the full local gates, open a protected PR, and merge only when every required check is green.
+Evidence/reproducer: `showQRError()` was proven unused and removed in merged PR #309. The existing `enc=all` client QR E2E forces WebRTC failure, completes encrypted relay HTTP, and compares the final SHA-256; the stale checklist wording is now corrected.
+Tests already run and exact results: preceding protected PRs #306–#309 passed their full platform checks; the local 10-case Chromium matrix and protected cross-browser matrix both pass.
+Tests still required: this docs-only reconciliation needs protected review; then inspect the next storage/resume/cancellation test gap.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: run the full local gates, commit the proven-dead helper cleanup, open its protected PR, and merge only after every required check is green; then inspect the next dead-code candidate.
+Exact next command or edit: commit the checklist reconciliation, open its protected PR, and merge only after every required check is green; then inspect resume/cancellation boundaries before adding another fix.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
