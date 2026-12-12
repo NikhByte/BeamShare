@@ -363,6 +363,20 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
       await expect(page.locator('#error-msg')).toContainText(/Download failed|Could not reach/i);
 
+      // A failed transfer must not leave resumable metadata or an OPFS temp
+      // file that a later retry could append to accidentally.
+      await expect.poll(async () => page.evaluate(async () => {
+        const root = await (navigator.storage as any).getDirectory();
+        const tempNames: string[] = [];
+        for await (const [name] of root.entries()) {
+          if (name.startsWith('beam_temp')) tempNames.push(name);
+        }
+        return {
+          resume: localStorage.getItem('beam_resume'),
+          tempNames,
+        };
+      }), { timeout: 10000 }).toEqual({ resume: null, tempNames: [] });
+
       const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
       await page.click('#btn-retry');
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
