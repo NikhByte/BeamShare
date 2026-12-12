@@ -169,8 +169,8 @@ Rules:
 
 ### Phase 7 — Build a Test Gate That Matches Reality (P1/P2)
 
-- [ ] Keep the current direct WebRTC, relay-enabled WebRTC, LAN HTTP, relay HTTP, and fallback Chromium tests.
-- [ ] Add Web Sender `enc=all` HTTP relay fallback with exact hash verification.
+- [x] Keep the current direct WebRTC, relay-enabled WebRTC, LAN HTTP, relay HTTP, and fallback Chromium tests: the local 10-case matrix and protected cross-browser matrix remain green.
+- [x] Add Web Sender `enc=all` HTTP relay fallback with exact hash verification: the existing client QR E2E forces WebRTC failure and compares the final download SHA-256.
 - [x] Add encrypted reverse relay upload or explicit-disabled-path tests: jsdom regression proves relay-mode HTTP fallback does not construct or send an XMLHttpRequest and reports the supported alternatives.
 - [ ] Add resume tests at offsets before, at, and after AES-GCM frame boundaries.
 - [ ] Add cancellation tests for OPFS, Service Worker, IndexedDB, file picker, HTTP, relay, and WebRTC.
