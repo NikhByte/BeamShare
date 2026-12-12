@@ -11,6 +11,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
 	"testing"
 )
 
@@ -497,5 +500,43 @@ func TestRelayClient_InvalidKeyUploadFailFast(t *testing.T) {
 				t.Fatalf("expected error for UploadDataAtOffset with %d-byte key, got nil", size)
 			}
 		})
+	}
+}
+
+func TestRegisterWithRetryRecoversAfterFailures(t *testing.T) {
+	var calls int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) < 3 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Write([]byte(`{"session":"s1","sender_token":"t1"}`))
+	}))
+	defer ts.Close()
+
+	c := NewClient(ts.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id, err := c.RegisterWithRetry(ctx, time.Second, BackoffConfig{BaseDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond, Factor: 2})
+	if err != nil || id != "s1" {
+		t.Fatalf("id=%q err=%v", id, err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Fatalf("expected 3 attempts, got %d", got)
+	}
+}
+
+func TestRegisterWithRetryStopsAtDeadline(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer ts.Close()
+
+	c := NewClient(ts.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := c.RegisterWithRetry(ctx, time.Second, BackoffConfig{BaseDelay: 20 * time.Millisecond, MaxDelay: 50 * time.Millisecond, Factor: 2})
+	if err == nil || !strings.Contains(err.Error(), "relay unreachable") {
+		t.Fatalf("expected relay unreachable error, got %v", err)
 	}
 }

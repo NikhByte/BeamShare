@@ -661,3 +661,16 @@ func BenchmarkCompressSDP(b *testing.B) {
 		}
 	}
 }
+
+func TestDetectNATUnknownOnBadTarget(t *testing.T) {
+	if got := DetectNAT("", "192.168.1.2"); got != NATUnknown {
+		t.Fatalf("empty STUN target: got %v, want unknown", got)
+	}
+	// An unknown probe result must not be reported as NAT.
+	if CheckNAT("", "192.168.1.2") {
+		t.Fatal("CheckNAT must not report NAT when the probe cannot run")
+	}
+	if NATMapped.String() != "mapped" || NATNone.String() != "none" || NATUnknown.String() != "unknown" {
+		t.Fatal("unexpected NATStatus strings")
+	}
+}
