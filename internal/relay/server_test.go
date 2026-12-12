@@ -353,6 +353,39 @@ func TestServer_MaxDataHandlersPerSessionReturnsTooManyRequests(t *testing.T) {
 	require.Eventually(t, func() bool { return sess.ActiveDataHandlers() == 0 }, time.Second, 10*time.Millisecond)
 }
 
+func TestServer_RepeatedDataCancellationStress(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+
+	for i := 0; i < 25; i++ {
+		sess := srv.createSession()
+		pr, pw := io.Pipe()
+		sess.SetPipes(pr, pw)
+
+		requestCtx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "/relay/data?session="+sess.ID, bytes.NewReader([]byte("blocked")))
+		req = req.WithContext(requestCtx)
+		response := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			srv.ServeHTTP(response, req)
+			close(done)
+		}()
+
+		require.Eventually(t, func() bool { return sess.ActiveDataHandlers() == 1 }, time.Second, 5*time.Millisecond, "iteration %d did not start data handler", i)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("iteration %d data handler did not stop after cancellation", i)
+		}
+		require.Eventually(t, func() bool {
+			return sess.ActiveDataHandlers() == 0 && sess.DataPipeR == nil && sess.DataPipeW == nil
+		}, time.Second, 5*time.Millisecond, "iteration %d left data ownership behind", i)
+	}
+}
+
 func TestServer_MaxPullersPerSessionReturnsTooManyRequests(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
