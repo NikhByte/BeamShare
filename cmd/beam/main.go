@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -178,7 +179,17 @@ func (c *p2pFileStreamController) Start(parentCtx context.Context, fn func(ctx c
 	}(prevDone)
 }
 
+// configureLogging silences the standard logger unless BEAM_DEBUG is set.
+// The CLI prints user-facing output with fmt; the standard logger is only used
+// for diagnostics by our packages and dependencies (such as zeroconf).
+func configureLogging() {
+	if os.Getenv("BEAM_DEBUG") == "" {
+		log.SetOutput(io.Discard)
+	}
+}
+
 func main() {
+	configureLogging()
 	relayURL = os.Getenv("BEAM_RELAY_URL")
 	receiverURL = os.Getenv("BEAM_RECEIVER_URL")
 
@@ -595,6 +606,35 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 	return nil
 }
 
+// validateSendPath checks that path is a regular file that can be read and
+// returns its absolute path and FileInfo.
+func validateSendPath(path string) (string, os.FileInfo, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil, fmt.Errorf("file not found: %s", absPath)
+		}
+		return "", nil, fmt.Errorf("cannot access '%s': %v", path, err)
+	}
+	if info.IsDir() {
+		name := filepath.Base(filepath.Clean(path))
+		return "", nil, fmt.Errorf("'%s' is a directory; zip it first, e.g. `zip -r %s.zip %s`", path, name, path)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("'%s' is not a regular file", path)
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("cannot read '%s': %v", path, err)
+	}
+	f.Close()
+	return absPath, info, nil
+}
+
 func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout time.Duration) {
 	var isLive bool
 	var fileName string
@@ -606,16 +646,12 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		fileName = "stdin.txt"
 		fileSize = -1
 	} else {
-		absPath, err := filepath.Abs(filePath)
+		absPath, info, err := validateSendPath(filePath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "beam: %v\n", err)
 			os.Exit(1)
 		}
-		fileInfo, err = os.Stat(absPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "beam: file not found: %s\n", absPath)
-			os.Exit(1)
-		}
+		fileInfo = info
 		fileName = fileInfo.Name()
 		fileSize = fileInfo.Size()
 		filePath = absPath
@@ -1221,8 +1257,8 @@ func printHelp() {
 `, version)
 }
 
-func dimStr(s string) string   { return "\033[2m" + s + "\033[0m" }
-func greenStr(s string) string { return "\033[32m" + s + "\033[0m" }
+func dimStr(s string) string   { return ui.Colorize("\033[2m", s) }
+func greenStr(s string) string { return ui.Colorize("\033[32m", s) }
 
 func extractKeyFromURL(u *url.URL) string {
 	if k := u.Query().Get("k"); k != "" {

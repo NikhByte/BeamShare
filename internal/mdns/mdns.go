@@ -18,6 +18,15 @@ import (
 	"github.com/grandcat/zeroconf"
 )
 
+// debugf prints mDNS diagnostics only when BEAM_DEBUG is set, so they do not
+// clutter the CLI output.
+func debugf(format string, args ...interface{}) {
+	if os.Getenv("BEAM_DEBUG") == "" {
+		return
+	}
+	log.Printf("[DEBUG] mdns: "+format, args...)
+}
+
 // ServiceType is the DNS-SD service type for the Beam HTTP server.
 const ServiceType = "_beam._tcp"
 
@@ -68,20 +77,20 @@ func FilterActiveInterfaces(ifaces []net.Interface, addrsFn func(net.Interface) 
 	var active []net.Interface
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 {
-			log.Printf("[DEBUG] skipping interface %s: interface is down", iface.Name)
+			debugf("skipping interface %s: interface is down", iface.Name)
 			continue
 		}
 		if iface.Flags&net.FlagLoopback != 0 {
-			log.Printf("[DEBUG] skipping interface %s: loopback interface", iface.Name)
+			debugf("skipping interface %s: loopback interface", iface.Name)
 			continue
 		}
 		if iface.Flags&net.FlagMulticast == 0 {
-			log.Printf("[DEBUG] skipping interface %s: missing multicast flag", iface.Name)
+			debugf("skipping interface %s: missing multicast flag", iface.Name)
 			continue
 		}
 		addrs, err := addrsFn(iface)
 		if err != nil || len(addrs) == 0 {
-			log.Printf("[DEBUG] skipping interface %s: no addresses found", iface.Name)
+			debugf("skipping interface %s: no addresses found", iface.Name)
 			continue
 		}
 		hasValidIP := false
@@ -108,7 +117,7 @@ func FilterActiveInterfaces(ifaces []net.Interface, addrsFn func(net.Interface) 
 		if hasValidIP {
 			active = append(active, iface)
 		} else {
-			log.Printf("[DEBUG] skipping interface %s: no valid non-loopback/unspecified IP", iface.Name)
+			debugf("skipping interface %s: no valid non-loopback/unspecified IP", iface.Name)
 		}
 	}
 	return active
@@ -214,13 +223,13 @@ func (b *Broadcaster) Start() error {
 
 	ifaces, err := ifacesFn()
 	if err != nil {
-		log.Printf("[DEBUG] failed to list network interfaces: %v", err)
+		debugf("failed to list network interfaces: %v", err)
 		return fmt.Errorf("mdns register: failed to get network interfaces: %w", err)
 	}
 
 	activeIfaces := FilterActiveInterfaces(ifaces, addrsFn)
 	if len(activeIfaces) == 0 {
-		log.Printf("[DEBUG] no active multicast-capable interfaces found for mDNS")
+		debugf("no active multicast-capable interfaces found for mDNS")
 		return fmt.Errorf("mdns register: no active multicast network interfaces found")
 	}
 

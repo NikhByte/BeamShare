@@ -2822,3 +2822,9 @@ func TestConcurrentMetaAndDownloadWithUpdateSharedFile(t *testing.T) {
 	close(stopCh)
 	wg.Wait()
 }
+
+func TestNewRejectsDirectory(t *testing.T) {
+	if _, err := New(t.TempDir(), 0); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected New to reject a directory, got %v", err)
+	}
+}

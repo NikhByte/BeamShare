@@ -82,6 +82,9 @@ func New(filePath string, bufferSize int) (*Server, error) {
 		if err != nil {
 			return nil, fmt.Errorf("stat file: %w", err)
 		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("not a regular file: %s", filePath)
+		}
 		fileName = filepath.Base(filePath)
 		fileSize = info.Size()
 	} else {
