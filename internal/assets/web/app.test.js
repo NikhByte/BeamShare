@@ -730,6 +730,48 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.deepEqual(Array.from(receivedChunks[1]), Array.from(chunk2));
   });
 
+  test('AES-GCM frame parser handles fragmented frames and rejects malformed EOF', async () => {
+    const { webcrypto } = require('node:crypto');
+    const key = await webcrypto.subtle.generateKey(
+      { name: 'AES-GCM', length: 256 },
+      true,
+      ['encrypt', 'decrypt']
+    );
+    const encryptFrame = async (chunk) => {
+      const nonce = webcrypto.getRandomValues(new Uint8Array(12));
+      const ciphertext = await webcrypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: nonce },
+        key,
+        chunk
+      );
+      const frame = new Uint8Array(4 + 12 + ciphertext.byteLength);
+      new DataView(frame.buffer).setUint32(0, frame.length - 4, false);
+      frame.set(nonce, 4);
+      frame.set(new Uint8Array(ciphertext), 16);
+      return frame;
+    };
+
+    const frame1 = await encryptFrame(new Uint8Array([1, 2, 3]));
+    const frame2 = await encryptFrame(new Uint8Array([4, 5]));
+    const combined = new Uint8Array(frame1.length + frame2.length);
+    combined.set(frame1);
+    combined.set(frame2, frame1.length);
+    const received = [];
+    const parser = new app.AESGCMFrameParser(key, (chunk) => received.push(Array.from(chunk)));
+
+    await parser.push(combined.slice(0, 7));
+    await parser.push(combined.slice(7));
+    await parser.finish();
+    assert.deepEqual(received, [[1, 2, 3], [4, 5]]);
+
+    const malformed = new app.AESGCMFrameParser(key);
+    await assert.rejects(malformed.push(new Uint8Array([0, 0, 0, 27])), /Invalid AES-GCM frame/);
+
+    const incomplete = new app.AESGCMFrameParser(key);
+    await incomplete.push(frame1.slice(0, -1));
+    await assert.rejects(incomplete.finish(), /Incomplete encrypted frame/);
+  });
+
   test('WebRTC Receiver AES-GCM Decryption and Chunk Queueing', async () => {
     const key = await global.crypto.subtle.generateKey(
       { name: 'AES-GCM', length: 256 },

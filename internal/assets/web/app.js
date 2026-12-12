@@ -2093,8 +2093,10 @@ class SequentialChunkQueue {
   }
 }
 
-// ── WebRTC Stream Decrypter ────────────────────────────────────────────────────
-class WebRTCStreamDecrypter {
+// ── AES-GCM frame parser ───────────────────────────────────────────────────────
+// Both HTTP and WebRTC encrypted transfers use the same length-prefixed frame
+// format: [4-byte big-endian payload length][12-byte nonce][ciphertext+tag].
+class AESGCMFrameParser {
   constructor(keyOrOptions, onChunk, onError) {
     if (keyOrOptions && typeof keyOrOptions === 'object' && !('algorithm' in keyOrOptions)) {
       this.key = keyOrOptions.key || null;
@@ -2109,10 +2111,13 @@ class WebRTCStreamDecrypter {
     this.buffer = new Uint8Array(0);
     this.isProcessing = false;
     this.hasError = false;
+    this.error = null;
+    this.processingPromise = null;
   }
 
-  write(chunk) {
-    if (this.hasError || !chunk) return;
+  async write(chunk) {
+    if (this.hasError) throw this.error;
+    if (!chunk) return;
 
     let data;
     if (chunk instanceof Uint8Array) {
@@ -2127,12 +2132,7 @@ class WebRTCStreamDecrypter {
 
     if (!this.key) {
       if (this.onChunk) {
-        try {
-          this.onChunk(data);
-        } catch (err) {
-          this.hasError = true;
-          if (this.onError) this.onError(err);
-        }
+        await this.onChunk(data);
       }
       return;
     }
@@ -2142,33 +2142,42 @@ class WebRTCStreamDecrypter {
     newBuf.set(data, this.buffer.length);
     this.buffer = newBuf;
 
-    this._startProcessing();
+    await this._startProcessing();
   }
 
   push(chunk) { return this.write(chunk); }
   processChunk(chunk) { return this.write(chunk); }
   enqueue(chunk) { return this.write(chunk); }
 
+  async finish() {
+    if (this.hasError) throw this.error;
+    await this._startProcessing();
+    if (this.buffer.length > 0) {
+      throw this._fail(new Error('Incomplete encrypted frame remaining at EOF'));
+    }
+  }
+
   _startProcessing() {
-    if (this.isProcessing || this.hasError) return;
+    if (this.hasError) return Promise.reject(this.error);
+    if (this.isProcessing) return this.processingPromise;
     this.isProcessing = true;
-    this._processLoop();
+    this.processingPromise = this._processLoop().finally(() => {
+      this.isProcessing = false;
+      this.processingPromise = null;
+    });
+    return this.processingPromise;
   }
 
   async _processLoop() {
     while (this.buffer.length >= 4) {
-      if (this.hasError) break;
+      if (this.hasError) throw this.error;
 
       const dv = new DataView(this.buffer.buffer, this.buffer.byteOffset, this.buffer.byteLength);
       const frameLen = dv.getUint32(0, false);
 
       const maxFrameSize = 1024 * 1024;
       if (frameLen < 28 || frameLen > maxFrameSize) {
-        const err = new Error(`Invalid AES-GCM frame length header: ${frameLen} bytes`);
-        this.hasError = true;
-        this.buffer = new Uint8Array(0);
-        if (this.onError) this.onError(err);
-        break;
+        throw this._fail(new Error(`Invalid AES-GCM frame length header: ${frameLen} bytes`));
       }
 
       if (this.buffer.length < 4 + frameLen) {
@@ -2190,10 +2199,7 @@ class WebRTCStreamDecrypter {
           ciphertext
         );
       } catch (err) {
-        this.hasError = true;
-        this.buffer = new Uint8Array(0);
-        if (this.onError) this.onError(err);
-        break;
+        throw this._fail(err);
       }
 
       const plaintext = new Uint8Array(decryptedBuffer);
@@ -2201,17 +2207,25 @@ class WebRTCStreamDecrypter {
         try {
           await this.onChunk(plaintext);
         } catch (err) {
-          this.hasError = true;
-          this.buffer = new Uint8Array(0);
-          if (this.onError) this.onError(err);
-          break;
+          throw this._fail(err);
         }
       }
     }
+  }
 
-    this.isProcessing = false;
+  _fail(err) {
+    this.hasError = true;
+    this.error = err;
+    this.buffer = new Uint8Array(0);
+    if (this.onError) {
+      try { this.onError(err); } catch (_) { /* preserve the original failure */ }
+    }
+    return err;
   }
 }
+
+// Keep the old export name for callers that used the WebRTC-specific class.
+const WebRTCStreamDecrypter = AESGCMFrameParser;
 
 // ── IndexedDB Buffering ────────────────────────────────────────────────────────
 const IDB_NAME = 'GazeTransferDB';
@@ -3125,54 +3139,25 @@ async function startHTTPDownload() {
 
     const reader = res.body.getReader();
     let received = initialOffset;
-    let encBuffer = new Uint8Array(0);
+    const frameParser = decryptionKey ? new AESGCMFrameParser(decryptionKey, async (decValue) => {
+      if (diskWritableStream) {
+        await diskWritableStream.write(decValue);
+      } else if (swPipePort) {
+        swPipePort.postMessage(decValue);
+      } else if (useIndexedDB) {
+        await storeChunkIDB(decValue);
+      } else {
+        receivedChunks.push(decValue);
+      }
+      received += decValue.length;
+    }) : null;
 
     while (true) {
       const { done, value } = await reader.read();
 
       if (value && value.length > 0) {
         if (decryptionKey) {
-          let newBuffer = new Uint8Array(encBuffer.length + value.length);
-          newBuffer.set(encBuffer, 0);
-          newBuffer.set(value, encBuffer.length);
-          encBuffer = newBuffer;
-
-          while (encBuffer.length >= 4) {
-            const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
-            const frameLen = dv.getUint32(0, false);
-            const maxFrameSize = 1024 * 1024; // 1MB maximum frame limit
-            if (frameLen < 28 || frameLen > maxFrameSize) {
-              console.error("Invalid encrypted frame size:", frameLen);
-              encBuffer = new Uint8Array(0);
-              throw new Error("Invalid encrypted frame size: " + frameLen);
-            }
-            if (encBuffer.length >= 4 + frameLen) {
-              const frame = encBuffer.slice(4, 4 + frameLen);
-              encBuffer = encBuffer.slice(4 + frameLen);
-              
-              const nonce = new Uint8Array(frame.subarray(0, 12));
-              const ciphertext = new Uint8Array(frame.subarray(12));
-              const decrypted = await crypto.subtle.decrypt(
-                { name: "AES-GCM", iv: nonce },
-                decryptionKey,
-                ciphertext
-              );
-              const decValue = new Uint8Array(decrypted);
-              
-              if (diskWritableStream) {
-                await diskWritableStream.write(decValue);
-              } else if (swPipePort) {
-                swPipePort.postMessage(decValue);
-              } else if (useIndexedDB) {
-                await storeChunkIDB(decValue);
-              } else {
-                receivedChunks.push(decValue);
-              }
-              received += decValue.length;
-            } else {
-              break;
-            }
-          }
+          await frameParser.push(value);
         } else {
           if (diskWritableStream) {
             await diskWritableStream.write(value);
@@ -3196,6 +3181,10 @@ async function startHTTPDownload() {
       }
 
       if (done) break;
+    }
+
+    if (frameParser) {
+      await frameParser.finish();
     }
 
     if (totalBytes > 0 && received < totalBytes) {
@@ -3566,7 +3555,6 @@ async function startWebRTC() {
         }
       }
 
-      let encBuffer = new Uint8Array(0);
       let msgChain = Promise.resolve();
       let transferFailed = false;
 
@@ -3605,6 +3593,9 @@ async function startWebRTC() {
           }
         }
       });
+      const frameParser = decryptionKey ? new AESGCMFrameParser(decryptionKey, (decValue) => {
+        chunkQueue.enqueue(decValue);
+      }) : null;
 
       dc.onmessage = (e) => {
         msgChain = msgChain.then(async () => {
@@ -3613,9 +3604,7 @@ async function startWebRTC() {
           }
           if (typeof e.data === 'string') {
             if (e.data === "EOF") {
-              if (decryptionKey && encBuffer.length > 0) {
-                throw new Error("Incomplete encrypted frame remaining at EOF");
-              }
+              if (frameParser) await frameParser.finish();
               chunkQueue.enqueueEOF();
               try {
                 await chunkQueue.drain();
@@ -3650,42 +3639,7 @@ async function startWebRTC() {
           const value = new Uint8Array(e.data);
 
           if (decryptionKey) {
-            let newBuffer = new Uint8Array(encBuffer.length + value.length);
-            newBuffer.set(encBuffer, 0);
-            newBuffer.set(value, encBuffer.length);
-            encBuffer = newBuffer;
-
-            while (encBuffer.length >= 4) {
-              const dv = new DataView(encBuffer.buffer, encBuffer.byteOffset, encBuffer.byteLength);
-              const frameLen = dv.getUint32(0, false);
-              const maxFrameSize = 1024 * 1024;
-              if (frameLen < 28 || frameLen > maxFrameSize) {
-                throw new Error("Invalid encrypted frame size: " + frameLen);
-              }
-              if (encBuffer.length >= 4 + frameLen) {
-                const frame = encBuffer.slice(4, 4 + frameLen);
-                encBuffer = encBuffer.slice(4 + frameLen);
-
-                const nonce = new Uint8Array(frame.subarray(0, 12));
-                const ciphertext = new Uint8Array(frame.subarray(12));
-
-                let decrypted;
-                try {
-                  decrypted = await crypto.subtle.decrypt(
-                    { name: "AES-GCM", iv: nonce },
-                    decryptionKey,
-                    ciphertext
-                  );
-                } catch (decErr) {
-                  throw new Error("Decryption failed: " + (decErr.message || String(decErr)));
-                }
-
-                const decValue = new Uint8Array(decrypted);
-                chunkQueue.enqueue(decValue);
-              } else {
-                break;
-              }
-            }
+            await frameParser.push(value);
           } else {
             chunkQueue.enqueue(value);
           }
@@ -5752,6 +5706,7 @@ if (typeof module !== 'undefined' && module.exports) {
     generateQRCodeDataURL,
     generateClientQRCodeDataURL,
     SequentialChunkQueue,
+    AESGCMFrameParser,
     WebRTCStreamDecrypter,
     decompressOffer,
     setState,
