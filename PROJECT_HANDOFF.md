@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 4 data-loss/cancellation audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, and deterministic browser cancellation cleanup. The next active item is exact-hash verification across normal, resumed, retried, cancelled, and fallback transfers. No Jules PR is in scope.
+- **Current Phase:** Recovery Phase 5 lifecycle/concurrency audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, exact-hash coverage, and live-stream backpressure/offset handling. The relay session-state contract, authenticated active-transfer expiry refresh, and restart-safe sweeper behavior are complete; the next active item is owner/cancellation auditing. No Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -55,20 +55,22 @@
 - **Browser-to-CLI Relay Reverse Upload Safety (2026-12-11):** Traced the relay reverse-upload path and confirmed browser multipart bytes are plaintext to the relay while the CLI saves the raw pull stream. Disabled only that unsafe HTTP fallback with a visible error; direct WebRTC and direct LAN HTTP remain available. Added a jsdom regression proving no XMLHttpRequest is attempted, with no new transport or speculative fallback.
 - **Concurrent Reverse Upload Identity (2026-12-11):** `/api/upload` now returns `409 Conflict` when a session already owns an upload pipe and leaves the original pipe untouched. This prevents the poll filename and pull byte stream from being paired across concurrent requests. Updated stale replacement tests; focused relay race and full repository race gates pass.
 - **Relay Abuse/Auth/Isolation Gate (2026-12-11):** Added table-driven tests for missing and cross-session tokens on state, poll, data, and pull, plus an HTTP registration-cap test proving a busy single-slot relay returns 503 without evicting the active session. Focused normal and race tests pass.
+- **Live Stream Reliability (2026-12-11):** Replaced silent non-blocking live-client drops with cancellation-aware backpressure. `RingBuffer` now tracks absolute byte positions and `NewLiveStreamReader` rejects offsets outside the retained complete-line range instead of silently skipping data after wraparound. Added queue-drain, stale-offset, SSE, relay-live, and repeated race coverage.
 
 ## 3. Current State & Blockers
 
-- **Working (verified on the current sender-auth branch; not yet merged):**
+- **Working (verified on `origin/main` at `83c32f5` and the current owner-audit branch):**
   - `go vet ./...`
-  - `npm test` — 74/74 JS unit tests passing across 5 suites
+  - `npm test` — 83/83 JS unit tests passing across 5 suites
   - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
   - `npx tsc --noEmit` — clean
-  - `npx playwright test --config=.playwright.local.config.ts --output=/tmp/beamshare-playwright-results-3` — 7/7 Chromium E2E scenarios passing (Client QR, Mode 1, Mode 1b, Mode 2, Mode 2b, Mode 3, Mode 4)
+  - `npx playwright test --config=.playwright.local.config.ts` — 8/8 Chromium E2E scenarios passing on the merged cancellation-policy commit (Client QR, Web Sender fallback, Modes 1, 1b, 2, 2b, 3, 4)
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
-  - Continuation working tree: `npm test` — 75/75; `npx tsc --noEmit` — clean; `go test -race -count=1 ./...` — all packages pass; local Chromium Playwright matrix — 7/7 pass.
-  - Sender-auth/session-bound focused verification: `go test ./internal/relay -count=1` and `go test -race ./internal/relay -count=1` — pass; missing/wrong sender tokens return 401, valid sender state returns 200, receiver metadata remains accessible without sender credentials, idle eviction and busy-cap rejection pass.
+  - Exact-hash branch focused verification: resumed OPFS/LAN HTTP and aborted-then-retried LAN HTTP Playwright tests pass 2/2 in Chromium; the protected cross-browser run passed its 36 applicable cases and skips only these two browser-specific fixtures because WebKit/mobile Safari lack equivalent OPFS/abort behavior.
+  - Live-stream focused verification: server and integration live tests pass under `-race`, including 10 repetitions of the live-stream suite.
+  - The merged cancellation/exact-hash gates passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 83/83, and local Chromium 10/10.
 - **Broken / In-Progress:**
-  - The previous WebKit/data-channel work is merged and protected on `main`; the active unmerged work is this sender-auth branch. No known core transfer regression is introduced by the token change; full race, TypeScript, and local Chromium gates remain required before opening its PR.
+  - The previous WebKit/data-channel, relay-security, cancellation-policy, exact-hash, live-stream, lifecycle documentation, atomic upload identity, authenticated lease, sweeper lifecycle, poller ownership, stale-poll, and stress work is merged and protected on `main`; the active unmerged work hardens standalone relay HTTP lifecycle.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
@@ -98,12 +100,23 @@
 - [x] **Disable unsafe browser-to-CLI relay reverse upload (`internal/assets/web/app.js`):** Relay-mode HTTP reverse upload now fails visibly before creating an XHR because the current relay path is plaintext to the relay; direct WebRTC and LAN HTTP remain available, and the capability matrix is explicit.
 - [x] **Prevent concurrent reverse-upload identity mismatch (`internal/relay/server.go`):** Reject active-session upload replacement with `409 Conflict` and preserve the existing pipe/filename pairing; focused normal/race tests cover rejection and pipe identity.
 - [x] **Define browser cancellation cleanup (`internal/assets/web/app.js`):** Failed or cancelled transfers clear `beam_resume`, abort active direct-to-disk writers when supported, terminate the active Service Worker pipe, and retain the existing OPFS/IndexedDB temporary-file cleanup. The user receives an explicit error and no partial output is presented as complete; focused jsdom coverage passes 74/74.
+- [x] **Verify exact transfer hashes (`e2e/tests/transfer-matrix.spec.ts`):** Existing normal/direct, relay, and automatic-fallback tests compare SHA-256. Added a real OPFS-prefix resume test and an aborted-first-download/retry test; both pass locally and compare the final download with the source hash.
 - [ ] **Audit cross-origin PNA & token handling (`internal/server/server.go`, `internal/assets/web/app.js`):** Verify `Access-Control-Request-Private-Network` / `Access-Control-Allow-Private-Network` handling for authenticated `--receiver` / public relay -> LAN HTTP requests (`server.go` currently wraps both `ServeHTTP` and individual handlers in `AuthMiddleware`), check `sessionStorage` / URL `?token=` stripping so tokens don't leak in browser history/Referrer headers, and verify `handleUploadFile` HTTP path (`app.js`) works reliably across browsers and retries.
 - [ ] **Audit & fix browser relay upload reliability (`internal/assets/web/app.js`):** `[x]` Added tested request-body-stream detection plus TypeError-only XHR fallback. `[x]` Disabled the unsafe browser-to-CLI relay reverse-upload fallback with a visible error and documented direct WebRTC/LAN alternatives. `[ ]` Add Web Sender `enc=all` HTTP fallback E2E coverage.
 
 ### Phase C — P2 Code Deduplication & Server Lifecycle Hardening
-- [ ] **Harden standalone relay server lifecycle (`cmd/relay/main.go`, `internal/relay/server.go`):** Replace bare `http.ListenAndServe` in `cmd/relay/main.go` with an `http.Server` with `ReadHeaderTimeout` / `IdleTimeout` and graceful `SIGINT`/`SIGTERM` shutdown calling `srv.Stop()`. In `internal/relay/server.go`, make `Stop()` + `startSweeperLocked()` restart-safe (don't reuse a closed `stopChan`) and refresh `sess.expiresAt` while an active transfer is streaming so long transfers aren't aborted by `sessionTTL`.
-- [ ] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Make `handleUploadFile()` in `app.js` delegate its WebRTC branch to `uploadFileP2P()` (respecting SCTP chunk size limits and `try/catch` error UI) instead of duplicating the chunk loop; unify `streamFileP2P` + `cmd/beam/main_test.go` onto `streamFile` (or `internal/p2p.StreamSender`) so only one battle-tested P2P file streamer exists.
+- [x] **Fix live-stream drops and stale relay offsets (`internal/server/server.go`):** Live subscribers now receive cancellation-aware backpressure instead of silently dropped chunks. Ring-buffer absolute byte positions make stale post-wrap offsets return an explicit error. Focused normal/race, repeated stress, SSE, and relay-live integration tests pass.
+- [x] **Document relay session lifecycle (`docs/RELAY_SESSION_LIFECYCLE.md`):** Recorded the observable registered/waiting/signaling/transferring/cancelling/complete/expired/closed states, legal transitions, ownership rules, and known limits without adding a speculative state enum or changing transport behavior.
+- [x] **Keep relay upload identity atomic (`internal/relay/server.go`):** Upload poll notifications now carry the filename and matching pipe endpoints together; stale queued notifications are removed when their pair closes, and pull consumes the same request identity. Focused normal/race coverage proves a cancelled upload cannot poison the next filename/pipe pairing.
+- [x] **Refresh authenticated relay transfer leases (`internal/relay/server.go`):** Registered sender-token sessions renew their expiry through an owned heartbeat while `/relay/data` or `/relay/pull` is active; activity writes refresh immediately, and tokenless legacy in-process sessions retain absolute TTL behavior. Focused expiry/teardown tests pass normally, under race, and the authenticated lease test passes 20× under race.
+- [x] **Make relay sweepers restart-safe (`internal/relay/server.go`):** Each sweeper generation captures its own stop channel; `Stop()` is idempotent, waits for old sweeper goroutines, clears the closed channel, and permits a later start to create fresh tickers. Focused normal/race stress coverage passes.
+- [x] **Release immediate relay download poll slots (`internal/relay/server.go`):** Register poller-slot cleanup before the immediate-download fast path returns, so repeated sender polls cannot consume `MaxPollersPerSession`. A focused normal test and 20× race run pass.
+- [x] **Abort stale browser sender polls (`internal/assets/web/app.js`):** Sender polling now owns an `AbortController`, captures the session/token generation, aborts on Stop, and ignores late responses or retry timers from an older share. A focused jsdom regression proves an aborted old response cannot call the peer connection.
+- [x] **Repeat relay cancellation stress (`internal/relay/server_test.go`):** A bounded 25-iteration stress regression repeatedly cancels a blocked `/relay/data` writer and verifies the handler slot and both data-pipe owners are released; the focused lifecycle trio passes 20× under `-race`.
+- [x] **Harden standalone relay server lifecycle (`cmd/relay/main.go`):** Use an `http.Server` with `ReadHeaderTimeout` / `IdleTimeout`, run it under a signal-aware lifecycle, and gracefully call `Shutdown` followed by `relay.Server.Stop()` on `SIGINT`/`SIGTERM`. Configuration coverage passes.
+- [x] **Deduplicate browser WebRTC upload (`internal/assets/web/app.js`):** `handleUploadFile()` now delegates its WebRTC branch to the tested `uploadFileP2P()` path with visible error handling.
+- [x] **Deduplicate CLI WebRTC streaming (`cmd/beam/main.go`, `cmd/beam/main_test.go`):** Removed the unused duplicate `streamFileP2P` algorithm and its semaphore; the existing CLI tests now exercise the production `streamFile()` implementation directly.
+- [x] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Browser WebRTC uploads now delegate to `uploadFileP2P()`, and CLI streaming tests now exercise the production `streamFile()` implementation, so both paths have one authoritative implementation.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
 
 ### Phase D — Testing & CI/CD Hardening
@@ -140,14 +153,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 4 exact-hash verification for normal, resumed, retried, cancelled, and fallback transfers
-Status: not-started; deterministic browser cancellation cleanup is complete on the current isolated branch
-Branch and HEAD: `codex/recovery-phase4-cancellation-policy` from `origin/main` at `3bd7d5d`
+Active item: Phase 6 QR generation path deduplication
+Status: browser upload, CLI streaming, and AES-GCM frame parsing now have one authoritative implementation; the parser branch passed all local gates and is ready for protected review
+Branch and HEAD: `codex/recovery-phase6-frame-parser` from `origin/main` at `41e0321`
 Files changed: `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
-Invariant being protected: cancellation must produce an explicit, documented partial-file outcome—either safe resumable state or deterministic cleanup—and must never present truncated bytes as a completed transfer.
-Evidence/reproducer: `showError` previously left stale `beam_resume` metadata and could leave an active Service Worker pipe or direct-to-disk writer alive after a failed transfer. The new jsdom regression proves resume metadata is removed and the cancellation error is visible.
-Tests already run and exact results: `node --test internal/assets/web/app.test.js` passes 74/74, including the new cancellation cleanup regression.
-Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, merge only when all required checks pass, then implement exact-hash coverage before changing unrelated code.
+Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
+Evidence/reproducer: HTTP and WebRTC receivers each had their own AES-GCM frame buffer/decrypt loop. `AESGCMFrameParser` now owns framing, the 1 MiB limit, nonce extraction, decryption, fragmentation, and EOF validation; the old WebRTC export name remains an alias for compatibility.
+Tests already run and exact results: `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, `npm test` (85/85), `tsc --noEmit`, both Go builds, and local Chromium Playwright (10/10) pass. Parser coverage includes fragmented frames, malformed length, and incomplete EOF.
+Tests still required: open a protected PR and merge only when every required check is green.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: run the full local gates, commit the cancellation-policy item on this isolated branch, open its protected PR, and merge only after every required check is green.
+Exact next command or edit: commit the parser consolidation, open its protected PR, and merge only after every required check is green; then inspect the QR generation duplicate.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.

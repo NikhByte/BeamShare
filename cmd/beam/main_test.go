@@ -313,7 +313,7 @@ func TestWebRTCSenderGoroutineDeduplicationAndBackpressure(t *testing.T) {
 							return sendText(ctx, s)
 						},
 					}
-					streamFileP2P(ctx, syncedDC, filePath, filepath.Base(filePath), fileSize, reqOffset)
+					_ = streamFile(ctx, syncedDC, filePath, filepath.Base(filePath), fileSize, reqOffset)
 				}(ctx, cancel, reqOffset)
 			}
 		})
@@ -583,7 +583,9 @@ func TestStreamFileP2P_MemoryIsolation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	streamFileP2P(ctx, mockDC, tmpFile.Name(), "test.bin", int64(len(content)), 0)
+	if err := streamFile(ctx, mockDC, tmpFile.Name(), "test.bin", int64(len(content)), 0); err != nil {
+		t.Fatalf("streamFile failed: %v", err)
+	}
 
 	mockDC.mu.Lock()
 	defer mockDC.mu.Unlock()
@@ -627,7 +629,7 @@ func TestStreamFileP2P_ContextCancellationOnDuplicateOffset(t *testing.T) {
 	// Start stream 1 in goroutine
 	done1 := make(chan struct{})
 	go func() {
-		streamFileP2P(ctx1, mockDC1, tmpFile.Name(), "big.bin", int64(len(bigContent)), 0)
+		_ = streamFile(ctx1, mockDC1, tmpFile.Name(), "big.bin", int64(len(bigContent)), 0)
 		close(done1)
 	}()
 
@@ -649,7 +651,9 @@ func TestStreamFileP2P_ContextCancellationOnDuplicateOffset(t *testing.T) {
 	defer cancel2()
 
 	// Stream 2 runs to completion from offset 1024
-	streamFileP2P(ctx2, mockDC2, tmpFile.Name(), "big.bin", int64(len(bigContent)), 1024)
+	if err := streamFile(ctx2, mockDC2, tmpFile.Name(), "big.bin", int64(len(bigContent)), 1024); err != nil {
+		t.Fatalf("streamFile failed: %v", err)
+	}
 
 	mockDC2.mu.Lock()
 	defer mockDC2.mu.Unlock()
@@ -700,7 +704,7 @@ func TestStreamFileP2P_HybridBackpressure(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		streamFileP2P(ctx, mockDC, tmpFile.Name(), "bp.bin", int64(len(content)), 0)
+		_ = streamFile(ctx, mockDC, tmpFile.Name(), "bp.bin", int64(len(content)), 0)
 		close(done)
 	}()
 
@@ -766,7 +770,7 @@ func TestStreamFileP2P_EOFFlush(t *testing.T) {
 	flushStarted := time.Now()
 	done := make(chan struct{})
 	go func() {
-		streamFileP2P(ctx, mockDC, tmpFile.Name(), "eof.bin", int64(len(content)), 0)
+		_ = streamFile(ctx, mockDC, tmpFile.Name(), "eof.bin", int64(len(content)), 0)
 		close(done)
 	}()
 
@@ -917,7 +921,7 @@ func TestWebRTC_SenderDeduplicationAndChecksum(t *testing.T) {
 	fileSize := int64(300 * 1024)
 	payload := make([]byte, fileSize)
 	for i := range payload {
-		payload[i] = byte((i * 31 + 17) % 256)
+		payload[i] = byte((i*31 + 17) % 256)
 	}
 	expectedHash := sha256.Sum256(payload)
 

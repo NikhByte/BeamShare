@@ -28,6 +28,15 @@ type DownloadRequest struct {
 	Range  string `json:"range,omitempty"`
 }
 
+// uploadRequest keeps the filename notification and its pipe endpoints
+// together. The sender poll and pull handlers must never reconstruct that
+// identity from separate channel/field reads.
+type uploadRequest struct {
+	filename string
+	reader   *io.PipeReader
+	writer   *io.PipeWriter
+}
+
 type Session struct {
 	ID          string
 	SenderToken string
@@ -37,10 +46,11 @@ type Session struct {
 	Meta        map[string]interface{}
 
 	AnswerReady  chan string
-	UploadReq    chan string
+	UploadReq    chan *uploadRequest
 	UploadPipeR  *io.PipeReader
 	UploadPipeW  *io.PipeWriter
 	uploadCancel func()
+	activeUpload *uploadRequest
 
 	DataPipeR *io.PipeReader
 	DataPipeW *io.PipeWriter
@@ -130,6 +140,7 @@ func (s *Session) Close(err error) {
 		close(s.UploadReq)
 	}
 	s.closePipesIfMatchLocked(nil, nil, err)
+	s.activeUpload = nil
 	s.pendingDownload = nil
 	if s.downloadNotify != nil {
 		select {
@@ -228,14 +239,38 @@ func (s *Session) DownloadQueueLen() int {
 func (s *Session) NotifyUpload(filename string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.UploadReq == nil {
+	if s.activeUpload == nil || s.activeUpload.filename != filename {
+		return false
+	}
+	return s.notifyUploadLocked(s.activeUpload)
+}
+
+func (s *Session) notifyUploadLocked(req *uploadRequest) bool {
+	if s.closed || s.UploadReq == nil || req == nil {
 		return false
 	}
 	select {
-	case s.UploadReq <- filename:
+	case s.UploadReq <- req:
 		return true
 	default:
 		return false
+	}
+}
+
+func (s *Session) discardUploadNotificationLocked(req *uploadRequest) {
+	if req == nil || s.UploadReq == nil {
+		return
+	}
+	select {
+	case queued, ok := <-s.UploadReq:
+		if !ok || queued == req {
+			return
+		}
+		select {
+		case s.UploadReq <- queued:
+		default:
+		}
+	default:
 	}
 }
 
@@ -331,11 +366,14 @@ func (s *Session) closeDataPipesLocked(err error) {
 }
 
 func (s *Session) closeUploadPipesLocked(err error) {
+	activeUpload := s.activeUpload
 	if s.uploadCancel != nil {
 		s.uploadCancel()
 		s.uploadCancel = nil
 	}
 	closePipePairWithErr(&s.UploadPipeR, &s.UploadPipeW, err)
+	s.activeUpload = nil
+	s.discardUploadNotificationLocked(activeUpload)
 }
 
 func (s *Session) closePipesIfMatchLocked(pr *io.PipeReader, pw *io.PipeWriter, err error) {
@@ -455,6 +493,7 @@ type Server struct {
 	stopChan                  chan struct{}
 	ticker                    *time.Ticker
 	rateLimitTicker           *time.Ticker
+	sweeperMu                 sync.Mutex
 	wg                        sync.WaitGroup
 	SessionIDGenerator        func() string
 	mu                        sync.Mutex
@@ -496,6 +535,8 @@ func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
 }
 
 func (s *Server) startSweeper() {
+	s.sweeperMu.Lock()
+	defer s.sweeperMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.startSweeperLocked()
@@ -509,19 +550,20 @@ func (s *Server) startSweeperLocked() {
 	if s.cleanupInterval > 0 && s.ticker == nil {
 		ticker := time.NewTicker(s.cleanupInterval)
 		s.ticker = ticker
+		stopChan := s.stopChan
 
 		s.wg.Add(1)
-		go func() {
+		go func(stop <-chan struct{}) {
 			defer s.wg.Done()
 			for {
 				select {
 				case <-ticker.C:
 					s.SweepExpiredSessions()
-				case <-s.stopChan:
+				case <-stop:
 					return
 				}
 			}
-		}()
+		}(stopChan)
 	}
 
 	rlInterval := s.rateLimitCleanupInterval
@@ -536,23 +578,26 @@ func (s *Server) startSweeperLocked() {
 	if rlInterval > 0 && s.rateLimitTicker == nil {
 		rlTicker := time.NewTicker(rlInterval)
 		s.rateLimitTicker = rlTicker
+		stopChan := s.stopChan
 
 		s.wg.Add(1)
-		go func() {
+		go func(stop <-chan struct{}) {
 			defer s.wg.Done()
 			for {
 				select {
 				case <-rlTicker.C:
 					s.SweepExpiredFailedAttempts()
-				case <-s.stopChan:
+				case <-stop:
 					return
 				}
 			}
-		}()
+		}(stopChan)
 	}
 }
 
 func (s *Server) Stop() {
+	s.sweeperMu.Lock()
+	defer s.sweeperMu.Unlock()
 	s.mu.Lock()
 	if s.ticker != nil {
 		s.ticker.Stop()
@@ -563,11 +608,8 @@ func (s *Server) Stop() {
 		s.rateLimitTicker = nil
 	}
 	if s.stopChan != nil {
-		select {
-		case <-s.stopChan:
-		default:
-			close(s.stopChan)
-		}
+		close(s.stopChan)
+		s.stopChan = nil
 	}
 	s.mu.Unlock()
 	s.wg.Wait()
@@ -599,27 +641,26 @@ func (s *Server) SweepExpiredSessions() {
 			expired = append(expired, expiredEntry{id: id, sess: sess})
 		}
 	}
-	s.mu.Unlock()
-
 	for _, entry := range expired {
-		entry.sess.Close(fmt.Errorf("session expired"))
-	}
-
-	if len(expired) > 0 {
-		s.mu.Lock()
-		for _, entry := range expired {
-			if s.sessions[entry.id] == entry.sess {
-				delete(s.sessions, entry.id)
-				if s.expiredSessions == nil {
-					s.expiredSessions = make(map[string]time.Time)
-				}
-				if len(s.expiredSessions) < maxFailedAttemptsEntries {
-					s.expiredSessions[entry.id] = now
-				}
-			}
+		if s.sessions[entry.id] != entry.sess {
+			continue
 		}
-		s.mu.Unlock()
+		entry.sess.mu.Lock()
+		stillExpired := !entry.sess.closed && !entry.sess.expiresAt.IsZero() && now.After(entry.sess.expiresAt)
+		entry.sess.mu.Unlock()
+		if !stillExpired {
+			continue
+		}
+		entry.sess.Close(fmt.Errorf("session expired"))
+		delete(s.sessions, entry.id)
+		if s.expiredSessions == nil {
+			s.expiredSessions = make(map[string]time.Time)
+		}
+		if len(s.expiredSessions) < maxFailedAttemptsEntries {
+			s.expiredSessions[entry.id] = now
+		}
 	}
+	s.mu.Unlock()
 
 	s.SweepFailedAttempts()
 }
@@ -839,7 +880,103 @@ func (s *Server) getSenderSession(w http.ResponseWriter, r *http.Request) *Sessi
 	return sess
 }
 
+// refreshSessionExpiry extends a live session only for an authenticated
+// transfer handler. It uses the same server->session lock order as the
+// sweeper, so expiry decisions and lease refreshes are serialized.
+func (s *Server) refreshSessionExpiry(sess *Session) bool {
+	if sess == nil {
+		return false
+	}
+	now := time.Now()
+	s.mu.Lock()
+	ttl := s.sessionTTL
+	if ttl <= 0 {
+		ttl = 2 * time.Hour
+	}
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		s.mu.Unlock()
+		return false
+	}
+	if sess.SenderToken == "" {
+		// Legacy in-process sessions remain compatible but do not receive a
+		// lease extension because they have no authenticated sender authority.
+		sess.mu.Unlock()
+		s.mu.Unlock()
+		return true
+	}
+	sess.expiresAt = now.Add(ttl)
+	sess.lastUsed.Store(now.UnixNano())
+	sess.mu.Unlock()
+	s.mu.Unlock()
+	return true
+}
+
+// startSessionLease keeps an authenticated transfer alive while its handler
+// is active. The returned stop function owns the heartbeat goroutine and is
+// idempotent so every handler has one obvious cancellation path.
+func (s *Server) startSessionLease(sess *Session) func() {
+	sess.mu.Lock()
+	authenticated := sess.SenderToken != "" && !sess.closed
+	sess.mu.Unlock()
+	if !authenticated {
+		return func() {}
+	}
+	if !s.refreshSessionExpiry(sess) {
+		return func() {}
+	}
+	s.mu.Lock()
+	ttl := s.sessionTTL
+	if ttl <= 0 {
+		ttl = 2 * time.Hour
+	}
+	s.mu.Unlock()
+	interval := ttl / 3
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if !s.refreshSessionExpiry(sess) {
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() {
+		stopOnce.Do(func() { close(done) })
+	}
+}
+
+type sessionActivityWriter struct {
+	server  *Server
+	session *Session
+	writer  io.Writer
+}
+
+func (w sessionActivityWriter) Write(p []byte) (int, error) {
+	if !w.server.refreshSessionExpiry(w.session) {
+		return 0, fmt.Errorf("session closed during transfer")
+	}
+	return w.writer.Write(p)
+}
+
 func (s *Server) createSession() *Session {
+	s.sweeperMu.Lock()
+	defer s.sweeperMu.Unlock()
 	s.mu.Lock()
 
 	if s.sessions == nil {
@@ -889,7 +1026,7 @@ func (s *Server) createSession() *Session {
 		ID:             id,
 		AnswerReady:    make(chan string, 1),
 		downloadNotify: make(chan struct{}, 1),
-		UploadReq:      make(chan string, 1),
+		UploadReq:      make(chan *uploadRequest, 1),
 		expiresAt:      time.Now().Add(s.sessionTTL),
 		ctx:            ctx,
 		cancel:         cancel,
@@ -1149,6 +1286,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many active pollers for session", http.StatusTooManyRequests)
 		return
 	}
+	defer sess.activePollers.Add(-1)
 
 	ctxDone := sess.ensureContextDone()
 	select {
@@ -1164,8 +1302,6 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	defer sess.activePollers.Add(-1)
-
 	for {
 		select {
 		case answer, ok := <-sess.AnswerReady:
@@ -1179,15 +1315,22 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				"answer": answer,
 			})
 			return
-		case filename, ok := <-sess.UploadReq:
+		case uploadReq, ok := <-sess.UploadReq:
 			if !ok {
 				log.Printf("relay: session %s expired during poll", sess.ID)
 				http.Error(w, "session expired", http.StatusGone)
 				return
 			}
+			sess.mu.Lock()
+			active := sess.activeUpload == uploadReq && uploadReq != nil &&
+				(sess.UploadPipeR == uploadReq.reader || sess.UploadPipeW == uploadReq.writer)
+			sess.mu.Unlock()
+			if !active {
+				continue
+			}
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"action":   "upload",
-				"filename": filename,
+				"filename": uploadReq.filename,
 			})
 			return
 		case <-sess.downloadNotify:
@@ -1249,6 +1392,9 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	stopLease := s.startSessionLease(sess)
+	defer stopLease()
+
 	var copyErr error
 	defer func() {
 		if copyErr != nil {
@@ -1281,7 +1427,7 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	_, copyErr = io.Copy(pw, r.Body)
+	_, copyErr = io.Copy(sessionActivityWriter{server: s, session: sess, writer: pw}, r.Body)
 	if copyErr == nil {
 		pw.Close()
 	}
@@ -1988,17 +2134,15 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			pr, pw := io.Pipe()
 			sess.UploadPipeR = pr
 			sess.UploadPipeW = pw
+			sess.discardUploadNotificationLocked(sess.activeUpload)
+			uploadReq := &uploadRequest{filename: cleanBase, reader: pr, writer: pw}
+			sess.activeUpload = uploadReq
 			sess.uploadCancel = func() {
 				abortRequestRead(fmt.Errorf("upload cancelled"))
 			}
 
 			// Notify sender under lock to avoid race with session close
-			if !sess.closed && sess.UploadReq != nil {
-				select {
-				case sess.UploadReq <- cleanBase:
-				default:
-				}
-			}
+			sess.notifyUploadLocked(uploadReq)
 			sess.mu.Unlock()
 
 			var uploadErr error
@@ -2260,6 +2404,10 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	sess.mu.Lock()
 	pr := sess.UploadPipeR
 	pw := sess.UploadPipeW
+	if sess.activeUpload != nil {
+		pr = sess.activeUpload.reader
+		pw = sess.activeUpload.writer
+	}
 	var sessDone <-chan struct{}
 	if pr != nil {
 		if sess.ctx == nil {
@@ -2278,6 +2426,9 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no active upload", 404)
 		return
 	}
+
+	stopLease := s.startSessionLease(sess)
+	defer stopLease()
 
 	var pullErr error
 	defer func() {
@@ -2321,7 +2472,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
-	_, pullErr = io.Copy(w, pr)
+	_, pullErr = io.Copy(sessionActivityWriter{server: s, session: sess, writer: w}, pr)
 	select {
 	case <-r.Context().Done():
 		if pullErr == nil {

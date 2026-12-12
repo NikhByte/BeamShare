@@ -46,6 +46,12 @@ no memory ceiling. The fix serializes that path, sanitizes the filename, and
 fails visibly above a 64 MiB in-memory limit; the relay's existing single-slot
 replacement semantics remain unchanged.
 
+The relay lifecycle audit now has a concrete implementation contract in
+`docs/RELAY_SESSION_LIFECYCLE.md`. It documents the current implicit states and
+transitions without adding a speculative state enum. It also calls out two
+known limits still requiring code work: absolute session TTL during active
+transfers and sweeper restart safety.
+
 ## New Finding: WebRTC Opening Delay
 
 The normal CLI QR includes `timeout=10000`. The receiver uses that value as the
@@ -83,6 +89,20 @@ transfers less reliable.
 - 2026-12-11: Rejected concurrent relay reverse-upload requests with `409 Conflict` while an active upload pipe exists, preserving the original filename/pipe pairing. Updated stale replacement tests to assert pipe preservation; focused relay race and full repository race gates pass.
 - 2026-12-11: Added the relay abuse/authentication/exhaustion/session-isolation gate: missing and cross-session sender tokens are rejected on state/poll/data/pull, valid ownership remains accepted, and a busy single-slot registration returns 503 without evicting the active session. Focused tests pass normally and under `-race`.
 - 2026-12-11: Defined deterministic cancellation cleanup for browser transfers: failures clear `beam_resume`, abort direct-to-disk writers when supported, terminate the active Service Worker pipe, and retain the existing OPFS/IndexedDB temporary-file cleanup. The focused jsdom suite passes 74/74; exact-hash cancellation/resume E2E remains open.
+- 2026-12-11: Added Chromium exact-hash regressions for a real OPFS/LAN HTTP resume and an aborted-first-download followed by retry. Both paths pass against the source SHA-256; normal/direct, relay, and automatic fallback hash checks were already green. Full storage-layer cancellation E2E remains open.
+- 2026-12-11: Cross-browser verification reached 36 applicable passes; WebKit/mobile Safari cannot run the new Chromium-specific OPFS/abort fixtures consistently, so those two recovery tests are explicitly skipped there. Existing cross-browser transfer cases remain enabled.
+- 2026-12-11: Fixed live-stream silent drops by replacing the non-blocking discard path with cancellation-aware backpressure. Ring-buffer writes now track absolute offsets and reject stale post-wrap relay resumes. Focused normal/race tests, 10x race repetition, and live SSE/relay integration tests pass.
+- 2026-12-11: Documented the current relay session lifecycle in `docs/RELAY_SESSION_LIFECYCLE.md`, including observable states, legal transitions, pipe/control ownership, cancellation/expiry behavior, and explicit known limits. This was documentation-only; no speculative state machine or transport/fallback was added.
+- 2026-12-11: Fixed a reproducible relay identity edge case: a cancelled upload could leave a stale filename notification beside a closed pipe. Upload notifications now carry filename and matching pipe endpoints as one request object; teardown drains stale notifications, and focused normal/race tests prove the next upload keeps its own identity.
+- 2026-12-11: Added authenticated relay transfer lease refresh: registered sessions renew expiry through an owned heartbeat during `/relay/data` and `/relay/pull`, with immediate activity refresh and clean stop on handler return. Tokenless legacy sessions retain absolute TTL; the short-TTL authenticated lease regression passes 20× under race.
+- 2026-12-12: Fixed relay sweeper restart/idempotence: each generation captures its own stop channel, start/stop are serialized, and `Stop()` waits for workers before clearing the channel for a fresh restart. The double-stop/restart expiry regression passes normally and 20× under race.
+- 2026-12-12: Fixed the immediate-download `/relay/poll` owner-count leak by registering poller-slot cleanup before the fast return. The focused normal/race tests and all local Go/JS/TypeScript/build/Chromium gates pass; stale browser poll auditing remains open.
+- 2026-12-12: Made browser sender polling cancellation-safe with an owned AbortController and session/token generation checks. Stop aborts in-flight polls, late old-session responses are ignored, and candidate timers cannot publish into a newer share. Focused jsdom and full local gates pass; repeated race/stress coverage remains.
+- 2026-12-12: Added a 25-iteration relay data-cancellation stress regression and ran the focused lifecycle trio 20× under `-race`; blocked writers release their handler slot and both pipe owners. Full local gates pass; only the remaining request-body/pipe edge audit is open.
+- 2026-12-12: Completed the relay owner/cancellation audit and hardened the standalone relay binary with bounded HTTP header/idle timeouts plus signal-driven graceful shutdown and relay cleanup. Added timeout configuration coverage; full gates are pending on the lifecycle branch.
+- 2026-12-12: Deduplicated the browser WebRTC upload branch by delegating `handleUploadFile()` to the tested `uploadFileP2P()` implementation with visible error handling; CLI streamer deduplication remains open.
+- 2026-12-12: Consolidated CLI WebRTC streaming on `streamFile()`, removed the unused duplicate algorithm and semaphore, migrated the focused streamer tests, and merged protected PR #306 after all required checks passed.
+- 2026-12-12: Consolidated browser AES-GCM frame parsing on `AESGCMFrameParser` for HTTP and WebRTC, preserving the 1 MiB limit and EOF validation; added parser edge-case coverage and passed the full local Go/JS/TypeScript/build/Chromium gates, including 85/85 JavaScript and 10/10 Chromium cases. Protected review is pending.
 
 ## Commands for Manual Verification
 

@@ -64,6 +64,31 @@ func TestServer_RelayRoutesRejectUnexpectedMethods(t *testing.T) {
 	}
 }
 
+func TestServer_SweeperStopRestartIsIdempotent(t *testing.T) {
+	srv := NewServerWithConfig(40*time.Millisecond, 5*time.Millisecond)
+	defer srv.Stop()
+
+	first := srv.createSession()
+	first.mu.Lock()
+	first.expiresAt = time.Now().Add(-time.Second)
+	first.mu.Unlock()
+	require.Eventually(t, func() bool {
+		return srv.GetSession(first.ID) == nil
+	}, time.Second, 5*time.Millisecond, "initial sweeper did not expire the session")
+
+	srv.Stop()
+	srv.Stop()
+	srv.startSweeper()
+
+	second := srv.createSession()
+	second.mu.Lock()
+	second.expiresAt = time.Now().Add(-time.Second)
+	second.mu.Unlock()
+	require.Eventually(t, func() bool {
+		return srv.GetSession(second.ID) == nil
+	}, time.Second, 5*time.Millisecond, "restarted sweeper did not expire the session")
+}
+
 func TestServer_SenderControlTokenDoesNotLeakIntoReceiverAccess(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
@@ -278,6 +303,24 @@ func TestServer_MaxPollersPerSessionReturnsTooManyRequests(t *testing.T) {
 	require.Eventually(t, func() bool { return sess.ActivePollers() == 0 }, time.Second, 10*time.Millisecond)
 }
 
+func TestServer_ImmediateDownloadPollReleasesPoller(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+	sess := srv.createSession()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	require.True(t, sess.EnqueueDownload(DownloadRequest{Offset: 12}))
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/relay/poll?session="+sess.ID, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Eventually(t, func() bool { return sess.ActivePollers() == 0 }, time.Second, 5*time.Millisecond)
+}
+
 func TestServer_MaxDataHandlersPerSessionReturnsTooManyRequests(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()
@@ -308,6 +351,39 @@ func TestServer_MaxDataHandlersPerSessionReturnsTooManyRequests(t *testing.T) {
 		t.Fatal("first data handler did not exit after pipe closure")
 	}
 	require.Eventually(t, func() bool { return sess.ActiveDataHandlers() == 0 }, time.Second, 10*time.Millisecond)
+}
+
+func TestServer_RepeatedDataCancellationStress(t *testing.T) {
+	srv := NewServer()
+	defer srv.Stop()
+
+	for i := 0; i < 25; i++ {
+		sess := srv.createSession()
+		pr, pw := io.Pipe()
+		sess.SetPipes(pr, pw)
+
+		requestCtx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "/relay/data?session="+sess.ID, bytes.NewReader([]byte("blocked")))
+		req = req.WithContext(requestCtx)
+		response := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			srv.ServeHTTP(response, req)
+			close(done)
+		}()
+
+		require.Eventually(t, func() bool { return sess.ActiveDataHandlers() == 1 }, time.Second, 5*time.Millisecond, "iteration %d did not start data handler", i)
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("iteration %d data handler did not stop after cancellation", i)
+		}
+		require.Eventually(t, func() bool {
+			return sess.ActiveDataHandlers() == 0 && sess.DataPipeR == nil && sess.DataPipeW == nil
+		}, time.Second, 5*time.Millisecond, "iteration %d left data ownership behind", i)
+	}
 }
 
 func TestServer_MaxPullersPerSessionReturnsTooManyRequests(t *testing.T) {
@@ -3549,6 +3625,106 @@ func TestServer_HandleUploadRejectsActiveUploadPipes(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("first upload handler did not terminate after cancellation")
 	}
+}
+
+func TestSession_UploadRequestKeepsFilenameAndPipeIdentity(t *testing.T) {
+	sess := &Session{UploadReq: make(chan *uploadRequest, 1)}
+	firstR, firstW := io.Pipe()
+	first := &uploadRequest{filename: "first.bin", reader: firstR, writer: firstW}
+
+	sess.mu.Lock()
+	sess.UploadPipeR = firstR
+	sess.UploadPipeW = firstW
+	sess.activeUpload = first
+	require.True(t, sess.notifyUploadLocked(first))
+	sess.mu.Unlock()
+
+	queued := <-sess.UploadReq
+	assert.Same(t, first, queued)
+	assert.Equal(t, "first.bin", queued.filename)
+	assert.Same(t, firstR, queued.reader)
+	assert.Same(t, firstW, queued.writer)
+
+	// A queued notification must not outlive its pipe pair. Otherwise a later
+	// upload could be announced with the old filename while /relay/pull reads
+	// the new upload's bytes.
+	sess.mu.Lock()
+	sess.activeUpload = first
+	require.True(t, sess.notifyUploadLocked(first))
+	sess.mu.Unlock()
+	sess.CloseUploadPipes(fmt.Errorf("first upload cancelled"))
+
+	select {
+	case stale := <-sess.UploadReq:
+		t.Fatalf("stale upload notification remained queued: %#v", stale)
+	default:
+	}
+	assert.Nil(t, sess.activeUpload)
+	assert.Nil(t, sess.UploadPipeR)
+	assert.Nil(t, sess.UploadPipeW)
+
+	secondR, secondW := io.Pipe()
+	second := &uploadRequest{filename: "second.bin", reader: secondR, writer: secondW}
+	sess.mu.Lock()
+	sess.UploadPipeR = secondR
+	sess.UploadPipeW = secondW
+	sess.activeUpload = second
+	require.True(t, sess.notifyUploadLocked(second))
+	sess.mu.Unlock()
+
+	assert.Same(t, second, <-sess.UploadReq)
+	sess.CloseUploadPipes(fmt.Errorf("test cleanup"))
+}
+
+func TestServer_AuthenticatedDataTransferRefreshesSessionExpiry(t *testing.T) {
+	srv := NewServerWithConfig(40*time.Millisecond, 5*time.Millisecond)
+	defer srv.Stop()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	sess := srv.createSession()
+	sess.mu.Lock()
+	sess.SenderToken = "test-sender-token"
+	sess.mu.Unlock()
+	dataR, dataW := io.Pipe()
+	sess.SetPipes(dataR, dataW)
+	bodyR, bodyW := io.Pipe()
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/relay/data?session="+sess.ID, bodyR)
+	require.NoError(t, err)
+	req.Header.Set("X-Relay-Sender-Token", sess.SenderToken)
+	respCh := make(chan *http.Response, 1)
+	errCh := make(chan error, 1)
+	initialLastUsed := sess.lastUsed.Load()
+	go func() {
+		resp, doErr := ts.Client().Do(req)
+		if doErr != nil {
+			errCh <- doErr
+			return
+		}
+		respCh <- resp
+	}()
+
+	require.Eventually(t, func() bool {
+		return sess.lastUsed.Load() > initialLastUsed
+	}, time.Second, time.Millisecond, "authenticated data handler did not start")
+
+	// The lease heartbeat must keep an authenticated but temporarily idle
+	// transfer alive past the 40ms session TTL.
+	time.Sleep(100 * time.Millisecond)
+	assert.NotNil(t, srv.GetSession(sess.ID), "active authenticated transfer should renew its session")
+
+	require.NoError(t, bodyW.Close())
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case resp := <-respCh:
+		resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("authenticated data handler did not finish after request EOF")
+	}
+	dataR.Close()
 }
 
 func TestServer_GoroutineLeakPrevention(t *testing.T) {

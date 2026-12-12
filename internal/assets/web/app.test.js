@@ -730,6 +730,48 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.deepEqual(Array.from(receivedChunks[1]), Array.from(chunk2));
   });
 
+  test('AES-GCM frame parser handles fragmented frames and rejects malformed EOF', async () => {
+    const { webcrypto } = require('node:crypto');
+    const key = await webcrypto.subtle.generateKey(
+      { name: 'AES-GCM', length: 256 },
+      true,
+      ['encrypt', 'decrypt']
+    );
+    const encryptFrame = async (chunk) => {
+      const nonce = webcrypto.getRandomValues(new Uint8Array(12));
+      const ciphertext = await webcrypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: nonce },
+        key,
+        chunk
+      );
+      const frame = new Uint8Array(4 + 12 + ciphertext.byteLength);
+      new DataView(frame.buffer).setUint32(0, frame.length - 4, false);
+      frame.set(nonce, 4);
+      frame.set(new Uint8Array(ciphertext), 16);
+      return frame;
+    };
+
+    const frame1 = await encryptFrame(new Uint8Array([1, 2, 3]));
+    const frame2 = await encryptFrame(new Uint8Array([4, 5]));
+    const combined = new Uint8Array(frame1.length + frame2.length);
+    combined.set(frame1);
+    combined.set(frame2, frame1.length);
+    const received = [];
+    const parser = new app.AESGCMFrameParser(key, (chunk) => received.push(Array.from(chunk)));
+
+    await parser.push(combined.slice(0, 7));
+    await parser.push(combined.slice(7));
+    await parser.finish();
+    assert.deepEqual(received, [[1, 2, 3], [4, 5]]);
+
+    const malformed = new app.AESGCMFrameParser(key);
+    await assert.rejects(malformed.push(new Uint8Array([0, 0, 0, 27])), /Invalid AES-GCM frame/);
+
+    const incomplete = new app.AESGCMFrameParser(key);
+    await incomplete.push(frame1.slice(0, -1));
+    await assert.rejects(incomplete.finish(), /Incomplete encrypted frame/);
+  });
+
   test('WebRTC Receiver AES-GCM Decryption and Chunk Queueing', async () => {
     const key = await global.crypto.subtle.generateKey(
       { name: 'AES-GCM', length: 256 },
@@ -1940,6 +1982,62 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(remoteDescCalls, 0, 'Malformed or empty SDP answers must not call setRemoteDescription');
     assert.equal(relayDataUploaded, true, 'Polling must remain active and process fallback HTTP download action');
     assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
+  });
+
+  test('stopSenderSharing aborts an in-flight poll and prevents stale sender work', async () => {
+    const file = new window.File([new Uint8Array([1, 2, 3])], 'stale-poll.bin');
+    app.handleSenderFileSelect(file);
+
+    class MockPC {
+      constructor() {
+        this.iceGatheringState = 'complete';
+        this.localDescription = { sdp: 'v=0...' };
+      }
+      createDataChannel() { return { close() {} }; }
+      async createOffer() { return { sdp: 'v=0...' }; }
+      async setLocalDescription(description) { this.localDescription = description; }
+      async setRemoteDescription() { throw new Error('stale poll must not set a remote description'); }
+      close() {}
+    }
+
+    global.RTCPeerConnection = window.RTCPeerConnection = MockPC;
+    let pollSignal = null;
+    let pollAborted = false;
+    let resolvePoll;
+    global.fetch = window.fetch = async (url, options = {}) => {
+      const urlString = url.toString();
+      if (urlString.includes('/relay/register')) {
+        return { ok: true, status: 200, json: async () => ({ session: 'stale-session', sender_token: 'stale-token' }) };
+      }
+      if (urlString.includes('/relay/state')) {
+        return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+      }
+      if (urlString.includes('/relay/poll')) {
+        pollSignal = options.signal;
+        return new Promise((resolve) => {
+          resolvePoll = resolve;
+          options.signal.addEventListener('abort', () => {
+            pollAborted = true;
+          }, { once: true });
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    await app.startSenderSharing();
+    const pollPromise = app.startSenderPolling('http://localhost:8080');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    app.stopSenderSharing();
+    resolvePoll({
+      ok: true,
+      status: 200,
+      json: async () => ({ action: 'answer', answer: { type: 'answer', sdp: 'stale-answer' } })
+    });
+    await pollPromise;
+
+    assert.equal(pollSignal.aborted, true);
+    assert.equal(pollAborted, true);
+    assert.equal(document.getElementById('state-send-home').classList.contains('hidden'), false);
   });
 
   test('sendWebRTCFile caps encrypted frames at 32,800 bytes and clamps to sctp.maxMessageSize', async () => {
