@@ -53,9 +53,10 @@ different wire-protocol state.
   return.
 - The request context and the session context are both cancellation sources.
   Every streaming handler watches both and closes only the pipe pair it owns.
-- `Stop` stops the sweepers and waits for their goroutines. It does not invent
-  a new transfer state or delete live sessions; session expiry/close remains
-  the session-level cleanup path.
+- `Stop` stops the sweepers and waits for their goroutines. It is idempotent;
+  a later start gets a fresh stop channel and ticker generation. It does not
+  invent a new transfer state or delete live sessions; session expiry/close
+  remains the session-level cleanup path.
 
 ## Known implementation limits
 
@@ -67,8 +68,9 @@ different wire-protocol state.
   in-process sessions without a sender token intentionally keep absolute TTL
   behavior and do not receive a lease extension.
 - Sweeper restart safety and the full owner audit are still open checklist
-  items. This document records current behavior so those fixes can be checked
-  against a stable contract instead of guessed transitions.
+  items. The restart-safety item is now implemented; the full owner audit
+  remains open. This document records current behavior so those fixes can be
+  checked against a stable contract instead of guessed transitions.
 
 ## Evidence
 

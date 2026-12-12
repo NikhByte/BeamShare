@@ -64,6 +64,31 @@ func TestServer_RelayRoutesRejectUnexpectedMethods(t *testing.T) {
 	}
 }
 
+func TestServer_SweeperStopRestartIsIdempotent(t *testing.T) {
+	srv := NewServerWithConfig(40*time.Millisecond, 5*time.Millisecond)
+	defer srv.Stop()
+
+	first := srv.createSession()
+	first.mu.Lock()
+	first.expiresAt = time.Now().Add(-time.Second)
+	first.mu.Unlock()
+	require.Eventually(t, func() bool {
+		return srv.GetSession(first.ID) == nil
+	}, time.Second, 5*time.Millisecond, "initial sweeper did not expire the session")
+
+	srv.Stop()
+	srv.Stop()
+	srv.startSweeper()
+
+	second := srv.createSession()
+	second.mu.Lock()
+	second.expiresAt = time.Now().Add(-time.Second)
+	second.mu.Unlock()
+	require.Eventually(t, func() bool {
+		return srv.GetSession(second.ID) == nil
+	}, time.Second, 5*time.Millisecond, "restarted sweeper did not expire the session")
+}
+
 func TestServer_SenderControlTokenDoesNotLeakIntoReceiverAccess(t *testing.T) {
 	srv := NewServer()
 	defer srv.Stop()

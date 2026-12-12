@@ -493,6 +493,7 @@ type Server struct {
 	stopChan                  chan struct{}
 	ticker                    *time.Ticker
 	rateLimitTicker           *time.Ticker
+	sweeperMu                 sync.Mutex
 	wg                        sync.WaitGroup
 	SessionIDGenerator        func() string
 	mu                        sync.Mutex
@@ -534,6 +535,8 @@ func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
 }
 
 func (s *Server) startSweeper() {
+	s.sweeperMu.Lock()
+	defer s.sweeperMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.startSweeperLocked()
@@ -547,19 +550,20 @@ func (s *Server) startSweeperLocked() {
 	if s.cleanupInterval > 0 && s.ticker == nil {
 		ticker := time.NewTicker(s.cleanupInterval)
 		s.ticker = ticker
+		stopChan := s.stopChan
 
 		s.wg.Add(1)
-		go func() {
+		go func(stop <-chan struct{}) {
 			defer s.wg.Done()
 			for {
 				select {
 				case <-ticker.C:
 					s.SweepExpiredSessions()
-				case <-s.stopChan:
+				case <-stop:
 					return
 				}
 			}
-		}()
+		}(stopChan)
 	}
 
 	rlInterval := s.rateLimitCleanupInterval
@@ -574,23 +578,26 @@ func (s *Server) startSweeperLocked() {
 	if rlInterval > 0 && s.rateLimitTicker == nil {
 		rlTicker := time.NewTicker(rlInterval)
 		s.rateLimitTicker = rlTicker
+		stopChan := s.stopChan
 
 		s.wg.Add(1)
-		go func() {
+		go func(stop <-chan struct{}) {
 			defer s.wg.Done()
 			for {
 				select {
 				case <-rlTicker.C:
 					s.SweepExpiredFailedAttempts()
-				case <-s.stopChan:
+				case <-stop:
 					return
 				}
 			}
-		}()
+		}(stopChan)
 	}
 }
 
 func (s *Server) Stop() {
+	s.sweeperMu.Lock()
+	defer s.sweeperMu.Unlock()
 	s.mu.Lock()
 	if s.ticker != nil {
 		s.ticker.Stop()
@@ -601,11 +608,8 @@ func (s *Server) Stop() {
 		s.rateLimitTicker = nil
 	}
 	if s.stopChan != nil {
-		select {
-		case <-s.stopChan:
-		default:
-			close(s.stopChan)
-		}
+		close(s.stopChan)
+		s.stopChan = nil
 	}
 	s.mu.Unlock()
 	s.wg.Wait()
@@ -971,6 +975,8 @@ func (w sessionActivityWriter) Write(p []byte) (int, error) {
 }
 
 func (s *Server) createSession() *Session {
+	s.sweeperMu.Lock()
+	defer s.sweeperMu.Unlock()
 	s.mu.Lock()
 
 	if s.sessions == nil {
