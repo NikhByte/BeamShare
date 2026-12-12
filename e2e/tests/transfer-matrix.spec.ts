@@ -1,6 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as os from 'os';
 import {
   startBeamSender,
   startRelayServer,
@@ -190,6 +191,60 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       if (beamInstance) {
         await beamInstance.stop();
       }
+    }
+  });
+
+  test('Plain-HTTP LAN page (not a secure context) lets the browser download the file to disk', async ({ page }) => {
+    // Serve the page from a real LAN address instead of localhost, which
+    // browsers treat as secure. This is what a phone on the same Wi-Fi sees.
+    const lanIP = Object.values(os.networkInterfaces())
+      .flat()
+      .find((a) => a && a.family === 'IPv4' && !a.internal)?.address;
+    test.skip(!lanIP, 'no non-loopback IPv4 address on this machine');
+
+    let beamInstance: BeamSenderInstance | null = null;
+    try {
+      beamInstance = startBeamSender({ filePath: testFilePath, env: { BEAM_HOST: lanIP! } });
+      const parsed = await beamInstance.parsedPromise;
+
+      // The QR link (with mode=webrtc), on the LAN address.
+      const lanURL = new URL(parsed.webrtcURL);
+      lanURL.hostname = lanIP!;
+      const errors: string[] = [];
+      page.on('pageerror', err => errors.push(err.message));
+      let sawDialog = false;
+      page.on('dialog', dialog => { sawDialog = true; dialog.dismiss(); });
+
+      await page.goto(lanURL.toString());
+      expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
+
+      // WebRTC is skipped here: the HTTP link is already direct and only a
+      // native browser download can stream to disk on this page.
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await expect(page.locator('#mode-label')).toHaveText('LAN');
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
+      await page.click('#btn-download');
+      const download = await downloadPromise;
+      expect(download.suggestedFilename()).toBe(path.basename(testFilePath));
+      expect(download.url()).toContain('/api/download');
+
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 15000 });
+      await expect(page.locator('#done-title')).toHaveText('Download started');
+
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+
+      // The sender reports which path the transfer used.
+      await expect.poll(() => beamInstance!.getOutput(), { timeout: 10000 })
+        .toContain('Transfer complete via LAN HTTP');
+      expect(sawDialog).toBe(false);
+      expect(errors).toEqual([]);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
     }
   });
 
@@ -458,6 +513,17 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
 
       // A completed fallback transfer leaves no resumable metadata behind.
       expect(await page.evaluate(() => localStorage.getItem('beam_resume'))).toBeNull();
+
+      // ...and no beam_temp_* file in origin-private storage once the browser
+      // has saved the download (#326).
+      await expect.poll(async () => page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory();
+        const names: string[] = [];
+        for await (const [name] of (root as any).entries()) {
+          if (name.startsWith('beam_temp')) names.push(name);
+        }
+        return names;
+      }), { timeout: 20000 }).toEqual([]);
       expect(errors).toEqual([]);
     } finally {
       if (beamInstance) await beamInstance.stop();
