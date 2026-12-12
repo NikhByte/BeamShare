@@ -159,7 +159,7 @@ Rules:
 - [x] Keep one production CLI WebRTC file streamer: removed the unused duplicate `streamFileP2P` algorithm and semaphore, and migrated its focused tests to the production `streamFile()` implementation.
 - [x] Keep one browser WebRTC upload implementation and make all call sites use it.
 - [x] Keep one AES-GCM frame parser with the same limits for HTTP and WebRTC: HTTP and WebRTC receivers now use `AESGCMFrameParser` for identical framing, limits, fragmentation, and EOF validation.
-- [ ] Keep one QR generation path used by both production and tests.
+- [x] Keep one QR generation path used by both production and tests: production canvas/SVG renderers and client helpers now share the local `qrcodegen` encoder, with the unused legacy encoders and QRious branch removed.
 - [ ] Extract browser modules for protocol, crypto framing, storage, WebRTC, relay HTTP, sender state, receiver state, and UI.
 - [ ] Split CLI orchestration from transfer engines and persistence concerns.
 - [ ] Split relay routing, session state, control plane, and streaming plane.
@@ -295,3 +295,4 @@ When choosing one later, first create an architecture decision record explaining
 - [x] **2026-12-12:** Deduplicated the browser WebRTC upload branch: `handleUploadFile()` now delegates to the tested `uploadFileP2P()` implementation and surfaces failures visibly. The CLI `streamFileP2P` duplicate remains a separate Phase 6 item.
 - [x] **2026-12-12:** Consolidated CLI WebRTC streaming on `streamFile()`. Removed the unused `streamFileP2P` implementation and semaphore, migrated its memory/backpressure/cancellation/EOF tests, and confirmed the focused streamer suite passes.
 - [x] **2026-12-12:** Consolidated browser AES-GCM frame parsing. HTTP and WebRTC receivers now share `AESGCMFrameParser`; added fragmented-frame, malformed-length, and incomplete-EOF coverage, with the JavaScript suite passing 85/85.
+- [x] **2026-12-12:** Consolidated browser QR generation. Removed the duplicate legacy encoders and third-party QRious branch so production renderers and test helpers share the local `qrcodegen` encoder; full local gates and Chromium transfer matrix pass.

@@ -117,6 +117,7 @@
 - [x] **Deduplicate browser WebRTC upload (`internal/assets/web/app.js`):** `handleUploadFile()` now delegates its WebRTC branch to the tested `uploadFileP2P()` path with visible error handling.
 - [x] **Deduplicate CLI WebRTC streaming (`cmd/beam/main.go`, `cmd/beam/main_test.go`):** Removed the unused duplicate `streamFileP2P` algorithm and its semaphore; the existing CLI tests now exercise the production `streamFile()` implementation directly.
 - [x] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Browser WebRTC uploads now delegate to `uploadFileP2P()`, and CLI streaming tests now exercise the production `streamFile()` implementation, so both paths have one authoritative implementation.
+- [x] **Deduplicate QR generation (`internal/assets/web/app.js`):** Removed the unused legacy QR encoders and third-party QRious branch; production renderers and test helpers now use the same local `qrcodegen` encoder and error-correction settings.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
 
 ### Phase D — Testing & CI/CD Hardening
@@ -154,13 +155,13 @@
 ## Active Switching Block
 
 Active item: Phase 6 QR generation path deduplication
-Status: browser upload, CLI streaming, and AES-GCM frame parsing now have one authoritative implementation; the parser branch passed all local gates and is ready for protected review
-Branch and HEAD: `codex/recovery-phase6-frame-parser` from `origin/main` at `41e0321`
-Files changed: `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Status: browser upload, CLI streaming, AES-GCM frame parsing, and QR generation now each have one authoritative implementation; the QR branch passed all local gates and is ready for protected review
+Branch and HEAD: `codex/recovery-phase6-qr-dedupe` from `origin/main` at `8602861`
+Files changed: `internal/assets/web/app.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
-Evidence/reproducer: HTTP and WebRTC receivers each had their own AES-GCM frame buffer/decrypt loop. `AESGCMFrameParser` now owns framing, the 1 MiB limit, nonce extraction, decryption, fragmentation, and EOF validation; the old WebRTC export name remains an alias for compatibility.
-Tests already run and exact results: `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, `npm test` (85/85), `tsc --noEmit`, both Go builds, and local Chromium Playwright (10/10) pass. Parser coverage includes fragmented frames, malformed length, and incomplete EOF.
+Evidence/reproducer: the browser carried multiple QR encoders plus a third-party QRious canvas branch. The production canvas/SVG renderers and client helper now share the local `qrcodegen` encoder; the dead legacy encoders and network-style renderer path are removed.
+Tests already run and exact results: `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, `npm test` (85/85), `tsc --noEmit`, both Go builds, and local Chromium Playwright (10/10) pass. QR E2E coverage confirms client-side rendering without third-party requests and the full transfer matrix remains green.
 Tests still required: open a protected PR and merge only when every required check is green.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: commit the parser consolidation, open its protected PR, and merge only after every required check is green; then inspect the QR generation duplicate.
+Exact next command or edit: commit the QR consolidation, open its protected PR, and merge only after every required check is green; then inspect the next Phase 6 dead-code candidate.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
