@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,7 +28,21 @@ import (
 	"github.com/pion/webrtc/v3"
 )
 
-const version = "0.4.0"
+// version is set at release time with -ldflags "-X main.version=...".
+var version = "0.1.0-dev"
+
+// defaultRelayURL is the hosted relay used as a fallback when the receiver
+// cannot reach the sender directly. Turn it off with --no-relay.
+const defaultRelayURL = "https://beamshare.onrender.com"
+
+var (
+	// relayWakeBudget is how long beam waits for a sleeping relay to wake up.
+	relayWakeBudget = 60 * time.Second
+	// relayAttemptTimeout bounds a single registration attempt.
+	relayAttemptTimeout = 25 * time.Second
+	// relaySlowNotice is how long beam waits before saying the relay is waking.
+	relaySlowNotice = 2 * time.Second
+)
 
 var (
 	activeChannels       []*webrtc.DataChannel
@@ -178,31 +193,21 @@ func (c *p2pFileStreamController) Start(parentCtx context.Context, fn func(ctx c
 	}(prevDone)
 }
 
+// configureLogging silences the standard logger unless BEAM_DEBUG is set.
+// The CLI prints user-facing output with fmt; the standard logger is only used
+// for diagnostics by our packages and dependencies (such as zeroconf).
+func configureLogging() {
+	if os.Getenv("BEAM_DEBUG") == "" {
+		log.SetOutput(io.Discard)
+	}
+}
+
 func main() {
+	configureLogging()
 	relayURL = os.Getenv("BEAM_RELAY_URL")
 	receiverURL = os.Getenv("BEAM_RECEIVER_URL")
 
-	// Parse args to extract --relay if present
-	var newArgs []string
-	for i := 0; i < len(os.Args); i++ {
-		arg := os.Args[i]
-		if arg == "--relay" && i+1 < len(os.Args) {
-			relayURL = os.Args[i+1]
-			i++ // skip next
-		} else if strings.HasPrefix(arg, "--relay=") {
-			relayURL = strings.TrimPrefix(arg, "--relay=")
-		} else if (arg == "--receiver" || arg == "--receiver-url") && i+1 < len(os.Args) {
-			receiverURL = os.Args[i+1]
-			i++ // skip next
-		} else if strings.HasPrefix(arg, "--receiver=") {
-			receiverURL = strings.TrimPrefix(arg, "--receiver=")
-		} else if strings.HasPrefix(arg, "--receiver-url=") {
-			receiverURL = strings.TrimPrefix(arg, "--receiver-url=")
-		} else {
-			newArgs = append(newArgs, arg)
-		}
-	}
-	os.Args = newArgs
+	os.Args = parseGlobalArgs(os.Args)
 
 	fi, err := os.Stdin.Stat()
 	isPipe := err == nil && (fi.Mode()&os.ModeCharDevice) == 0
@@ -253,6 +258,92 @@ func main() {
 			os.Exit(1)
 		}
 	}
+}
+
+// parseGlobalArgs removes the relay and receiver flags from args and stores
+// their values in relayURL and receiverURL.
+func parseGlobalArgs(args []string) []string {
+	var newArgs []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--no-relay" {
+			relayURL = "none"
+		} else if arg == "--relay" && i+1 < len(args) {
+			relayURL = args[i+1]
+			i++ // skip next
+		} else if strings.HasPrefix(arg, "--relay=") {
+			relayURL = strings.TrimPrefix(arg, "--relay=")
+		} else if (arg == "--receiver" || arg == "--receiver-url") && i+1 < len(args) {
+			receiverURL = args[i+1]
+			i++ // skip next
+		} else if strings.HasPrefix(arg, "--receiver=") {
+			receiverURL = strings.TrimPrefix(arg, "--receiver=")
+		} else if strings.HasPrefix(arg, "--receiver-url=") {
+			receiverURL = strings.TrimPrefix(arg, "--receiver-url=")
+		} else {
+			newArgs = append(newArgs, arg)
+		}
+	}
+	return newArgs
+}
+
+// resolveRelayURL turns the --relay / BEAM_RELAY_URL value into the relay to
+// use. Empty means the default hosted relay; "none", "off" or "disabled" turn
+// the relay off and return "".
+func resolveRelayURL(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none", "off", "disabled", "false", "0":
+		return ""
+	case "":
+		return defaultRelayURL
+	}
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+// relayHost returns the host part of a relay URL for display.
+func relayHost(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return raw
+}
+
+type relayResult struct {
+	client    *relay.Client
+	sessionID string
+	err       error
+}
+
+// startRelay registers with the relay in the background, retrying for up to
+// relayWakeBudget so a sleeping relay has time to wake up.
+func startRelay(ctx context.Context, baseURL string, key []byte) <-chan relayResult {
+	ch := make(chan relayResult, 1)
+	go func() {
+		client := relay.NewClient(baseURL)
+		client.Key = key
+		wakeCtx, cancel := context.WithTimeout(ctx, relayWakeBudget)
+		defer cancel()
+		backoff := relay.BackoffConfig{BaseDelay: time.Second, MaxDelay: 8 * time.Second, Factor: 2}
+		id, err := client.RegisterWithRetry(wakeCtx, relayAttemptTimeout, backoff)
+		if err != nil {
+			ch <- relayResult{err: err}
+			return
+		}
+		ch <- relayResult{client: client, sessionID: id}
+	}()
+	return ch
+}
+
+// waitForRelay waits for the background registration and tells the user
+// when the relay is slow to answer.
+func waitForRelay(ch <-chan relayResult, host string) relayResult {
+	select {
+	case r := <-ch:
+		return r
+	case <-time.After(relaySlowNotice):
+	}
+	fmt.Printf("  %s\n", dimStr(fmt.Sprintf("Waking the relay at %s (can take up to a minute; the LAN link above works now, --no-relay skips this)...", host)))
+	return <-ch
 }
 
 func parseFlags(args []string) ([]string, []webrtc.ICEServer, time.Duration) {
@@ -587,12 +678,37 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 
 	elapsed := time.Since(start)
 	sentInSession := totalSent - offset
-	fmt.Printf("\n  ✅ P2P Transfer Complete! Sent %s in %.1fs (avg %s)\n",
-		ui.FormatBytes(sentInSession),
-		elapsed.Seconds(),
-		ui.FormatSpeed(sentInSession, elapsed),
-	)
+	fmt.Printf("\n  %s\n", ui.TransferSummary(ui.PathDirectWebRTC, sentInSession, elapsed))
 	return nil
+}
+
+// validateSendPath checks that path is a regular file that can be read and
+// returns its absolute path and FileInfo.
+func validateSendPath(path string) (string, os.FileInfo, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil, fmt.Errorf("file not found: %s", absPath)
+		}
+		return "", nil, fmt.Errorf("cannot access '%s': %v", path, err)
+	}
+	if info.IsDir() {
+		name := filepath.Base(filepath.Clean(path))
+		return "", nil, fmt.Errorf("'%s' is a directory; zip it first, e.g. `zip -r %s.zip %s`", path, name, path)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("'%s' is not a regular file", path)
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("cannot read '%s': %v", path, err)
+	}
+	f.Close()
+	return absPath, info, nil
 }
 
 func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout time.Duration) {
@@ -606,47 +722,22 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		fileName = "stdin.txt"
 		fileSize = -1
 	} else {
-		absPath, err := filepath.Abs(filePath)
+		absPath, info, err := validateSendPath(filePath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "beam: %v\n", err)
 			os.Exit(1)
 		}
-		fileInfo, err = os.Stat(absPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "beam: file not found: %s\n", absPath)
-			os.Exit(1)
-		}
+		fileInfo = info
 		fileName = fileInfo.Name()
 		fileSize = fileInfo.Size()
 		filePath = absPath
 	}
 
-	// ── Network Probe ─────────────────────────────────────────────────────────
-	if relayURL == "none" || relayURL == "disabled" {
-		relayURL = ""
-	} else if relayURL == "" {
-		fmt.Printf("  %s\n", dimStr("Probing network environment..."))
-		stunServer := "stun.l.google.com:19302"
-		for _, srv := range iceServers {
-			if len(srv.URLs) > 0 {
-				for _, u := range srv.URLs {
-					if scheme, hostPort, err := signaling.ParseICEURL(u); err == nil && (scheme == "stun" || scheme == "stuns") {
-						stunServer = hostPort
-						break
-					}
-				}
-			}
-		}
-
-		// Check if we are behind a NAT
-		isBehindNAT := signaling.CheckNAT(stunServer, server.GetLocalIP())
-		if isBehindNAT {
-			relayURL = "https://beamshare.onrender.com"
-			fmt.Printf("  %s\n", dimStr("NAT detected: automatic relay enabled"))
-		} else {
-			fmt.Printf("  %s\n", dimStr("Local network: direct peer-to-peer available"))
-		}
-	}
+	// ── Relay (fallback) ─────────────────────────────────────────────────────
+	// The relay is only a fallback: the receiver page tries the LAN link and
+	// direct WebRTC first. Register in the background so a sleeping relay can
+	// wake up while the rest of setup runs.
+	relayURL = resolveRelayURL(relayURL)
 
 	// ── Banner + file metadata ────────────────────────────────────────────────
 	ui.PrintBanner()
@@ -676,23 +767,12 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	var relSessionID string
 	var relKey []byte
 	var relKeyStr string
+	var relayCh <-chan relayResult
 	if relayURL != "" {
-		fmt.Printf("  %s\n", dimStr("Connecting to relay..."))
-		relClient = relay.NewClient(relayURL)
-
 		relKey = make([]byte, 32)
 		rand.Read(relKey)
-		relClient.Key = relKey
 		relKeyStr = base64.URLEncoding.EncodeToString(relKey)
-
-		regCtx, regCancel := context.WithTimeout(mainCtx, 10*time.Second)
-		var err error
-		relSessionID, err = relClient.Register(regCtx)
-		regCancel()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "  warn: Relay connection failed (%v)\n", err)
-			relClient = nil
-		}
+		relayCh = startRelay(mainCtx, relayURL, relKey)
 	}
 
 	// ── Phase 3: WebRTC signaling session ─────────────────────────────────────
@@ -715,121 +795,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			signalMux := http.NewServeMux()
 			session.RegisterHandlers(signalMux)
 			srv.Mux().Handle("/api/signal/", srv.AuthMiddleware(signalMux))
-			if relClient != nil {
-				// We need to convert candidates to map[string]interface{}
-				var mCands []map[string]interface{}
-				for _, c := range session.GetCandidates() {
-					mCands = append(mCands, map[string]interface{}{
-						"candidate":     c.Candidate,
-						"sdpMid":        c.SDPMid,
-						"sdpMLineIndex": c.SDPMLineIndex,
-					})
-				}
-				var mIceServers []map[string]interface{}
-				for _, srv := range iceServers {
-					mIceServers = append(mIceServers, map[string]interface{}{
-						"urls":       srv.URLs,
-						"username":   srv.Username,
-						"credential": srv.Credential,
-					})
-				}
-
-				pushCtx, pushCancel := context.WithTimeout(mainCtx, 10*time.Second)
-				errPush := relClient.PushState(pushCtx, session.RawOffer(), mCands, map[string]interface{}{
-					"name":            fileName,
-					"size":            fileSize,
-					"mime":            "application/octet-stream",
-					"relay_encrypted": len(relClient.Key) == 32,
-				}, mIceServers)
-				pushCancel()
-				if errPush != nil {
-					fmt.Fprintf(os.Stderr, "  warn: Relay PushState failed (%v)\n", errPush)
-				}
-
-				// Poll for answer and download commands with exponential backoff
-				go func() {
-					retryAttempt := 0
-					backoff := relay.DefaultBackoffConfig()
-					for {
-						select {
-						case <-mainCtx.Done():
-							return
-						default:
-						}
-						cmd, err := relClient.Poll(mainCtx)
-						if err != nil {
-							if mainCtx.Err() != nil {
-								return
-							}
-							delay := backoff.CalculateBackoff(retryAttempt)
-							retryAttempt++
-							select {
-							case <-time.After(delay):
-							case <-mainCtx.Done():
-								return
-							}
-							continue
-						}
-						retryAttempt = 0
-						if cmd.Action == "answer" {
-							session.ProvideAnswer(cmd.Answer)
-						} else if cmd.Action == "download" {
-							if cmd.Offset > 0 {
-								fmt.Printf("\n  [Relay] Bridge active! Resuming transfer from offset %d...\n", cmd.Offset)
-							} else {
-								fmt.Println("\n  [Relay] Bridge active! Streaming data via relay...")
-							}
-							if isLive {
-								r := srv.NewLiveStreamReader(mainCtx, cmd.Offset)
-								err = relClient.UploadReaderAtOffset(mainCtx, r, cmd.Offset)
-								r.Close()
-							} else {
-								err = relClient.UploadDataAtOffset(mainCtx, filePath, cmd.Offset)
-							}
-							if err != nil {
-								if mainCtx.Err() == nil {
-									fmt.Printf("  Error uploading via relay: %v\n", err)
-								}
-							} else {
-								fmt.Println("  ✅ Relay Transfer Complete!")
-							}
-						} else if cmd.Action == "upload" {
-							cleanName := relay.SanitizeFilename(cmd.Filename)
-							fmt.Printf("\n  [Relay] Bridge active! Receiving HTTP Upload from relay (%s)...\n", cleanName)
-							rc, err := relClient.DownloadData()
-							if err != nil {
-								fmt.Printf("  Error downloading from relay: %v\n", err)
-								continue
-							}
-
-							outFile, outName, err := server.CreateReceivedFile(cleanName, "upload.bin")
-							if err != nil {
-								fmt.Printf("  Error creating file: %v\n", err)
-								rc.Close()
-								continue
-							}
-
-							start := time.Now()
-							copied, err := io.Copy(outFile, rc)
-							outFile.Close()
-							rc.Close()
-
-							if err != nil && err != io.EOF {
-								fmt.Printf("\n  Error during transfer: %v\n", err)
-							} else {
-								elapsed := time.Since(start)
-								speed := float64(copied) / elapsed.Seconds()
-								fmt.Printf("  ✅ Relay Upload Complete! Saved to %s in %.1fs (avg %s/s)\n",
-									outName,
-									elapsed.Seconds(),
-									ui.FormatBytes(int64(speed)),
-								)
-							}
-						}
-					}
-				}()
-			}
-
 			session.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 				if state == webrtc.ICEConnectionStateFailed {
 					fmt.Println("\n  [WebRTC] ICE connection failed. Switching to bridge...")
@@ -1033,6 +998,136 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	// ── Print URLs ────────────────────────────────────────────────────────────
 	ui.PrintDiscovery(localURLWithToken, mdnsName)
 
+	if relayCh != nil {
+		res := waitForRelay(relayCh, relayHost(relayURL))
+		if res.err != nil {
+			fmt.Fprintf(os.Stderr, "  warn: LAN only: relay %s unreachable (%v)\n", relayHost(relayURL), res.err)
+		} else {
+			relClient = res.client
+			relSessionID = res.sessionID
+			fmt.Printf("  Other networks, via relay %s:\n", relayHost(relayURL))
+			fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name, size and LAN address; --no-relay turns it off)"))
+		}
+	}
+
+	if relClient != nil && session != nil {
+		// We need to convert candidates to map[string]interface{}
+		var mCands []map[string]interface{}
+		for _, c := range session.GetCandidates() {
+			mCands = append(mCands, map[string]interface{}{
+				"candidate":     c.Candidate,
+				"sdpMid":        c.SDPMid,
+				"sdpMLineIndex": c.SDPMLineIndex,
+			})
+		}
+		var mIceServers []map[string]interface{}
+		for _, srv := range iceServers {
+			mIceServers = append(mIceServers, map[string]interface{}{
+				"urls":       srv.URLs,
+				"username":   srv.Username,
+				"credential": srv.Credential,
+			})
+		}
+
+		pushCtx, pushCancel := context.WithTimeout(mainCtx, 10*time.Second)
+		errPush := relClient.PushState(pushCtx, session.RawOffer(), mCands, map[string]interface{}{
+			"name":            fileName,
+			"size":            fileSize,
+			"mime":            "application/octet-stream",
+			"relay_encrypted": len(relClient.Key) == 32,
+		}, mIceServers)
+		pushCancel()
+		if errPush != nil {
+			fmt.Fprintf(os.Stderr, "  warn: Relay PushState failed (%v)\n", errPush)
+		}
+
+		// Poll for answer and download commands with exponential backoff
+		go func() {
+			retryAttempt := 0
+			backoff := relay.DefaultBackoffConfig()
+			for {
+				select {
+				case <-mainCtx.Done():
+					return
+				default:
+				}
+				cmd, err := relClient.Poll(mainCtx)
+				if err != nil {
+					if mainCtx.Err() != nil {
+						return
+					}
+					delay := backoff.CalculateBackoff(retryAttempt)
+					retryAttempt++
+					select {
+					case <-time.After(delay):
+					case <-mainCtx.Done():
+						return
+					}
+					continue
+				}
+				retryAttempt = 0
+				if cmd.Action == "answer" {
+					session.ProvideAnswer(cmd.Answer)
+				} else if cmd.Action == "download" {
+					if cmd.Offset > 0 {
+						fmt.Printf("\n  [Relay] Bridge active! Resuming transfer from offset %d...\n", cmd.Offset)
+					} else {
+						fmt.Println("\n  [Relay] Bridge active! Streaming data via relay...")
+					}
+					relayStart := time.Now()
+					if isLive {
+						r := srv.NewLiveStreamReader(mainCtx, cmd.Offset)
+						err = relClient.UploadReaderAtOffset(mainCtx, r, cmd.Offset)
+						r.Close()
+					} else {
+						err = relClient.UploadDataAtOffset(mainCtx, filePath, cmd.Offset)
+					}
+					if err != nil {
+						if mainCtx.Err() == nil {
+							fmt.Printf("  Error uploading via relay: %v\n", err)
+						}
+					} else if isLive {
+						fmt.Println("  ✅ Transfer complete via relay")
+					} else {
+						fmt.Printf("  %s\n", ui.TransferSummary(ui.PathRelay, fileSize-cmd.Offset, time.Since(relayStart)))
+					}
+				} else if cmd.Action == "upload" {
+					cleanName := relay.SanitizeFilename(cmd.Filename)
+					fmt.Printf("\n  [Relay] Bridge active! Receiving HTTP Upload from relay (%s)...\n", cleanName)
+					rc, err := relClient.DownloadData()
+					if err != nil {
+						fmt.Printf("  Error downloading from relay: %v\n", err)
+						continue
+					}
+
+					outFile, outName, err := server.CreateReceivedFile(cleanName, "upload.bin")
+					if err != nil {
+						fmt.Printf("  Error creating file: %v\n", err)
+						rc.Close()
+						continue
+					}
+
+					start := time.Now()
+					copied, err := io.Copy(outFile, rc)
+					outFile.Close()
+					rc.Close()
+
+					if err != nil && err != io.EOF {
+						fmt.Printf("\n  Error during transfer: %v\n", err)
+					} else {
+						elapsed := time.Since(start)
+						speed := float64(copied) / elapsed.Seconds()
+						fmt.Printf("  ✅ Relay Upload Complete! Saved to %s in %.1fs (avg %s/s)\n",
+							outName,
+							elapsed.Seconds(),
+							ui.FormatBytes(int64(speed)),
+						)
+					}
+				}
+			}
+		}()
+	}
+
 	if relClient != nil {
 		baseHost := relayURL
 		if receiverURL != "" {
@@ -1141,7 +1236,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		fmt.Printf("  Live Stream: %s\n", greenStr("active")+dimStr("  (experimental)"))
 	}
 	if relClient != nil {
-		fmt.Printf("  Global Relay : %s\n", greenStr("active"))
+		fmt.Printf("  Relay      : %s\n", greenStr("ready  (fallback, "+relayHost(relayURL)+")"))
 	}
 	if session != nil {
 		fmt.Printf("  WebRTC P2P : %s\n", greenStr("ready"))
@@ -1203,12 +1298,33 @@ func printHelp() {
     beam --turn-server turn:my-turn.com:3478 --turn-username user --turn-credential pass send file.zip
 
   OPTIONS:
-    --stun-server      Custom STUN server URL (can be specified multiple times)
-    --turn-server      Custom TURN server URL (can be specified multiple times)
-    --turn-username    TURN server username for authentication
-    --turn-credential  TURN server credential/password for authentication
+    --no-relay           Do not use the hosted relay (same as --relay none)
+    --relay <url>        Relay to use as a fallback (default %s)
+                         Accepts none, off or disabled to turn it off
+    --receiver <url>     Custom receiver page URL (alias --receiver-url)
+    --key, -k <key>      Encryption key for 'beam receive'
+    --stun-server <url>  Custom STUN server URL (can be repeated)
+    --turn-server <url>  Custom TURN server URL (can be repeated)
+    --turn-username <u>  TURN server username
+    --turn-credential <p> TURN server credential/password
+    --discovery-timeout <s> ICE gathering timeout in seconds (default 10, max 60)
+    --buffer-size <bytes> Live pipe backlog size (experimental, default 10 MB)
 
-    --discovery-timeout Custom ICE gathering timeout in seconds (default 10, max 60)
+  RELAY:
+    The receiver page tries the LAN link and direct WebRTC first. The relay
+    is only a fallback for receivers on other networks. File bytes sent
+    through it are end-to-end encrypted (the key stays in the link's #
+    fragment); the relay sees the file name, size and your LAN address.
+    It runs on a free plan and can take up to a minute to wake up.
+
+  ENVIRONMENT:
+    BEAM_RELAY_URL          Same as --relay
+    BEAM_RECEIVER_URL       Same as --receiver
+    BEAM_HOST               IP address to advertise in the LAN link
+    BEAM_DISCOVERY_TIMEOUT  Same as --discovery-timeout
+    BEAM_EMBED_SDP_IN_QR=1  Embed the WebRTC offer in the QR code
+    BEAM_PRINT_QR_URL=1     Also print the URL encoded in the QR code
+    NO_COLOR=1              Disable colored output
 
   HOW IT WORKS:
     Phase 1  Local HTTP server + embedded Gaze web UI
@@ -1218,11 +1334,11 @@ func printHelp() {
     Phase 5  Live terminal piping with local log visualizer (experimental)
 
   Version: %s
-`, version)
+`, defaultRelayURL, version)
 }
 
-func dimStr(s string) string   { return "\033[2m" + s + "\033[0m" }
-func greenStr(s string) string { return "\033[32m" + s + "\033[0m" }
+func dimStr(s string) string   { return ui.Colorize("\033[2m", s) }
+func greenStr(s string) string { return ui.Colorize("\033[32m", s) }
 
 func extractKeyFromURL(u *url.URL) string {
 	if k := u.Query().Get("k"); k != "" {

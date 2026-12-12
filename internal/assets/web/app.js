@@ -2331,6 +2331,7 @@ function init() {
 
   initSpotlight();
   if (typeof window !== 'undefined' && !window.__BEAM_TEST_ENV__) {
+    sweepStaleOPFSTempFiles();
     bootstrap();
   }
 }
@@ -2421,7 +2422,10 @@ async function bootstrap() {
     }
   }
 
-  if (isWebRTCMode && typeof RTCPeerConnection !== 'undefined') {
+  // On a plain-HTTP LAN page the sender's HTTP download is already direct, and
+  // only a native browser download can stream it to disk there.
+  const skipWebRTC = isInsecureContext() && !isRelayPage();
+  if (isWebRTCMode && typeof RTCPeerConnection !== 'undefined' && !skipWebRTC) {
     setLoadingSub('Connecting WebRTC signaling tunnel…');
     try {
       await startWebRTC();
@@ -2476,7 +2480,7 @@ async function fetchMetaAndShowReady() {
     } else {
       checkResumeState();
       renderFileCard(currentFile);
-      setMode('http', 'Direct LAN transfer');
+      setMode('http', transportLabel('http'));
       setState('ready');
     }
   } catch (err) {
@@ -2555,6 +2559,107 @@ function isRelayReverseUploadDisabled() {
   return getTransportEncryptionMode() === 'relay' && !isDirectLocalBackendActive();
 }
 
+// A plain-HTTP LAN page (http://192.168.x.x) is not a secure context, so the
+// save picker, OPFS and service workers are unavailable and large files would
+// end up in RAM. There the browser downloads the file itself instead.
+function isInsecureContext() {
+  return typeof window !== 'undefined' && window.isSecureContext === false;
+}
+
+function isRelayPage() {
+  const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
+  return !!params.get('s');
+}
+
+function canUseNativeLANDownload() {
+  return isInsecureContext() && !isRelayPage() && !shouldDecryptTransport('http') &&
+    !!currentFile && currentFile.size !== -1;
+}
+
+// transportLabel names the path a transfer uses, for the status line.
+function transportLabel(transport) {
+  if (transport === 'webrtc') return 'Direct';
+  return (isRelayPage() && !isDirectLocalBackendActive()) ? 'Via relay' : 'LAN';
+}
+
+// httpModeDesc describes a finished HTTP transfer and its storage target.
+function httpModeDesc(storage) {
+  return transportLabel('http') === 'Via relay' ? `Via relay (${storage})` : `LAN HTTP (${storage})`;
+}
+
+function showStorageWarning(text) {
+  console.warn(text);
+  const el = typeof document !== 'undefined' ? document.getElementById('storage-warning') : null;
+  if (el) {
+    el.textContent = text;
+    el.classList.remove('hidden');
+  }
+}
+
+const OPFS_CLEANUP_MIN_DELAY_MS = 5000;
+
+// opfsCleanupDelay gives the browser time to copy the finished OPFS file to
+// Downloads before the temp entry is removed (about 50 MB/s, at most 10 min).
+function opfsCleanupDelay(size) {
+  const extra = Math.ceil(Math.max(0, size || 0) / (50 * 1024 * 1024)) * 1000;
+  return Math.min(10 * 60 * 1000, OPFS_CLEANUP_MIN_DELAY_MS + extra);
+}
+
+// scheduleOPFSTempCleanup removes the beam_temp_* file after a successful
+// download, once the browser has had time to save it, or when the page goes away.
+function scheduleOPFSTempCleanup(fileName, size) {
+  if (!fileName) return;
+  let done = false;
+  const remove = () => {
+    if (done) return;
+    done = true;
+    removeOPFSTempFile(fileName);
+    if (activeOPFSFileName === fileName) activeOPFSFileName = "";
+    if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('pagehide', remove);
+  };
+  setTimeout(remove, opfsCleanupDelay(size));
+  if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('pagehide', remove);
+}
+
+const OPFS_STALE_AGE_MS = 60 * 60 * 1000;
+
+// sweepStaleOPFSTempFiles removes beam_temp_* files left by earlier visits.
+// It keeps the file named in the resume record and anything written in the
+// last hour, which another open tab may still be using.
+async function sweepStaleOPFSTempFiles(now = Date.now()) {
+  if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return [];
+  const removed = [];
+  try {
+    const keep = getSavedResumeRecord()?.opfsFileName || "";
+    const root = await navigator.storage.getDirectory();
+    for await (const [name, handle] of root.entries()) {
+      if (!name.startsWith('beam_temp') || name === keep || name === activeOPFSFileName) continue;
+      try {
+        const file = await handle.getFile();
+        if (now - file.lastModified < OPFS_STALE_AGE_MS) continue;
+      } catch (_) {}
+      await root.removeEntry(name).catch(() => {});
+      removed.push(name);
+    }
+  } catch (_) {}
+  return removed;
+}
+
+function startNativeLANDownload() {
+  clearSavedResumeState();
+  startTime = Date.now();
+  const a = Object.assign(document.createElement('a'), { href: apiPath('/api/download'), download: currentFile.name, rel: 'noopener' });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { if (a.parentNode) a.parentNode.removeChild(a); }, 5000);
+  setMode('http', 'LAN');
+  showDone(currentFile.name, currentFile.size, 'LAN HTTP (browser download)');
+  const doneTitle = document.getElementById('done-title');
+  if (doneTitle) doneTitle.textContent = 'Download started';
+  const doneMeta = document.getElementById('done-meta');
+  if (doneMeta) doneMeta.innerHTML = '<span>LAN HTTP (browser download)</span><span>Your browser is saving the file. Check its downloads.</span>';
+}
+
 function shouldDecryptTransport(transport) {
   const mode = getTransportEncryptionMode();
   if (mode === 'legacy' || mode === 'all') return true;
@@ -2602,6 +2707,11 @@ async function openOPFSTarget(fileSize) {
 async function startHTTPDownload() {
   if (!currentFile) return;
 
+  if (canUseNativeLANDownload()) {
+    startNativeLANDownload();
+    return;
+  }
+
   const proceed = await checkRamWarning(currentFile.size);
   if (!proceed) {
     return;
@@ -2631,7 +2741,7 @@ async function startHTTPDownload() {
 
   if (!useDiskStream && !opfsSupported && !swSupported) {
     console.warn("Advanced streaming not supported. Large files may cause Out of Memory errors.");
-    alert("Warning: Streaming direct-to-disk is not supported in this browser. Large files may fail due to RAM limits.");
+    showStorageWarning("This browser cannot stream to disk here. Large files may fail because they are kept in memory.");
   }
 
   let swPipePort = null;
@@ -2758,6 +2868,7 @@ async function startHTTPDownload() {
       if (useOPFS) {
         const file = await diskFileHandle.getFile();
         triggerSave(file, currentFile.name);
+        scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size);
       }
     } else if (swPipePort) {
       swPipePort.postMessage('EOF');
@@ -2773,7 +2884,7 @@ async function startHTTPDownload() {
       triggerSave(finalBlob, currentFile.name);
     }
 
-    let modeDesc = diskWritableStream ? (useOPFS ? 'LAN HTTP (OPFS)' : 'LAN HTTP (Direct Disk)') : (swPipePort ? 'LAN HTTP (SW Pipe)' : (useIndexedDB ? 'LAN HTTP (IndexedDB)' : 'LAN HTTP (RAM Blob)'));
+    let modeDesc = httpModeDesc(diskWritableStream ? (useOPFS ? 'OPFS' : 'Direct Disk') : (swPipePort ? 'SW Pipe' : (useIndexedDB ? 'IndexedDB' : 'RAM Blob')));
     showDone(currentFile.name, currentFile.size, modeDesc);
 
   } catch (err) {
@@ -2883,7 +2994,7 @@ function captureIncomingDataChannel(peerConnection) {
 // ── WebRTC P2P mode ───────────────────────────────────────────────────────────
 async function startWebRTC() {
   setState('webrtc');
-  setMode('webrtc', 'WebRTC P2P (optical handshake)');
+  setMode('webrtc', 'Direct (WebRTC)');
 
   let decryptionKey = null;
   try {
@@ -3037,7 +3148,7 @@ async function startWebRTC() {
 
     if (!useDiskStream && !opfsSupported && !swSupported) {
       console.warn("Advanced streaming not supported. Large files may cause Out of Memory errors.");
-      alert("Warning: Streaming direct-to-disk is not supported in this browser. Large files may fail due to RAM limits.");
+      showStorageWarning("This browser cannot stream to disk here. Large files may fail because they are kept in memory.");
     }
 
     let swPipePort = null;
@@ -3179,6 +3290,7 @@ async function startWebRTC() {
                 if (useOPFS) {
                   const file = await diskFileHandle.getFile();
                   triggerSave(file, currentFile.name);
+                  scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size);
                 }
               } else if (swPipePort) {
                 swPipePort.postMessage("EOF");
@@ -3221,7 +3333,7 @@ async function startWebRTC() {
       };
     });
 
-    let modeDesc = diskWritableStream ? (useOPFS ? 'WebRTC P2P (OPFS)' : 'WebRTC P2P (Direct Disk)') : (swPipePort ? 'WebRTC P2P (SW Pipe)' : (useIndexedDB ? 'WebRTC P2P (IndexedDB)' : 'WebRTC P2P (RAM Blob)'));
+    let modeDesc = diskWritableStream ? (useOPFS ? 'Direct WebRTC (OPFS)' : 'Direct WebRTC (Direct Disk)') : (swPipePort ? 'Direct WebRTC (SW Pipe)' : (useIndexedDB ? 'Direct WebRTC (IndexedDB)' : 'Direct WebRTC (RAM Blob)'));
     showDone(currentFile.name, currentFile.size, modeDesc);
     pc.close();
   }
@@ -4579,6 +4691,12 @@ if (typeof module !== 'undefined' && module.exports) {
     parseDecryptionKeyFromHash,
     getTransportEncryptionMode,
     isRelayReverseUploadDisabled,
+    isInsecureContext,
+    canUseNativeLANDownload,
+    transportLabel,
+    httpModeDesc,
+    opfsCleanupDelay,
+    sweepStaleOPFSTempFiles,
     shouldDecryptTransport,
     supportsStreamingRequestBodies,
     parseSessionInput,

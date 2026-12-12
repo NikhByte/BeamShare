@@ -313,3 +313,17 @@ func RenderProgressBar(current, total int64, width int) string {
 
 	return "[" + strings.Repeat("█", completedBlocks) + strings.Repeat("░", remainingBlocks) + "]"
 }
+
+// Transfer paths reported by TransferSummary.
+const (
+	PathDirectWebRTC = "direct WebRTC"
+	PathLANHTTP      = "LAN HTTP"
+	PathRelay        = "relay"
+)
+
+// TransferSummary is the line printed when a transfer finishes. It names the
+// path the bytes took so slow or fallback transfers can be diagnosed.
+func TransferSummary(path string, bytes int64, elapsed time.Duration) string {
+	return fmt.Sprintf("✅ Transfer complete via %s: %s in %.1fs (avg %s)",
+		path, FormatBytes(bytes), elapsed.Seconds(), FormatSpeed(bytes, elapsed))
+}

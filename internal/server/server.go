@@ -17,11 +17,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/beamshare/beam/internal/assets"
+	"github.com/beamshare/beam/internal/ui"
 	qrcode "github.com/skip2/go-qrcode"
 )
 
@@ -81,6 +83,9 @@ func New(filePath string, bufferSize int) (*Server, error) {
 		info, err := os.Stat(filePath)
 		if err != nil {
 			return nil, fmt.Errorf("stat file: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("not a regular file: %s", filePath)
 		}
 		fileName = filepath.Base(filePath)
 		fileSize = info.Size()
@@ -610,7 +615,55 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, snap.fileName))
 	w.Header().Set("Content-Type", guessMIME(snap.fileName))
 
-	http.ServeContent(w, r, snap.fileName, modTime, f)
+	cw := &countingWriter{ResponseWriter: w}
+	start := time.Now()
+	http.ServeContent(cw, r, snap.fileName, modTime, f)
+	if complete, n := cw.completed(r); complete {
+		fmt.Printf("\n  %s\n", ui.TransferSummary(ui.PathLANHTTP, n, time.Since(start)))
+	}
+}
+
+// countingWriter counts the body bytes written so the sender can report a
+// finished LAN HTTP download.
+type countingWriter struct {
+	http.ResponseWriter
+	status int
+	n      int64
+}
+
+func (c *countingWriter) WriteHeader(code int) {
+	c.status = code
+	c.ResponseWriter.WriteHeader(code)
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	n, err := c.ResponseWriter.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (c *countingWriter) Flush() {
+	if f, ok := c.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// completed reports whether a GET response body was sent in full.
+func (c *countingWriter) completed(r *http.Request) (bool, int64) {
+	if r.Method != http.MethodGet || r.Context().Err() != nil {
+		return false, c.n
+	}
+	if c.status != http.StatusOK && c.status != http.StatusPartialContent {
+		return false, c.n
+	}
+	want, err := strconv.ParseInt(c.Header().Get("Content-Length"), 10, 64)
+	if err != nil || want != c.n || c.n == 0 {
+		return false, c.n
+	}
+	return true, c.n
 }
 
 func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
