@@ -100,6 +100,7 @@ transfers less reliable.
 - 2026-12-12: Made browser sender polling cancellation-safe with an owned AbortController and session/token generation checks. Stop aborts in-flight polls, late old-session responses are ignored, and candidate timers cannot publish into a newer share. Focused jsdom and full local gates pass; repeated race/stress coverage remains.
 - 2026-12-12: Added a 25-iteration relay data-cancellation stress regression and ran the focused lifecycle trio 20× under `-race`; blocked writers release their handler slot and both pipe owners. Full local gates pass; only the remaining request-body/pipe edge audit is open.
 - 2026-12-12: Completed the relay owner/cancellation audit and hardened the standalone relay binary with bounded HTTP header/idle timeouts plus signal-driven graceful shutdown and relay cleanup. Added timeout configuration coverage; full gates are pending on the lifecycle branch.
+- 2026-12-12: Deduplicated the browser WebRTC upload branch by delegating `handleUploadFile()` to the tested `uploadFileP2P()` implementation with visible error handling; CLI streamer deduplication remains open.
 
 ## Commands for Manual Verification
 

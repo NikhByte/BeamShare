@@ -114,6 +114,7 @@
 - [x] **Abort stale browser sender polls (`internal/assets/web/app.js`):** Sender polling now owns an `AbortController`, captures the session/token generation, aborts on Stop, and ignores late responses or retry timers from an older share. A focused jsdom regression proves an aborted old response cannot call the peer connection.
 - [x] **Repeat relay cancellation stress (`internal/relay/server_test.go`):** A bounded 25-iteration stress regression repeatedly cancels a blocked `/relay/data` writer and verifies the handler slot and both data-pipe owners are released; the focused lifecycle trio passes 20× under `-race`.
 - [x] **Harden standalone relay server lifecycle (`cmd/relay/main.go`):** Use an `http.Server` with `ReadHeaderTimeout` / `IdleTimeout`, run it under a signal-aware lifecycle, and gracefully call `Shutdown` followed by `relay.Server.Stop()` on `SIGINT`/`SIGTERM`. Configuration coverage passes.
+- [x] **Deduplicate browser WebRTC upload (`internal/assets/web/app.js`):** `handleUploadFile()` now delegates its WebRTC branch to the tested `uploadFileP2P()` path with visible error handling; the CLI streamer deduplication remains a separate follow-up.
 - [ ] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Make `handleUploadFile()` in `app.js` delegate its WebRTC branch to `uploadFileP2P()` (respecting SCTP chunk size limits and `try/catch` error UI) instead of duplicating the chunk loop; unify `streamFileP2P` + `cmd/beam/main_test.go` onto `streamFile` (or `internal/p2p.StreamSender`) so only one battle-tested P2P file streamer exists.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
 
@@ -151,14 +152,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 3 standalone relay server lifecycle hardening
-Status: Phase 5 owner/cancellation audit and stress gate are complete; standalone relay timeouts and signal-driven graceful shutdown are implemented and require the full gates plus protected PR
-Branch and HEAD: `codex/recovery-phase5-lifecycle-final` from `origin/main` at `bed9db8`
-Files changed: `cmd/relay/main.go`, `cmd/relay/main_test.go`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Active item: Phase 6 browser WebRTC path deduplication
+Status: standalone relay lifecycle is merged; browser WebRTC upload now uses the tested common implementation, while CLI streamer deduplication remains open
+Branch and HEAD: `codex/recovery-phase6-webrtc-dedupe` from `origin/main` at `32011ab`
+Files changed: `internal/assets/web/app.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
-Evidence/reproducer: the standalone binary previously used bare `http.ListenAndServe`, with no header/idle bounds and no signal cleanup path. The new server owns its timeouts, listens in a supervised goroutine, handles `SIGINT`/`SIGTERM`, calls `Shutdown` with a bounded context, and then stops relay sweepers.
-Tests already run and exact results: Phase 5 focused stress/lifecycle tests and full gates passed on the merged base; standalone timeout configuration coverage is added here.
+Evidence/reproducer: browser WebRTC upload had a second chunk loop in `handleUploadFile()` with different backpressure behavior from `uploadFileP2P()`. The branch removes that divergence while keeping the existing direct WebRTC, LAN HTTP, and relay-disabled behavior unchanged.
+Tests already run and exact results: existing `uploadFileP2P` chunk/EOF/backpressure tests and the full repository gates are the verification target for this small delegation.
 Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, and merge only when every required check is green.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: run the full local gates, commit the standalone lifecycle hardening, open its protected PR, and merge only after every required check is green.
+Exact next command or edit: run the full local gates, commit the browser WebRTC deduplication, open its protected PR, and merge only after every required check is green; then audit the CLI duplicate.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
