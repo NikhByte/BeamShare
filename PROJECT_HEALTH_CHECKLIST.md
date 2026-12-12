@@ -95,6 +95,7 @@ transfers less reliable.
 - 2026-12-11: Documented the current relay session lifecycle in `docs/RELAY_SESSION_LIFECYCLE.md`, including observable states, legal transitions, pipe/control ownership, cancellation/expiry behavior, and explicit known limits. This was documentation-only; no speculative state machine or transport/fallback was added.
 - 2026-12-11: Fixed a reproducible relay identity edge case: a cancelled upload could leave a stale filename notification beside a closed pipe. Upload notifications now carry filename and matching pipe endpoints as one request object; teardown drains stale notifications, and focused normal/race tests prove the next upload keeps its own identity.
 - 2026-12-11: Added authenticated relay transfer lease refresh: registered sessions renew expiry through an owned heartbeat during `/relay/data` and `/relay/pull`, with immediate activity refresh and clean stop on handler return. Tokenless legacy sessions retain absolute TTL; the short-TTL authenticated lease regression passes 20× under race.
+- 2026-12-12: Fixed relay sweeper restart/idempotence: each generation captures its own stop channel, start/stop are serialized, and `Stop()` waits for workers before clearing the channel for a fresh restart. The double-stop/restart expiry regression passes normally and 20× under race.
 
 ## Commands for Manual Verification
 
