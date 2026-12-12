@@ -177,6 +177,7 @@ Rules:
 - [x] Add Chromium OPFS cleanup coverage for an aborted HTTP transfer: the real Playwright fixture now waits for `beam_resume` removal and deletion of all `beam_temp*` OPFS entries before retrying, then verifies the exact source hash (commit `0f4e98f`). The broader cancellation matrix remains open.
 - [x] Verify IndexedDB fallback cleanup: the no-picker live-stream regression confirms the store is cleared during setup and after `showError()` handles failure (commit `fd98a8e`).
 - [x] Verify Service Worker cancellation cleanup: existing `sw.test.js` coverage exercises ABORT, `ReadableStream.cancel()`, port errors, EOF cleanup, and TTL expiry against the production worker path.
+- [ ] Verify file-picker cancellation at a browser boundary: the production path catches picker rejection and tries existing storage fallbacks, but a jsdom-only fixture did not reach the intended capability branch and was discarded; use a browser fixture before marking this complete.
 - [ ] Add standalone `relay` binary startup/shutdown/integration tests.
 - [ ] Add `beam receive` encrypted relay integration tests.
 - [ ] Run the transfer matrix in Chromium, Firefox, and WebKit; document genuine platform exclusions.
