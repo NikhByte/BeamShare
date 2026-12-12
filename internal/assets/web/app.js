@@ -4497,12 +4497,16 @@ let senderDataChannel = null;
 let senderSessionID = null;
 let senderControlToken = null;
 let isSenderPolling = false;
+let senderPollController = null;
+let senderPollGeneration = 0;
+let senderShareGeneration = 0;
+let senderCandidatePublishTimer = null;
 let senderAborted = false;
 let senderEncryptionKey = null;
 
-function senderRelayHeaders(extra = {}) {
+function senderRelayHeaders(extra = {}, token = senderControlToken) {
   const headers = { ...extra };
-  if (senderControlToken) headers['X-Relay-Sender-Token'] = senderControlToken;
+  if (token) headers['X-Relay-Sender-Token'] = token;
   return headers;
 }
 
@@ -4519,6 +4523,11 @@ function handleSenderFileSelect(file) {
 }
 
 async function startSenderSharing() {
+  const shareGeneration = ++senderShareGeneration;
+  if (senderCandidatePublishTimer !== null) {
+    clearTimeout(senderCandidatePublishTimer);
+    senderCandidatePublishTimer = null;
+  }
   senderAborted = false;
   senderControlToken = null;
   setState('loading');
@@ -4532,22 +4541,25 @@ async function startSenderSharing() {
     const regData = await regRes.json();
     senderSessionID = regData.session;
     senderControlToken = regData.sender_token || null;
+    const sessionID = senderSessionID;
+    const controlToken = senderControlToken;
 
     setLoadingSub('Creating WebRTC peer connection…');
     senderPeerConnection = new RTCPeerConnection({ iceServers: getIceServers({}) });
     
     const localCandidates = [];
     let senderStatePublished = false;
-    let candidatePublishTimer = null;
     const publishCandidateUpdate = () => {
       if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) return;
-      if (!senderStatePublished || candidatePublishTimer !== null) return;
-      candidatePublishTimer = setTimeout(async () => {
-        candidatePublishTimer = null;
+      if (shareGeneration !== senderShareGeneration || senderSessionID !== sessionID) return;
+      if (!senderStatePublished || senderCandidatePublishTimer !== null) return;
+      senderCandidatePublishTimer = setTimeout(async () => {
+        senderCandidatePublishTimer = null;
+        if (shareGeneration !== senderShareGeneration || senderSessionID !== sessionID) return;
         try {
-          await safeFetch(`${backend}/relay/state?session=${senderSessionID}`, {
+          await safeFetch(`${backend}/relay/state?session=${sessionID}`, {
             method: 'POST',
-            headers: senderRelayHeaders({ 'Content-Type': 'application/json' }),
+            headers: senderRelayHeaders({ 'Content-Type': 'application/json' }, controlToken),
             body: JSON.stringify({ candidates: localCandidates })
           });
         } catch (error) {
@@ -4579,9 +4591,9 @@ async function startSenderSharing() {
 
 
     setLoadingSub('Publishing SDP offer to relay…');
-    const stateRes = await safeFetch(`${backend}/relay/state?session=${senderSessionID}`, {
+    const stateRes = await safeFetch(`${backend}/relay/state?session=${sessionID}`, {
       method: 'POST',
-      headers: senderRelayHeaders({ 'Content-Type': 'application/json' }),
+      headers: senderRelayHeaders({ 'Content-Type': 'application/json' }, controlToken),
       body: JSON.stringify({
         offer: senderPeerConnection.localDescription.sdp,
         candidates: localCandidates,
@@ -4956,22 +4968,64 @@ async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConn
   if (pc) {
     senderPeerConnection = pc;
   }
+  const pollSessionID = senderSessionID;
+  const pollToken = senderControlToken;
+  const pollGeneration = ++senderPollGeneration;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  senderPollController = controller;
+  const isCurrentPoll = () => isSenderPolling && !senderAborted &&
+    senderPollGeneration === pollGeneration && senderSessionID === pollSessionID;
+  const waitForPollDelay = (delayMs) => new Promise((resolve) => {
+    let timer;
+    const finish = () => {
+      clearTimeout(timer);
+      if (controller) controller.signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    timer = setTimeout(finish, delayMs);
+    if (controller) {
+      if (controller.signal.aborted) {
+        finish();
+      } else {
+        controller.signal.addEventListener('abort', finish, { once: true });
+      }
+    }
+  });
   isSenderPolling = true;
 
-  while (isSenderPolling && !senderAborted) {
-    try {
-      const pollRes = await safeFetch(`${backend}/relay/poll?session=${senderSessionID}`, {
-        headers: senderRelayHeaders()
-      });
+  try {
+    while (isCurrentPoll()) {
+      let pollRes;
+      try {
+        const pollOptions = { headers: senderRelayHeaders({}, pollToken) };
+        if (controller) pollOptions.signal = controller.signal;
+        pollRes = await safeFetch(`${backend}/relay/poll?session=${pollSessionID}`, pollOptions);
+      } catch (err) {
+        if (!isCurrentPoll() || err?.name === 'AbortError') break;
+        console.warn("Polling error:", err);
+        await waitForPollDelay(2000);
+        continue;
+      }
+      if (!isCurrentPoll()) break;
+
       if (!pollRes.ok) {
         if (pollRes.status === 404 || pollRes.status === 410) {
           break;
         }
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        await waitForPollDelay(2000);
         continue;
       }
 
-      const data = await pollRes.json();
+      let data;
+      try {
+        data = await pollRes.json();
+      } catch (err) {
+        if (!isCurrentPoll()) break;
+        console.warn("Polling response error:", err);
+        await waitForPollDelay(2000);
+        continue;
+      }
+      if (!isCurrentPoll()) break;
       if (data.action === 'answer') {
         try {
           const answerDesc = unwrapSenderAnswer(data.answer);
@@ -4989,29 +5043,30 @@ async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConn
           console.warn("Invalid WebRTC answer:", answerErr);
         }
       } else if (data.action === 'download') {
+        if (!isCurrentPoll()) break;
         document.getElementById('send-link-section').classList.add('hidden');
         document.getElementById('send-progress-section').classList.remove('hidden');
         document.getElementById('send-status-label').textContent = "Streaming via HTTP relay…";
-        await streamFileToHTTP(backend);
+        await streamFileToHTTP(backend, pollSessionID, pollToken);
         break;
       } else if (data.action === 'upload') {
+        if (!isCurrentPoll()) break;
         document.getElementById('send-link-section').classList.add('hidden');
         document.getElementById('send-progress-section').classList.remove('hidden');
         document.getElementById('send-status-label').textContent = "Receiving file from relay…";
-        await receiveFileFromHTTP(backend, data.filename);
+        await receiveFileFromHTTP(backend, data.filename, pollSessionID, pollToken);
         break;
       } else {
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        await waitForPollDelay(1000);
       }
-    } catch (err) {
-      console.warn("Polling error:", err);
-      await new Promise(resolve => setTimeout(resolve, 2000));
     }
+  } finally {
+    if (senderPollController === controller) senderPollController = null;
+    if (senderPollGeneration === pollGeneration) isSenderPolling = false;
   }
-  isSenderPolling = false;
 }
 
-async function streamFileToHTTP(backend) {
+async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken = senderControlToken) {
   const progressCircle = document.getElementById('send-progress-circle');
   const progressPct = document.getElementById('send-progress-pct');
   const statsEl = document.getElementById('send-stats');
@@ -5069,9 +5124,9 @@ async function streamFileToHTTP(backend) {
       });
 
       try {
-        const res = await fetch(`${backend}/relay/data?session=${senderSessionID}`, {
+        const res = await fetch(`${backend}/relay/data?session=${sessionID}`, {
           method: 'POST',
-          headers: senderRelayHeaders(),
+          headers: senderRelayHeaders({}, relayToken),
           body: stream,
           duplex: 'half'
         });
@@ -5126,8 +5181,8 @@ async function streamFileToHTTP(backend) {
       xhr.onerror = () => reject(new Error("Network error during HTTP fallback upload"));
     });
 
-    xhr.open('POST', `${backend}/relay/data?session=${senderSessionID}`, true);
-    if (senderControlToken) xhr.setRequestHeader('X-Relay-Sender-Token', senderControlToken);
+    xhr.open('POST', `${backend}/relay/data?session=${sessionID}`, true);
+    if (relayToken) xhr.setRequestHeader('X-Relay-Sender-Token', relayToken);
     xhr.send(payload);
     await uploadPromise;
 
@@ -5154,8 +5209,8 @@ function supportsStreamingRequestBodies() {
   }
 }
 
-async function receiveFileFromHTTP(backend, filename) {
-  const url = `${backend}/relay/pull?session=${senderSessionID}`;
+async function receiveFileFromHTTP(backend, filename, sessionID = senderSessionID, relayToken = senderControlToken) {
+  const url = `${backend}/relay/pull?session=${sessionID}`;
   
   try {
     const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
@@ -5183,7 +5238,7 @@ async function receiveFileFromHTTP(backend, filename) {
       return;
     }
 
-    const res = await safeFetch(url, { headers: senderRelayHeaders() });
+    const res = await safeFetch(url, { headers: senderRelayHeaders({}, relayToken) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     
     document.getElementById('send-status-label').textContent = "Downloading file…";
@@ -5223,6 +5278,16 @@ function stopSenderSharing() {
   senderAborted = true;
   senderControlToken = null;
   isSenderPolling = false;
+  senderPollGeneration++;
+  senderShareGeneration++;
+  if (senderPollController) {
+    try { senderPollController.abort(); } catch (e) {}
+    senderPollController = null;
+  }
+  if (senderCandidatePublishTimer !== null) {
+    clearTimeout(senderCandidatePublishTimer);
+    senderCandidatePublishTimer = null;
+  }
   
   if (senderDataChannel) {
     try { senderDataChannel.close(); } catch(e){}

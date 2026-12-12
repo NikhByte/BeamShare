@@ -97,6 +97,7 @@ transfers less reliable.
 - 2026-12-11: Added authenticated relay transfer lease refresh: registered sessions renew expiry through an owned heartbeat during `/relay/data` and `/relay/pull`, with immediate activity refresh and clean stop on handler return. Tokenless legacy sessions retain absolute TTL; the short-TTL authenticated lease regression passes 20× under race.
 - 2026-12-12: Fixed relay sweeper restart/idempotence: each generation captures its own stop channel, start/stop are serialized, and `Stop()` waits for workers before clearing the channel for a fresh restart. The double-stop/restart expiry regression passes normally and 20× under race.
 - 2026-12-12: Fixed the immediate-download `/relay/poll` owner-count leak by registering poller-slot cleanup before the fast return. The focused normal/race tests and all local Go/JS/TypeScript/build/Chromium gates pass; stale browser poll auditing remains open.
+- 2026-12-12: Made browser sender polling cancellation-safe with an owned AbortController and session/token generation checks. Stop aborts in-flight polls, late old-session responses are ignored, and candidate timers cannot publish into a newer share. Focused jsdom and full local gates pass; repeated race/stress coverage remains.
 
 ## Commands for Manual Verification
 
