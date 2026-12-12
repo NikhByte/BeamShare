@@ -1138,7 +1138,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 	// ── Connection mode summary ───────────────────────────────────────────────
 	if isLive {
-		fmt.Printf("  Live Stream: %s\n", greenStr("active"))
+		fmt.Printf("  Live Stream: %s\n", greenStr("active")+dimStr("  (experimental)"))
 	}
 	if relClient != nil {
 		fmt.Printf("  Global Relay : %s\n", greenStr("active"))
@@ -1184,10 +1184,13 @@ func printHelp() {
 
   Unstoppable P2P file transfer — even on restricted Wi-Fi.
 
+  SUPPORTED: beam send <file> to a browser receiver, one file at a time.
+  Live piping, browser sending and sending back to the laptop are experimental.
+
   USAGE:
     beam send <file>     Share a file — prints URL + QR, opens WebRTC tunnel
     beam <file>          Shorthand for 'beam send <file>'
-    beam [piped stdin]   Live Terminal Piping mode (Phase 5)
+    beam [piped stdin]   Live terminal piping (experimental)
     beam receive <code>  Download a file from an active Beam sender or relay session
     beam version         Print version information
     beam help            Show this help message
@@ -1195,7 +1198,7 @@ func printHelp() {
   EXAMPLES:
     beam send report.pdf
     beam notes.txt
-    cat logs.txt | beam   (Phase 5 — Live Pipe)
+    cat logs.txt | beam   (experimental live pipe)
     beam --stun-server stun:my-stun.com:3478 send my-file.txt
     beam --turn-server turn:my-turn.com:3478 --turn-username user --turn-credential pass send file.zip
 
@@ -1212,7 +1215,7 @@ func printHelp() {
     Phase 2  mDNS broadcast (<hostname>.local) + real QR code
     Phase 3  WebRTC offer baked into QR → optical handshake → P2P tunnel
     Phase 4  64KB chunked streaming + Direct-to-Disk API (large files)
-    Phase 5  Live terminal piping with local log visualizer
+    Phase 5  Live terminal piping with local log visualizer (experimental)
 
   Version: %s
 `, version)
