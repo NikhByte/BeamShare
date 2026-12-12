@@ -70,7 +70,7 @@
   - Live-stream focused verification: server and integration live tests pass under `-race`, including 10 repetitions of the live-stream suite.
   - The merged cancellation/exact-hash gates passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 83/83, and local Chromium 10/10.
 - **Broken / In-Progress:**
-  - The previous WebKit/data-channel, relay-security, cancellation-policy, exact-hash, live-stream, lifecycle documentation, atomic upload identity, authenticated lease, and sweeper lifecycle work is merged and protected on `main`; the active unmerged work fixes an immediate-download poller-slot leak while the broader owner audit continues.
+  - The previous WebKit/data-channel, relay-security, cancellation-policy, exact-hash, live-stream, lifecycle documentation, atomic upload identity, authenticated lease, sweeper lifecycle, poller ownership, stale-poll, and stress work is merged and protected on `main`; the active unmerged work hardens standalone relay HTTP lifecycle.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
@@ -113,7 +113,7 @@
 - [x] **Release immediate relay download poll slots (`internal/relay/server.go`):** Register poller-slot cleanup before the immediate-download fast path returns, so repeated sender polls cannot consume `MaxPollersPerSession`. A focused normal test and 20× race run pass.
 - [x] **Abort stale browser sender polls (`internal/assets/web/app.js`):** Sender polling now owns an `AbortController`, captures the session/token generation, aborts on Stop, and ignores late responses or retry timers from an older share. A focused jsdom regression proves an aborted old response cannot call the peer connection.
 - [x] **Repeat relay cancellation stress (`internal/relay/server_test.go`):** A bounded 25-iteration stress regression repeatedly cancels a blocked `/relay/data` writer and verifies the handler slot and both data-pipe owners are released; the focused lifecycle trio passes 20× under `-race`.
-- [ ] **Harden standalone relay server lifecycle (`cmd/relay/main.go`):** Replace bare `http.ListenAndServe` with an `http.Server` using `ReadHeaderTimeout` / `IdleTimeout` and graceful `SIGINT`/`SIGTERM` shutdown calling `srv.Stop()`.
+- [x] **Harden standalone relay server lifecycle (`cmd/relay/main.go`):** Use an `http.Server` with `ReadHeaderTimeout` / `IdleTimeout`, run it under a signal-aware lifecycle, and gracefully call `Shutdown` followed by `relay.Server.Stop()` on `SIGINT`/`SIGTERM`. Configuration coverage passes.
 - [ ] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Make `handleUploadFile()` in `app.js` delegate its WebRTC branch to `uploadFileP2P()` (respecting SCTP chunk size limits and `try/catch` error UI) instead of duplicating the chunk loop; unify `streamFileP2P` + `cmd/beam/main_test.go` onto `streamFile` (or `internal/p2p.StreamSender`) so only one battle-tested P2P file streamer exists.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
 
@@ -151,14 +151,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 5 post-transfer owner/cancellation audit
-Status: immediate poller ownership, stale browser sender cancellation, and repeated data-cancellation stress are fixed and verified; the remaining owner audit is limited to request-body/pipe edge paths
-Branch and HEAD: `codex/recovery-phase5-stress` from `origin/main` at `7f57761`
-Files changed: `internal/relay/server_test.go`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Active item: Phase 3 standalone relay server lifecycle hardening
+Status: Phase 5 owner/cancellation audit and stress gate are complete; standalone relay timeouts and signal-driven graceful shutdown are implemented and require the full gates plus protected PR
+Branch and HEAD: `codex/recovery-phase5-lifecycle-final` from `origin/main` at `bed9db8`
+Files changed: `cmd/relay/main.go`, `cmd/relay/main_test.go`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
-Evidence/reproducer: after Stop, an in-flight `/relay/poll` could remain alive and later act through mutable global sender state. The poll now uses a captured session/token and generation, AbortController cancellation, and post-await ownership checks; candidate publication timers use the same share generation. The stress regression repeatedly cancels blocked relay writers and checks that no handler or pipe owner remains.
-Tests already run and exact results: focused stress and lifecycle tests pass normally and 20× under `-race`; full Go/JS/TypeScript/build/Chromium gates pass, including 84 JS tests and 10/10 local Chromium scenarios.
-Tests still required: open a protected PR for the stress coverage, merge only when every required check is green, then finish the remaining request-body/pipe ownership audit.
+Evidence/reproducer: the standalone binary previously used bare `http.ListenAndServe`, with no header/idle bounds and no signal cleanup path. The new server owns its timeouts, listens in a supervised goroutine, handles `SIGINT`/`SIGTERM`, calls `Shutdown` with a bounded context, and then stops relay sweepers.
+Tests already run and exact results: Phase 5 focused stress/lifecycle tests and full gates passed on the merged base; standalone timeout configuration coverage is added here.
+Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, and merge only when every required check is green.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: commit the repeated cancellation stress coverage, open its protected PR, and merge only after every required check is green; then finish the remaining owner audit.
+Exact next command or edit: run the full local gates, commit the standalone lifecycle hardening, open its protected PR, and merge only after every required check is green.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
