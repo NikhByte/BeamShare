@@ -59,7 +59,7 @@
 
 ## 3. Current State & Blockers
 
-- **Working (verified on `codex/recovery-phase7-cancellation-boundaries` at `0f4e98f`):**
+- **Working (verified on `codex/recovery-phase7-cancellation-storage-more` at `fd98a8e`):**
   - `go vet ./...`
   - `npm test` — 85/85 JS unit tests passing across 5 suites
   - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
@@ -71,6 +71,7 @@
   - The current boundary-test gates passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 85/85, TypeScript, and local Chromium 10/10.
   - `TestEncryptedRelayResumeUsesPlaintextOffsetWithoutTruncatingFrames` now covers plaintext resume offsets 65,535, 65,536, and 65,537 bytes (before, at, and after the 64 KiB AES-GCM frame boundary), normally and under `-race`.
   - The Chromium aborted-download regression now also proves `beam_resume` is cleared and no `beam_temp*` OPFS entry remains before retry; the retry still matches the source hash.
+  - The no-picker IndexedDB fallback test now proves its store is cleared on initialization and again when the live transfer fails; the Service Worker suite already covers ABORT, stream cancellation, port errors, and TTL cleanup.
 - **Broken / In-Progress:**
   - The previous WebKit/data-channel, relay-security, cancellation-policy, exact-hash, live-stream, lifecycle documentation, atomic upload identity, authenticated lease, sweeper lifecycle, poller ownership, stale-poll, and stress work is merged and protected on `main`; the active unmerged work hardens standalone relay HTTP lifecycle.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
@@ -129,6 +130,8 @@
 - [x] **Add E2E test for Web Sender `enc=all` HTTP relay fallback:** `e2e/tests/client-qr.spec.ts` forces receiver WebRTC failure, completes the encrypted relay HTTP transfer, and compares the downloaded SHA-256 with the source; Chromium case 2 passes.
 - [x] **Cover encrypted relay resume frame boundaries (`internal/relay/relay_test.go`, commit `5c5f10e`):** Resume offsets one byte before, exactly at, and one byte after the 64 KiB AES-GCM plaintext frame boundary; each case verifies the returned suffix hash/bytes and rejects a plaintext `Content-Length` on the encrypted range response. Normal and race-focused tests plus the full local gate pass.
 - [x] **Assert OPFS cleanup after an aborted HTTP download (`e2e/tests/transfer-matrix.spec.ts`, commit `0f4e98f`):** The Chromium abort-and-retry case now waits for `beam_resume` to clear and all `beam_temp*` OPFS entries to disappear before retrying; the retried file still matches the source hash.
+- [x] **Verify IndexedDB fallback cleanup (`internal/assets/web/app.test.js`, commit `fd98a8e`):** The no-picker live-stream path clears its IndexedDB store during setup and when `showError()` handles a failed transfer; the focused regression and full 86-test JavaScript suite pass.
+- [x] **Verify Service Worker cancellation cleanup (`internal/assets/web/sw.test.js`):** Existing production-worker tests cover ABORT, `ReadableStream.cancel()`, port errors, EOF cleanup, and TTL expiry; no duplicate worker path was added.
 - [ ] **Add integration tests for `cmd/relay` and `beam receive <code>`:** Test the standalone `relay` binary end-to-end (startup, `/relay/*` + `/api/*`, graceful shutdown) and test `beam receive <relay-url>` against an AES-GCM encrypted relay session.
 - [ ] **Add E2E stream cancellation, resume & multi-browser tests:** Add Playwright tests covering aborted/cancelled downloads (verifying Service Worker / OPFS cleanup and zero leaked goroutines) and verify `webkit` / `firefox` E2E compatibility when Playwright browsers are installed.
 - [ ] **Upgrade CI workflows (`.github/workflows/ci.yml`, `.github/workflows/e2e.yml`):** Enable `go test -race ./...` (on Linux/macOS), `go vet ./...`, `npx tsc --noEmit`, fail-fast exit code propagation, and automated validation of `Dockerfile` / `render.yaml` / `vercel.json`.
@@ -161,12 +164,12 @@
 
 Active item: Phase 7 storage and cancellation boundary coverage
 Status: complete locally; protected review pending
-Branch and HEAD: `codex/recovery-phase7-cancellation-boundaries` at `0f4e98f`, from merged `origin/main` at `38684ee`
-Files changed: `e2e/tests/transfer-matrix.spec.ts`, then this handoff/checklist documentation update
-Invariant being protected: a failed browser transfer must report failure, clear resumable metadata, remove its temporary OPFS file, and leave a retry starting from a clean target; no partial output may be presented as complete.
-Evidence/reproducer: the Chromium abort-and-retry test now intercepts the first `/api/download`, waits for the visible error, checks `localStorage.getItem('beam_resume') === null`, enumerates OPFS to require no `beam_temp*` entries, then retries and compares the final SHA-256 with the source.
-Tests already run and exact results: focused cancellation Playwright 1/1 passes; `go vet ./...`, full `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 85/85, `npx tsc --noEmit`, and local Chromium Playwright 10/10 pass.
-Tests still required: push the branch, open the protected PR, and wait for every required check before merging; then continue with the remaining Service Worker, IndexedDB, picker, relay, and WebRTC cancellation boundaries.
+Branch and HEAD: `codex/recovery-phase7-cancellation-storage-more` at `fd98a8e`, from merged `origin/main` at `44bcfe6`
+Files changed: `internal/assets/web/app.test.js`, then this handoff/checklist documentation update
+Invariant being protected: storage fallbacks must clear buffered data on failure; an IndexedDB-backed transfer must not retain chunks after the user-visible error state.
+Evidence/reproducer: the no-picker live-stream test uses a real IndexedDB lifecycle mock, starts `startHTTPSSE()`, invokes the normal `showError()` cleanup, and verifies the store clear runs during setup and failure cleanup. The Service Worker production-worker suite already proves its independent cancellation events remove stream ownership.
+Tests already run and exact results: focused IndexedDB test passes; `npm test` 86/86 passes; prior local `go vet ./...`, full `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npx tsc --noEmit`, and Chromium Playwright 10/10 remain green.
+Tests still required: push the branch, open the protected PR, and wait for every required check before merging; then continue with picker, relay, and WebRTC cancellation boundaries.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: commit the documentation update, push `codex/recovery-phase7-cancellation-boundaries`, open the protected PR, and merge only after every required check is green; then inspect the remaining cancellation/storage gate.
+Exact next command or edit: commit the documentation update, push `codex/recovery-phase7-cancellation-storage-more`, open the protected PR, and merge only after every required check is green; then inspect the remaining cancellation/storage gate.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.

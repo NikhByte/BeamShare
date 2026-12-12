@@ -108,6 +108,7 @@ transfers less reliable.
 - 2026-12-12: Reconciled the stale checklist: existing `e2e/tests/client-qr.spec.ts` already covers Web Sender `enc=all` encrypted relay HTTP fallback with forced WebRTC failure and exact SHA-256 verification; local and protected matrices pass.
 - 2026-12-12: Added encrypted relay resume boundary coverage at 65,535, 65,536, and 65,537 plaintext bytes around the 64 KiB AES-GCM frame boundary. Each real relay range case returns the exact suffix without a plaintext `Content-Length`; focused normal/race tests and the full local gate pass in commit `5c5f10e`.
 - 2026-12-12: Extended the Chromium aborted-download regression to verify cancellation cleanup: `beam_resume` is cleared and all temporary `beam_temp*` OPFS entries are gone before retry; the retry still matches the source hash. Focused 1/1 and full 10/10 Chromium checks pass in commit `0f4e98f`.
+- 2026-12-12: Added IndexedDB fallback cancellation coverage: the no-picker live-stream path clears its store during setup and again when `showError()` handles failure. The focused regression and full JavaScript suite pass 86/86 in commit `fd98a8e`; Service Worker ABORT/cancel/error/TTL coverage was also reconciled as already present.
 
 ## Commands for Manual Verification
 
