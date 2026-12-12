@@ -118,6 +118,7 @@
 - [x] **Deduplicate CLI WebRTC streaming (`cmd/beam/main.go`, `cmd/beam/main_test.go`):** Removed the unused duplicate `streamFileP2P` algorithm and its semaphore; the existing CLI tests now exercise the production `streamFile()` implementation directly.
 - [x] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Browser WebRTC uploads now delegate to `uploadFileP2P()`, and CLI streaming tests now exercise the production `streamFile()` implementation, so both paths have one authoritative implementation.
 - [x] **Deduplicate QR generation (`internal/assets/web/app.js`):** Removed the unused legacy QR encoders and third-party QRious branch; production renderers and test helpers now use the same local `qrcodegen` encoder and error-correction settings.
+- [x] **Delete proven-dead QR error helper (`internal/assets/web/app.js`):** `showQRError()` had no production/test call sites and was removed without changing the active QR or transfer paths.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
 
 ### Phase D — Testing & CI/CD Hardening
@@ -154,14 +155,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 6 QR generation path deduplication
-Status: browser upload, CLI streaming, AES-GCM frame parsing, and QR generation now each have one authoritative implementation; the QR branch passed all local gates and is ready for protected review
-Branch and HEAD: `codex/recovery-phase6-qr-dedupe` from `origin/main` at `8602861`
+Active item: Phase 6 proven-dead code cleanup
+Status: browser upload, CLI streaming, AES-GCM frame parsing, and QR generation now each have one authoritative implementation; the proven-dead QR error helper is removed and needs the local gates plus protected review
+Branch and HEAD: `codex/recovery-phase6-dead-code-audit` from `origin/main` at `1af0efa`
 Files changed: `internal/assets/web/app.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
-Evidence/reproducer: the browser carried multiple QR encoders plus a third-party QRious canvas branch. The production canvas/SVG renderers and client helper now share the local `qrcodegen` encoder; the dead legacy encoders and network-style renderer path are removed.
-Tests already run and exact results: `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, `npm test` (85/85), `tsc --noEmit`, both Go builds, and local Chromium Playwright (10/10) pass. QR E2E coverage confirms client-side rendering without third-party requests and the full transfer matrix remains green.
-Tests still required: open a protected PR and merge only when every required check is green.
+Evidence/reproducer: `showQRError()` is defined but has no call sites in production or tests and is not exported; the active `renderQRCode()` error handling remains unchanged.
+Tests already run and exact results: the preceding QR branch passed `npm test` (85/85), full Go/TypeScript/build gates, and local Chromium Playwright (10/10). This dead-code branch still requires the local gates and protected review.
+Tests still required: run the full local gates, open a protected PR, and merge only when every required check is green.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: commit the QR consolidation, open its protected PR, and merge only after every required check is green; then inspect the next Phase 6 dead-code candidate.
+Exact next command or edit: run the full local gates, commit the proven-dead helper cleanup, open its protected PR, and merge only after every required check is green; then inspect the next dead-code candidate.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
