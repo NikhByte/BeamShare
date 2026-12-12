@@ -1,8 +1,8 @@
 # BeamShare
 
-BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping tool. It is built for developers and students who need to move files or stream terminal output between machines on restrictive networks (such as campus or corporate Wi-Fi) without installing a client on the receiving device.
+BeamShare (`beam` + Gaze) sends a file from your terminal to a browser on another device. The receiver opens a link or scans a QR code and needs nothing installed.
 
-The sender runs a Go CLI (`beam`) that embeds a zero-install web receiver (`Gaze`). It establishes a direct WebRTC `RTCDataChannel` when possible, falls back to local HTTP streaming on the same LAN, or tunnels encrypted chunks through a standalone Go relay server (`relay`) when NAT traversal fails.
+The sender runs a Go CLI (`beam`) that embeds a zero-install web receiver (`Gaze`). The receiver page tries a direct WebRTC data channel first, then plain HTTP over the same LAN, and falls back to an encrypted hosted relay when neither works. Whether a given network allows a direct path depends on its firewall and NAT; BeamShare cannot promise a transfer on every network.
 
 ![Gaze Web Receiver UI](docs/media/gaze_ui.png)
 
@@ -18,11 +18,26 @@ Current state, known problems and next steps: [`STATUS.md`](STATUS.md).
 
 ## Install and Run
 
-### Prerequisites
+### Install a release
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NikhByte/BeamShare/main/scripts/install.sh | sh
+```
+
+The script downloads the binary for your OS and CPU (Linux or macOS, amd64 or arm64) from the [latest release](https://github.com/NikhByte/BeamShare/releases/latest), checks it against the published SHA-256 checksums and installs it to `/usr/local/bin` or `~/.local/bin`. On Windows, download the `.zip` from the releases page. Then:
+
+```bash
+beam send path/to/file.zip
+```
+
+Open the printed link (or scan the QR code) on the receiving device. Use `beam version` to see which release you have.
+
+### Build from source
+
+#### Prerequisites
 - Go 1.21+
 - Node.js 20+ (only required for running the web unit tests or Playwright E2E suite)
 
-### Build
 ```bash
 git clone https://github.com/NikhByte/BeamShare.git
 cd BeamShare
@@ -33,7 +48,7 @@ go build -o bin/relay ./cmd/relay
 ### Usage
 ```bash
 # Send a file (starts local server, prints QR code and session URL)
-./bin/beam send path/to/file.zip
+beam send path/to/file.zip   # or ./bin/beam when built from source
 
 # Stream stdin live to a browser (experimental)
 cat app.log | ./bin/beam
@@ -87,6 +102,18 @@ direct WebRTC first, and file bytes go through the relay only when both fail.
 | `BEAM_PRINT_QR_URL=1` | Also print the URL encoded in the QR code |
 | `NO_COLOR=1` | Disable colored output |
 
+## What is encrypted
+
+| Path | Encrypted? |
+|---|---|
+| Direct WebRTC from the CLI | WebRTC's own DTLS transport encryption, but no extra BeamShare layer; the CLI data channel carries the file as plain frames inside it |
+| LAN HTTP (`http://192.168.x.x:port`) | **No.** Plain HTTP; anyone on the same network who can see the traffic can read the file. The session token in the link limits who can request it. |
+| Via the relay | Yes, AES-256-GCM end to end. The key is in the link's `#k=` fragment, so the relay never sees it. |
+
+## What has been tested
+
+All automated tests (Go, jsdom and Playwright on Chromium, with Firefox and WebKit in CI) run on one machine over loopback. The two-device results on real networks are recorded in the table in [`STATUS.md`](STATUS.md). The performance figures below were measured on loopback and say nothing about real network speed.
+
 ## Security Layers
 
 Only security controls verified in the codebase are listed below:
@@ -104,7 +131,7 @@ Only security controls verified in the codebase are listed below:
 
 ## Edge Cases, Limits, and Stress Behaviour
 
-All numbers below were measured locally against `bin/beam` (raw output saved in [`docs/media/benchmark_raw.txt`](docs/media/benchmark_raw.txt)).
+All numbers below were measured on loopback against `bin/beam` (raw output saved in [`docs/media/benchmark_raw.txt`](docs/media/benchmark_raw.txt)).
 
 ### Measured Performance (Python `concurrent.futures` + `urllib.request`)
 - **Static UI (`GET /`, 200 requests, 20 concurrent workers)**:
@@ -123,7 +150,7 @@ All numbers below were measured locally against `bin/beam` (raw output saved in 
 - **Empty file (`0 bytes`)**: `GET /api/download` returns `200 OK` with `Content-Length: 0`.
 - **Invalid or missing token**: `GET /api/download` returns `401 Unauthorized`.
 - **Unknown `/api/*` route**: Auth middleware rejects unauthenticated requests with `401 Unauthorized` before routing.
-- **Large files (multi-GB)**: Browser receiver uses Origin Private File System (OPFS) or Service Worker streaming (`internal/assets/web/sw.js`) instead of buffering the entire file in RAM.
+- **Large files (multi-GB)**: On a plain-HTTP LAN link the browser downloads the file itself (`/api/download`), so it streams to disk and supports Range resume. On secure origins (localhost, the https relay page) the receiver uses the save picker, Origin Private File System (OPFS) or Service Worker streaming (`internal/assets/web/sw.js`). A multi-GB transfer to a real phone has not been verified yet.
 - **Relay WebRTC/HTTP stress under external WAN**: *not tested* (local loopback only).
 
 ## Running Tests

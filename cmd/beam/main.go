@@ -1242,7 +1242,7 @@ func printHelp() {
   ██████╔╝███████╗██║  ██║██║ ╚═╝ ██║
   ╚═════╝ ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝
 
-  Unstoppable P2P file transfer — even on restricted Wi-Fi.
+  Send a file from your terminal to any browser: direct when possible, relay as a fallback.
 
   SUPPORTED: beam send <file> to a browser receiver, one file at a time.
   Live piping, browser sending and sending back to the laptop are experimental.
