@@ -172,7 +172,7 @@ Rules:
 - [x] Keep the current direct WebRTC, relay-enabled WebRTC, LAN HTTP, relay HTTP, and fallback Chromium tests: the local 10-case matrix and protected cross-browser matrix remain green.
 - [x] Add Web Sender `enc=all` HTTP relay fallback with exact hash verification: the existing client QR E2E forces WebRTC failure and compares the final download SHA-256.
 - [x] Add encrypted reverse relay upload or explicit-disabled-path tests: jsdom regression proves relay-mode HTTP fallback does not construct or send an XMLHttpRequest and reports the supported alternatives.
-- [ ] Add resume tests at offsets before, at, and after AES-GCM frame boundaries.
+- [x] Add resume tests at offsets before, at, and after AES-GCM frame boundaries: `TestEncryptedRelayResumeUsesPlaintextOffsetWithoutTruncatingFrames` now exercises 65,535, 65,536, and 65,537 byte plaintext offsets through the real encrypted relay range path; all three return the exact requested suffix and the encrypted response omits a plaintext `Content-Length` (commit `5c5f10e`).
 - [ ] Add cancellation tests for OPFS, Service Worker, IndexedDB, file picker, HTTP, relay, and WebRTC.
 - [ ] Add standalone `relay` binary startup/shutdown/integration tests.
 - [ ] Add `beam receive` encrypted relay integration tests.

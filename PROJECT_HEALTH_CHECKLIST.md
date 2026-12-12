@@ -106,6 +106,7 @@ transfers less reliable.
 - 2026-12-12: Consolidated browser QR generation on the local `qrcodegen` encoder, removed duplicate legacy encoders and the QRious branch, and passed the full local Go/JS/TypeScript/build/Chromium gates, including 85/85 JavaScript and 10/10 Chromium cases. Protected review is pending.
 - 2026-12-12: Removed the proven-dead `showQRError()` helper after confirming zero production/test call sites; full gates are pending on the dead-code audit branch.
 - 2026-12-12: Reconciled the stale checklist: existing `e2e/tests/client-qr.spec.ts` already covers Web Sender `enc=all` encrypted relay HTTP fallback with forced WebRTC failure and exact SHA-256 verification; local and protected matrices pass.
+- 2026-12-12: Added encrypted relay resume boundary coverage at 65,535, 65,536, and 65,537 plaintext bytes around the 64 KiB AES-GCM frame boundary. Each real relay range case returns the exact suffix without a plaintext `Content-Length`; focused normal/race tests and the full local gate pass in commit `5c5f10e`.
 
 ## Commands for Manual Verification
 
