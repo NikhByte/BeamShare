@@ -975,18 +975,6 @@ function renderQRToCanvas(qr, canvas, border = 4) {
   }
 }
 
-function showQRError(element, message) {
-  if (!element) return;
-  const tagName = element.tagName ? element.tagName.toLowerCase() : '';
-  if (tagName === 'img') {
-    element.alt = message;
-    const errSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180"><rect width="100%" height="100%" fill="#1f2937"/><text x="50%" y="50%" font-family="sans-serif" font-size="12" fill="#ef4444" text-anchor="middle" dominant-baseline="middle">' + message + '</text></svg>';
-    element.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(errSvg);
-  } else {
-    element.textContent = message;
-  }
-}
-
 // ── Constants ─────────────────────────────────────────────────────────────────
 const STUN_SERVERS    = [
   { urls: 'stun:stun.l.google.com:19302' },
