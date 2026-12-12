@@ -1942,6 +1942,62 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
   });
 
+  test('stopSenderSharing aborts an in-flight poll and prevents stale sender work', async () => {
+    const file = new window.File([new Uint8Array([1, 2, 3])], 'stale-poll.bin');
+    app.handleSenderFileSelect(file);
+
+    class MockPC {
+      constructor() {
+        this.iceGatheringState = 'complete';
+        this.localDescription = { sdp: 'v=0...' };
+      }
+      createDataChannel() { return { close() {} }; }
+      async createOffer() { return { sdp: 'v=0...' }; }
+      async setLocalDescription(description) { this.localDescription = description; }
+      async setRemoteDescription() { throw new Error('stale poll must not set a remote description'); }
+      close() {}
+    }
+
+    global.RTCPeerConnection = window.RTCPeerConnection = MockPC;
+    let pollSignal = null;
+    let pollAborted = false;
+    let resolvePoll;
+    global.fetch = window.fetch = async (url, options = {}) => {
+      const urlString = url.toString();
+      if (urlString.includes('/relay/register')) {
+        return { ok: true, status: 200, json: async () => ({ session: 'stale-session', sender_token: 'stale-token' }) };
+      }
+      if (urlString.includes('/relay/state')) {
+        return { ok: true, status: 200, json: async () => ({ status: 'ok' }) };
+      }
+      if (urlString.includes('/relay/poll')) {
+        pollSignal = options.signal;
+        return new Promise((resolve) => {
+          resolvePoll = resolve;
+          options.signal.addEventListener('abort', () => {
+            pollAborted = true;
+          }, { once: true });
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    await app.startSenderSharing();
+    const pollPromise = app.startSenderPolling('http://localhost:8080');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    app.stopSenderSharing();
+    resolvePoll({
+      ok: true,
+      status: 200,
+      json: async () => ({ action: 'answer', answer: { type: 'answer', sdp: 'stale-answer' } })
+    });
+    await pollPromise;
+
+    assert.equal(pollSignal.aborted, true);
+    assert.equal(pollAborted, true);
+    assert.equal(document.getElementById('state-send-home').classList.contains('hidden'), false);
+  });
+
   test('sendWebRTCFile caps encrypted frames at 32,800 bytes and clamps to sctp.maxMessageSize', async () => {
     global.FileReader = window.FileReader;
     const plainBytes = new Uint8Array(70 * 1024);

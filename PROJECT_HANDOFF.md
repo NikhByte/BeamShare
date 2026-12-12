@@ -111,6 +111,7 @@
 - [x] **Refresh authenticated relay transfer leases (`internal/relay/server.go`):** Registered sender-token sessions renew their expiry through an owned heartbeat while `/relay/data` or `/relay/pull` is active; activity writes refresh immediately, and tokenless legacy in-process sessions retain absolute TTL behavior. Focused expiry/teardown tests pass normally, under race, and the authenticated lease test passes 20× under race.
 - [x] **Make relay sweepers restart-safe (`internal/relay/server.go`):** Each sweeper generation captures its own stop channel; `Stop()` is idempotent, waits for old sweeper goroutines, clears the closed channel, and permits a later start to create fresh tickers. Focused normal/race stress coverage passes.
 - [x] **Release immediate relay download poll slots (`internal/relay/server.go`):** Register poller-slot cleanup before the immediate-download fast path returns, so repeated sender polls cannot consume `MaxPollersPerSession`. A focused normal test and 20× race run pass.
+- [x] **Abort stale browser sender polls (`internal/assets/web/app.js`):** Sender polling now owns an `AbortController`, captures the session/token generation, aborts on Stop, and ignores late responses or retry timers from an older share. A focused jsdom regression proves an aborted old response cannot call the peer connection.
 - [ ] **Harden standalone relay server lifecycle (`cmd/relay/main.go`):** Replace bare `http.ListenAndServe` with an `http.Server` using `ReadHeaderTimeout` / `IdleTimeout` and graceful `SIGINT`/`SIGTERM` shutdown calling `srv.Stop()`.
 - [ ] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Make `handleUploadFile()` in `app.js` delegate its WebRTC branch to `uploadFileP2P()` (respecting SCTP chunk size limits and `try/catch` error UI) instead of duplicating the chunk loop; unify `streamFileP2P` + `cmd/beam/main_test.go` onto `streamFile` (or `internal/p2p.StreamSender`) so only one battle-tested P2P file streamer exists.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
@@ -150,13 +151,13 @@
 ## Active Switching Block
 
 Active item: Phase 5 post-transfer owner/cancellation audit
-Status: the immediate-download poller leak is fixed and verified; the broader owner audit remains open for stale browser polls and repeated race/stress coverage
-Branch and HEAD: `codex/recovery-phase5-owner-audit` from `origin/main` at `83c32f5`
-Files changed: `internal/relay/server.go`, `internal/relay/server_test.go`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Status: immediate poller ownership and stale browser sender cancellation are fixed and verified; the next ordered item is repeated race/stress coverage
+Branch and HEAD: `codex/recovery-phase5-stale-poll` from `origin/main` at `81e794a`
+Files changed: `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
-Evidence/reproducer: an immediate `/relay/poll` download response returned before registering the deferred `activePollers` decrement, so repeated fast polls could permanently consume the session's poller budget. The cleanup now covers both immediate and blocking poll paths.
-Tests already run and exact results: focused immediate-download and max-poller tests pass normally and 20× under `-race`; full Go/JS/TypeScript/build/Chromium gates pass, including 10/10 local Chromium scenarios.
-Tests still required: open a protected PR for the poller-slot fix, merge only when every required check is green, then continue the stale-browser-poll and repeated race/stress audit.
+Evidence/reproducer: after Stop, an in-flight `/relay/poll` could remain alive and later act through mutable global sender state. The poll now uses a captured session/token and generation, AbortController cancellation, and post-await ownership checks; candidate publication timers use the same share generation.
+Tests already run and exact results: focused stale-poll jsdom coverage passes; full Go/JS/TypeScript/build/Chromium gates pass, including 84 JS tests and 10/10 local Chromium scenarios.
+Tests still required: open a protected PR for stale-poll cancellation, merge only when every required check is green, then add repeated race/stress coverage for expiry, replacement, cancellation, slow readers, and simultaneous requests.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: commit the immediate-poll owner fix, open its protected PR, and merge only after every required check is green; then audit stale browser sender polls.
+Exact next command or edit: commit the stale-poll cancellation fix, open its protected PR, and merge only after every required check is green; then add repeated race/stress coverage.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
