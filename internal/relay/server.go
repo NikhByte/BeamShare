@@ -1286,6 +1286,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many active pollers for session", http.StatusTooManyRequests)
 		return
 	}
+	defer sess.activePollers.Add(-1)
 
 	ctxDone := sess.ensureContextDone()
 	select {
@@ -1300,8 +1301,6 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		respondWithDownload(w, dlReq)
 		return
 	}
-
-	defer sess.activePollers.Add(-1)
 
 	for {
 		select {

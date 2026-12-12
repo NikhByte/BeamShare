@@ -4,7 +4,7 @@
 
 - **Goal:** BeamShare (`beam` + Gaze) is a peer-to-peer file transfer and live stdin piping CLI with an embedded zero-install web receiver/sender UI (`Gaze`), designed to work across restrictive campus/corporate Wi-Fi via direct WebRTC `RTCDataChannel`, direct LAN HTTP fallback, and an end-to-end AES-256-GCM encrypted Go relay server (`relay`).
 - **Tech Stack:** Go 1.21+ (`cmd/beam`, `cmd/relay`, `internal/*`, `pion/webrtc/v3`, `skip2/go-qrcode`), embedded vanilla JS/HTML/CSS + Service Worker (`internal/assets/web/`), Node built-in test runner + `jsdom` + `pako` + `qrious` + `qrcode-generator`, Playwright + TypeScript (`e2e/`).
-- **Current Phase:** Recovery Phase 5 lifecycle/concurrency audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, exact-hash coverage, and live-stream backpressure/offset handling. The relay session-state contract and authenticated active-transfer expiry refresh are now complete; the next active item is restart-safe sweeper behavior. No Jules PR is in scope.
+- **Current Phase:** Recovery Phase 5 lifecycle/concurrency audit after completing relay auth, bounds, reverse-upload safety, identity pairing, abuse/isolation coverage, deterministic browser cancellation cleanup, exact-hash coverage, and live-stream backpressure/offset handling. The relay session-state contract, authenticated active-transfer expiry refresh, and restart-safe sweeper behavior are complete; the next active item is owner/cancellation auditing. No Jules PR is in scope.
 - **Canonical Execution Plan:** `RECOVERY_PLAN.md` is the ordered source of truth for the multi-day recovery, recursive fix loop, switching protocol, exit gates, and parked ambitious alternatives.
 
 ## 2. Completed Work (Done)
@@ -59,7 +59,7 @@
 
 ## 3. Current State & Blockers
 
-- **Working (verified on `origin/main` at `3d9a788` and the current sweeper branch):**
+- **Working (verified on `origin/main` at `83c32f5` and the current owner-audit branch):**
   - `go vet ./...`
   - `npm test` — 83/83 JS unit tests passing across 5 suites
   - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
@@ -70,7 +70,7 @@
   - Live-stream focused verification: server and integration live tests pass under `-race`, including 10 repetitions of the live-stream suite.
   - The merged cancellation/exact-hash gates passed `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npm test` 83/83, and local Chromium 10/10.
 - **Broken / In-Progress:**
-  - The previous WebKit/data-channel, relay-security, cancellation-policy, exact-hash, live-stream, lifecycle documentation, atomic upload identity, and authenticated lease work is merged and protected on `main`; the active unmerged work makes the relay sweeper restart-safe and idempotent. Full gates remain required before opening its PR.
+  - The previous WebKit/data-channel, relay-security, cancellation-policy, exact-hash, live-stream, lifecycle documentation, atomic upload identity, authenticated lease, and sweeper lifecycle work is merged and protected on `main`; the active unmerged work fixes an immediate-download poller-slot leak while the broader owner audit continues.
   - `main` protection approval count is temporarily zero because `NikhByte` is the only collaborator; PRs and strict required checks are still enforced. Raise approvals to one after adding a second reviewer.
   - Several active P1/P2 findings from `jules insights list` (goal `NMZvyi__TKU` "Fix all P1 insights", ~4h ago) and codebase inspection remain open — tracked in the Section 4 checklist below.
 - **Constraints / Gotchas:**
@@ -110,6 +110,7 @@
 - [x] **Keep relay upload identity atomic (`internal/relay/server.go`):** Upload poll notifications now carry the filename and matching pipe endpoints together; stale queued notifications are removed when their pair closes, and pull consumes the same request identity. Focused normal/race coverage proves a cancelled upload cannot poison the next filename/pipe pairing.
 - [x] **Refresh authenticated relay transfer leases (`internal/relay/server.go`):** Registered sender-token sessions renew their expiry through an owned heartbeat while `/relay/data` or `/relay/pull` is active; activity writes refresh immediately, and tokenless legacy in-process sessions retain absolute TTL behavior. Focused expiry/teardown tests pass normally, under race, and the authenticated lease test passes 20× under race.
 - [x] **Make relay sweepers restart-safe (`internal/relay/server.go`):** Each sweeper generation captures its own stop channel; `Stop()` is idempotent, waits for old sweeper goroutines, clears the closed channel, and permits a later start to create fresh tickers. Focused normal/race stress coverage passes.
+- [x] **Release immediate relay download poll slots (`internal/relay/server.go`):** Register poller-slot cleanup before the immediate-download fast path returns, so repeated sender polls cannot consume `MaxPollersPerSession`. A focused normal test and 20× race run pass.
 - [ ] **Harden standalone relay server lifecycle (`cmd/relay/main.go`):** Replace bare `http.ListenAndServe` with an `http.Server` using `ReadHeaderTimeout` / `IdleTimeout` and graceful `SIGINT`/`SIGTERM` shutdown calling `srv.Stop()`.
 - [ ] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Make `handleUploadFile()` in `app.js` delegate its WebRTC branch to `uploadFileP2P()` (respecting SCTP chunk size limits and `try/catch` error UI) instead of duplicating the chunk loop; unify `streamFileP2P` + `cmd/beam/main_test.go` onto `streamFile` (or `internal/p2p.StreamSender`) so only one battle-tested P2P file streamer exists.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
@@ -149,13 +150,13 @@
 ## Active Switching Block
 
 Active item: Phase 5 post-transfer owner/cancellation audit
-Status: relay lifecycle contract, atomic upload identity, authenticated lease refresh, and sweeper restart safety are complete; the next ordered owner audit remains open
-Branch and HEAD: `codex/recovery-phase5-sweeper` from `origin/main` at `3d9a788`
-Files changed: `internal/relay/server.go`, `internal/relay/server_test.go`, `docs/RELAY_SESSION_LIFECYCLE.md`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Status: the immediate-download poller leak is fixed and verified; the broader owner audit remains open for stale browser polls and repeated race/stress coverage
+Branch and HEAD: `codex/recovery-phase5-owner-audit` from `origin/main` at `83c32f5`
+Files changed: `internal/relay/server.go`, `internal/relay/server_test.go`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
-Evidence/reproducer: `Stop()` previously left a closed `stopChan` installed, so a later start reused it and exited immediately. The new lifecycle lock serializes start/stop, each goroutine captures its generation channel, and `Stop()` waits before allowing restart. The focused regression stops twice, restarts, and proves the restarted sweeper expires a session.
-Tests already run and exact results: sweeper restart/idempotence passes normally and 20× under `-race`; full repository gates will run on this branch before PR.
-Tests still required: run the full local Go/JS/TypeScript/build/Chromium gates, open a protected PR, merge only when every required check is green, then implement the next ordered Phase 5 owner/cancellation audit.
+Evidence/reproducer: an immediate `/relay/poll` download response returned before registering the deferred `activePollers` decrement, so repeated fast polls could permanently consume the session's poller budget. The cleanup now covers both immediate and blocking poll paths.
+Tests already run and exact results: focused immediate-download and max-poller tests pass normally and 20× under `-race`; full Go/JS/TypeScript/build/Chromium gates pass, including 10/10 local Chromium scenarios.
+Tests still required: open a protected PR for the poller-slot fix, merge only when every required check is green, then continue the stale-browser-poll and repeated race/stress audit.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: run the full local gates, commit the sweeper lifecycle fix, open its protected PR, and merge only after every required check is green; then audit owner/cancellation paths.
+Exact next command or edit: commit the immediate-poll owner fix, open its protected PR, and merge only after every required check is green; then audit stale browser sender polls.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
