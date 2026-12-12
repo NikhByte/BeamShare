@@ -59,12 +59,12 @@
 
 ## 3. Current State & Blockers
 
-- **Working (verified on `codex/recovery-phase7-cancellation-storage-more` at `fd98a8e`):**
+- **Working (verified on `codex/recovery-phase7-picker-cancellation`, 2026-12-12):**
   - `go vet ./...`
-  - `npm test` — 85/85 JS unit tests passing across 5 suites
+  - `npm test` — 86/86 JS unit tests passing across 5 suites
   - `go test -race -count=1 ./...` — all 11 testable Go packages passing uncached (`cmd/relay` has no test files)
   - `npx tsc --noEmit` — clean
-  - `npx playwright test --config=.playwright.local.config.ts` — 10/10 Chromium E2E scenarios passing (Client QR, Web Sender fallback, Modes 1, 1b, 2, 2b, 3, resumed LAN HTTP, aborted/retried LAN HTTP, and Mode 4)
+  - `npx playwright test --project=chromium` — 12/12 Chromium E2E scenarios passing, including the two save-picker cancellation fallbacks (Client QR, Web Sender fallback, Modes 1, 1b, 2, 2b, 3, resumed LAN HTTP, aborted/retried LAN HTTP, and Mode 4)
   - 20x `-race` stress run of relay upload/pull session-expiry tests (`TestServer_ActiveUploadPipeTeardownOnSessionExpiration`, `TestServer_UploadPipeStreamingTeardownOnSessionExpiration`, `TestServer_SweepExpiredSessionsUnblocksUploadAndPullHandlers`) passed in 33.3s.
   - Exact-hash branch focused verification: resumed OPFS/LAN HTTP and aborted-then-retried LAN HTTP Playwright tests pass 2/2 in Chromium; the protected cross-browser run passed its 36 applicable cases and skips only these two browser-specific fixtures because WebKit/mobile Safari lack equivalent OPFS/abort behavior.
   - Live-stream focused verification: server and integration live tests pass under `-race`, including 10 repetitions of the live-stream suite.
@@ -131,6 +131,8 @@
 - [x] **Cover encrypted relay resume frame boundaries (`internal/relay/relay_test.go`, commit `5c5f10e`):** Resume offsets one byte before, exactly at, and one byte after the 64 KiB AES-GCM plaintext frame boundary; each case verifies the returned suffix hash/bytes and rejects a plaintext `Content-Length` on the encrypted range response. Normal and race-focused tests plus the full local gate pass.
 - [x] **Assert OPFS cleanup after an aborted HTTP download (`e2e/tests/transfer-matrix.spec.ts`, commit `0f4e98f`):** The Chromium abort-and-retry case now waits for `beam_resume` to clear and all `beam_temp*` OPFS entries to disappear before retrying; the retried file still matches the source hash.
 - [x] **Verify IndexedDB fallback cleanup (`internal/assets/web/app.test.js`, commit `fd98a8e`):** The no-picker live-stream path clears its IndexedDB store during setup and when `showError()` handles a failed transfer; the focused regression and full 86-test JavaScript suite pass.
+- [x] **Verify save-picker cancellation at the browser boundary (`e2e/tests/transfer-matrix.spec.ts`):** Two Chromium cases make `showSaveFilePicker()` reject with `AbortError` against the real CLI sender, LAN HTTP stream, OPFS, Service Worker, and download. With OPFS the transfer completes as `LAN HTTP (OPFS)`; with OPFS removed it completes as `LAN HTTP (SW Pipe)`. Both assert the picker was reached once, no error state, cleared `beam_resume`, and the exact source SHA-256. 30× repeat passes 60/60; a mutation that makes picker rejection fatal fails both.
+- [ ] **Remove the completed OPFS temp file after a successful download (`internal/assets/web/app.js`):** Found while adding picker coverage: after a successful `LAN HTTP (OPFS)` transfer the `beam_temp_*` entry stays in OPFS (still present 3s after completion) because `showDone()` only removes the file named in saved resume metadata. Needs a cleanup that does not revoke the Blob before the browser download finishes. Not fixed in the picker PR.
 - [x] **Verify Service Worker cancellation cleanup (`internal/assets/web/sw.test.js`):** Existing production-worker tests cover ABORT, `ReadableStream.cancel()`, port errors, EOF cleanup, and TTL expiry; no duplicate worker path was added.
 - [ ] **Add integration tests for `cmd/relay` and `beam receive <code>`:** Test the standalone `relay` binary end-to-end (startup, `/relay/*` + `/api/*`, graceful shutdown) and test `beam receive <relay-url>` against an AES-GCM encrypted relay session.
 - [ ] **Add E2E stream cancellation, resume & multi-browser tests:** Add Playwright tests covering aborted/cancelled downloads (verifying Service Worker / OPFS cleanup and zero leaked goroutines) and verify `webkit` / `firefox` E2E compatibility when Playwright browsers are installed.
@@ -153,7 +155,7 @@
 - `internal/assets/web/sw.js` - Service Worker download streaming pipe (`INIT_PORT`, `/sw-download-pipe/`)
 - `internal/assets/web/app.test.js` - Node/jsdom unit test suites for Gaze sender/receiver/backpressure/crypto
 - `e2e/harness/cli-runner.ts` - Playwright process harness building and driving `bin/beam` and `bin/relay`
-- `e2e/tests/transfer-matrix.spec.ts` - Full Chromium network matrix E2E suite (Modes 1, 1b, 2, 2b, 3, 4)
+- `e2e/tests/transfer-matrix.spec.ts` - Full Chromium network matrix E2E suite (Modes 1, 1b, 2, 2b, 3, 4, resume, abort/retry, save-picker cancellation)
 - `docs/RECOVERY_WORKFLOW.md` - Recovery branch/worktree ownership, feature freeze, and protected-PR process
 - `docs/CAPABILITY_MATRIX.md` - Conservative verified/broken/untested capability inventory and evidence gaps
 - `.github/workflows/ci.yml` & `.github/workflows/e2e.yml` - GitHub Actions CI & Playwright E2E workflows
@@ -162,14 +164,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 7 storage and cancellation boundary coverage
-Status: complete locally; protected review pending
-Branch and HEAD: `codex/recovery-phase7-cancellation-storage-more` at `fd98a8e`, from merged `origin/main` at `44bcfe6`
-Files changed: `internal/assets/web/app.test.js`, then this handoff/checklist documentation update
-Invariant being protected: storage fallbacks must clear buffered data on failure; an IndexedDB-backed transfer must not retain chunks after the user-visible error state.
-Evidence/reproducer: the no-picker live-stream test uses a real IndexedDB lifecycle mock, starts `startHTTPSSE()`, invokes the normal `showError()` cleanup, and verifies the store clear runs during setup and failure cleanup. The Service Worker production-worker suite already proves its independent cancellation events remove stream ownership.
-Tests already run and exact results: focused IndexedDB test passes; `npm test` 86/86 passes; prior local `go vet ./...`, full `go test -race -count=1 -timeout=5m ./...`, both Go builds, `npx tsc --noEmit`, and Chromium Playwright 10/10 remain green.
-Tests still required: push the branch, open the protected PR, and wait for every required check before merging; then continue with picker, relay, and WebRTC cancellation boundaries.
-Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: commit the documentation update, push `codex/recovery-phase7-cancellation-storage-more`, open the protected PR, and merge only after every required check is green; then inspect the remaining cancellation/storage gate.
+Active item: Phase 7 storage and cancellation boundary coverage — save-picker cancellation
+Status: complete locally; protected PR checks pending
+Branch and HEAD: `codex/recovery-phase7-picker-cancellation` (picker test commit on top of `5a8d6a2`)
+Files changed: `e2e/tests/transfer-matrix.spec.ts` (two Chromium picker-cancellation cases) plus handoff docs. No production code changed.
+Invariant being protected: cancelling the save picker must leave the transfer usable through an existing storage fallback, without a false success or an unexplained error.
+Evidence/reproducer: the fixture overrides the page-level `navigator.webdriver` getter (production skips the picker under automation) and installs a `showSaveFilePicker` that rejects with `DOMException('AbortError')`. Everything else is the real browser and CLI. Completion mode text in `#done-meta` proves which fallback ran (`LAN HTTP (OPFS)` or, with `StorageManager.prototype.getDirectory` removed, `LAN HTTP (SW Pipe)`).
+Tests already run and exact results: focused cases 60/60 over `--repeat-each=30`; mutation making picker rejection fatal fails both; `go vet ./...`, `go test -race -count=1 ./...`, both Go builds, `npm test` 86/86, `npx tsc --noEmit`, and the full Chromium suite 12/12 pass. Firefox/WebKit skip these cases because they have no `showSaveFilePicker`.
+Tests still required: protected PR checks.
+Blocker, if any: none.
+Exact next command or edit: merge the picker PR after checks pass. Stop there; the user asked not to start another checklist item in this run. Newly logged (not started): completed OPFS temp file is not removed after a successful download.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
