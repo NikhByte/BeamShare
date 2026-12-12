@@ -103,6 +103,7 @@ transfers less reliable.
 - 2026-12-12: Deduplicated the browser WebRTC upload branch by delegating `handleUploadFile()` to the tested `uploadFileP2P()` implementation with visible error handling; CLI streamer deduplication remains open.
 - 2026-12-12: Consolidated CLI WebRTC streaming on `streamFile()`, removed the unused duplicate algorithm and semaphore, migrated the focused streamer tests, and merged protected PR #306 after all required checks passed.
 - 2026-12-12: Consolidated browser AES-GCM frame parsing on `AESGCMFrameParser` for HTTP and WebRTC, preserving the 1 MiB limit and EOF validation; added parser edge-case coverage and passed the full local Go/JS/TypeScript/build/Chromium gates, including 85/85 JavaScript and 10/10 Chromium cases. Protected review is pending.
+- 2026-12-12: Consolidated browser QR generation on the local `qrcodegen` encoder, removed duplicate legacy encoders and the QRious branch, and passed the full local Go/JS/TypeScript/build/Chromium gates, including 85/85 JavaScript and 10/10 Chromium cases. Protected review is pending.
 
 ## Commands for Manual Verification
 
