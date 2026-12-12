@@ -114,7 +114,7 @@
 - [x] **Abort stale browser sender polls (`internal/assets/web/app.js`):** Sender polling now owns an `AbortController`, captures the session/token generation, aborts on Stop, and ignores late responses or retry timers from an older share. A focused jsdom regression proves an aborted old response cannot call the peer connection.
 - [x] **Repeat relay cancellation stress (`internal/relay/server_test.go`):** A bounded 25-iteration stress regression repeatedly cancels a blocked `/relay/data` writer and verifies the handler slot and both data-pipe owners are released; the focused lifecycle trio passes 20× under `-race`.
 - [x] **Harden standalone relay server lifecycle (`cmd/relay/main.go`):** Use an `http.Server` with `ReadHeaderTimeout` / `IdleTimeout`, run it under a signal-aware lifecycle, and gracefully call `Shutdown` followed by `relay.Server.Stop()` on `SIGINT`/`SIGTERM`. Configuration coverage passes.
-- [x] **Deduplicate browser WebRTC upload (`internal/assets/web/app.js`):** `handleUploadFile()` now delegates its WebRTC branch to the tested `uploadFileP2P()` path with visible error handling; the CLI streamer deduplication remains a separate follow-up.
+- [x] **Deduplicate browser WebRTC upload (`internal/assets/web/app.js`):** `handleUploadFile()` now delegates its WebRTC branch to the tested `uploadFileP2P()` path with visible error handling.
 - [x] **Deduplicate CLI WebRTC streaming (`cmd/beam/main.go`, `cmd/beam/main_test.go`):** Removed the unused duplicate `streamFileP2P` algorithm and its semaphore; the existing CLI tests now exercise the production `streamFile()` implementation directly.
 - [x] **Deduplicate WebRTC upload & streaming paths (`internal/assets/web/app.js`, `cmd/beam/main.go`):** Browser WebRTC uploads now delegate to `uploadFileP2P()`, and CLI streaming tests now exercise the production `streamFile()` implementation, so both paths have one authoritative implementation.
 - [ ] **Inspect active Jules P1/P2 insights regularly:** Run `/home/nikhil/.local/bin/jules insights list` and `/home/nikhil/.local/bin/jules assessments list` to reconcile remaining P1/P2 insights (e.g., Vercel rewrite soft-404s, percent-encoded `#k=` edge cases, live pipe relay fallback) against current `main`.
@@ -153,14 +153,14 @@
 
 ## Active Switching Block
 
-Active item: Phase 6 AES-GCM frame parser deduplication
-Status: browser and CLI WebRTC deduplication are implemented and locally green; the CLI consolidation is ready for protected review
-Branch and HEAD: `codex/recovery-phase6-cli-dedupe` from `origin/main` at `b62dd1d`
-Files changed: `cmd/beam/main.go`, `cmd/beam/main_test.go`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
+Active item: Phase 6 QR generation path deduplication
+Status: browser upload, CLI streaming, and AES-GCM frame parsing now have one authoritative implementation; the parser branch passed all local gates and is ready for protected review
+Branch and HEAD: `codex/recovery-phase6-frame-parser` from `origin/main` at `41e0321`
+Files changed: `internal/assets/web/app.js`, `internal/assets/web/app.test.js`, `PROJECT_HANDOFF.md`, `PROJECT_HEALTH_CHECKLIST.md`, and `RECOVERY_PLAN.md`
 Invariant being protected: relay state transitions must remain observable, ownership must stay paired, and cancellation/expiry must unblock every handler without introducing a parallel transport or speculative fallback.
-Evidence/reproducer: the CLI kept an unused second file-streaming algorithm with separate buffer waiting and no returned error, while production already used `streamFile()`. The duplicate body and semaphore are removed; focused tests now exercise the common implementation, including cancellation, memory isolation, backpressure, and EOF flush.
-Tests already run and exact results: focused `TestStreamFile*` passes; `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, `npm test` (84/84), `tsc --noEmit`, both Go builds, and local Chromium Playwright (10/10) pass.
+Evidence/reproducer: HTTP and WebRTC receivers each had their own AES-GCM frame buffer/decrypt loop. `AESGCMFrameParser` now owns framing, the 1 MiB limit, nonce extraction, decryption, fragmentation, and EOF validation; the old WebRTC export name remains an alias for compatibility.
+Tests already run and exact results: `go vet ./...`, `go test -race -count=1 -timeout=5m ./...`, `npm test` (85/85), `tsc --noEmit`, both Go builds, and local Chromium Playwright (10/10) pass. Parser coverage includes fragmented frames, malformed length, and incomplete EOF.
 Tests still required: open a protected PR and merge only when every required check is green.
 Blocker, if any: none; do not add a new transport or a speculative buffering fallback.
-Exact next command or edit: commit the CLI streamer consolidation, open its protected PR, and merge only after every required check is green; then inspect the AES-GCM parser duplicate.
+Exact next command or edit: commit the parser consolidation, open its protected PR, and merge only after every required check is green; then inspect the QR generation duplicate.
 Do not touch: do not merge Jules/autonomous PRs, add new transports, or place sender tokens in URLs/QRs.
