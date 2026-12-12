@@ -1401,6 +1401,56 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(document.getElementById('error-msg').textContent, 'Transfer cancelled; partial data was discarded.');
   });
 
+  test('IndexedDB fallback clears buffered chunks when the live transfer fails', async () => {
+    window.showSaveFilePicker = undefined;
+    let clearCount = 0;
+    const db = {
+      objectStoreNames: { contains: () => false },
+      createObjectStore: () => {},
+      transaction: () => {
+        const tx = {
+          objectStore: () => ({
+            count: () => {
+              const request = {};
+              setTimeout(() => {
+                request.result = 0;
+                request.onsuccess?.({ target: request });
+              }, 0);
+              return request;
+            },
+            clear: () => { clearCount++; }
+          }),
+          oncomplete: null,
+          onerror: null
+        };
+        setTimeout(() => tx.oncomplete?.(), 0);
+        return tx;
+      }
+    };
+    window.indexedDB = global.indexedDB = {
+      open: () => {
+        const request = {};
+        setTimeout(() => {
+          request.result = db;
+          request.onupgradeneeded?.({ target: { result: db } });
+          request.onsuccess?.({ target: { result: db } });
+        }, 0);
+        return request;
+      }
+    };
+    class MockEventSource {
+      close() {}
+    }
+    window.EventSource = global.EventSource = MockEventSource;
+
+    await app.startHTTPSSE();
+    app.showError('Stream cancelled; buffered data was discarded.');
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    assert.equal(clearCount >= 2, true, 'IndexedDB must be cleared on initialization and failure cleanup');
+    assert.equal(document.getElementById('error-msg').textContent, 'Stream cancelled; buffered data was discarded.');
+  });
+
   test('createOPFSWriter uses createWritable when available', async () => {
     let written = [];
     const mockFileHandle = {
