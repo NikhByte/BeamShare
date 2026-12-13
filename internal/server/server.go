@@ -619,7 +619,17 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	http.ServeContent(cw, r, snap.fileName, modTime, f)
 	if complete, n := cw.completed(r); complete {
-		fmt.Printf("\n  %s\n", ui.TransferSummary(ui.PathLANHTTP, n, time.Since(start)))
+		elapsed := time.Since(start)
+		if cw.status == http.StatusPartialContent {
+			// Browsers and download managers fetch large files in ranges, so
+			// say which part this request carried instead of claiming the
+			// whole file.
+			fmt.Printf("\n  ✅ LAN HTTP part sent (%s of %s, %s) in %.1fs (avg %s)\n",
+				strings.TrimPrefix(cw.Header().Get("Content-Range"), "bytes "),
+				ui.FormatBytes(snap.fileSize), ui.FormatBytes(n), elapsed.Seconds(), ui.FormatSpeed(n, elapsed))
+		} else {
+			fmt.Printf("\n  %s\n", ui.TransferSummary(ui.PathLANHTTP, n, elapsed))
+		}
 	}
 }
 
