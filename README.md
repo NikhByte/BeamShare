@@ -63,6 +63,10 @@ BEAM_HOST=192.168.1.25 ./bin/beam send path/to/file.zip
 `BEAM_HOST` changes the IP printed in the link and QR code; Beam still listens
 on all interfaces. Use the address on the same reachable LAN as the receiver.
 
+### Troubleshooting: the phone cannot open the link
+
+If the link opens on the laptop but not on another device on the same Wi-Fi, a firewall on the laptop is blocking the port. On Linux with `ufw`: `sudo ufw allow <port>/tcp` (the port is in the printed link, and it changes on every run). Also check that the Wi-Fi does not isolate clients (some guest and campus networks do), that the address starts with `http://` and not `https://`, and that both devices are on the same network.
+
 ### The relay
 
 By default `beam` also registers with a hosted relay at
