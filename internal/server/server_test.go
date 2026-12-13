@@ -2878,3 +2878,29 @@ func TestNewRejectsDirectory(t *testing.T) {
 		t.Fatalf("expected New to reject a directory, got %v", err)
 	}
 }
+
+func TestDownloadRangeReportsPartNotWholeFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "big.bin")
+	if err := os.WriteFile(p, bytes.Repeat([]byte("y"), 3000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := captureServerStdout(t, func() {
+		req := httptest.NewRequest(http.MethodGet, "/api/download?token="+srv.Token(), nil)
+		req.Header.Set("Range", "bytes=1000-2999")
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusPartialContent {
+			t.Fatalf("status=%d", rr.Code)
+		}
+	})
+	if !strings.Contains(out, "LAN HTTP part sent (1000-2999/3000 of 2.9 KB, 2.0 KB)") {
+		t.Fatalf("expected a part summary, got %q", out)
+	}
+	if strings.Contains(out, "Transfer complete") {
+		t.Fatalf("a range request must not claim the whole transfer completed: %q", out)
+	}
+}
