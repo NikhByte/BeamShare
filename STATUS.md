@@ -28,7 +28,7 @@ Sender: Linux laptop on the phone's Wi-Fi hotspot, built from `main` at 9b41bc5.
 
 | Path | Receiver | File | Time | SHA-256 |
 |---|---|---|---|---|
-| LAN HTTP, same hotspot | Phone browser | 300 MB random | reported by Nikhil as completed | not checked on the phone |
+| LAN HTTP, same hotspot | Phone browser | 300 MB random | completed; saved size shown as 315 MB (matches 314572800 bytes) | not checked on the phone (random data, no app opens it) |
 | Relay (`Via relay`, OPFS), different network | Cloud sandbox | 20 MB random | 263 s (78 KB/s) | matches |
 | Relay, different network | Cloud sandbox | 300 MB random | not finished in 10 min (the page reported a network error) | n/a |
 | Strict network (campus or corporate) | | | not tested | |
