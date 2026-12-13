@@ -35,7 +35,7 @@ Open the printed link (or scan the QR code) on the receiving device. Use `beam v
 ### Build from source
 
 #### Prerequisites
-- Go 1.21+
+- Go 1.24+
 - Node.js 20+ (only required for running the web unit tests or Playwright E2E suite)
 
 ```bash
