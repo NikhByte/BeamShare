@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Relay: `/relay/data` accepts a file in several requests (`more=1`, then `pipe=<id>` from the `X-Relay-Pipe` header). Registration reports `data_chunks`.
+- Browser sender (experimental): sends over the relay in short requests and counts progress only for bytes the relay has handed to the receiver; a failed upload is reported instead of restarting from 0. The QR code fills its tile and the link no longer repeats the default relay.
+- Receiver page: falls back to the relay after at most 10 s of trying direct WebRTC (was 30 s), stops early when ICE fails, keeps picking up the sender's late candidates, and shows the file size as soon as a download starts.
+
 ## 0.1.0
 
 First release. Supported: `beam send <file>` to a browser receiver, one file at a time.

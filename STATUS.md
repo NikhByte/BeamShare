@@ -16,6 +16,8 @@ Everything else is **experimental**. It stays in the code and is labelled in the
 
 Details per transport: [`docs/CAPABILITY_MATRIX.md`](docs/CAPABILITY_MATRIX.md).
 
+Browser sender over the relay, 2026-12-13: it now sends the file in short requests (the relay must be redeployed for this; older relays get the old single request). Each request is answered only after the relay has passed its bytes into the receiver's download, and the sender's percentage counts only answered requests. The receiver waits at most 10 s for direct WebRTC before using the relay (was 30 s). Tested only in headless Chromium on one machine against a local relay: 114 MB with UDP blocked on the receiver, relay fallback after 10.5 s (30.6 s before), SHA-256 matches; direct WebRTC opened in 0.2 s, SHA-256 matches. Not tested against the deployed relay or on a real phone, including whether the larger QR code scans.
+
 ## Where things stand
 
 - **Released:** v0.1.0 (2026-12-13). The tag workflow built the six archives, and `scripts/install.sh` installed it on one Linux machine (checksum verified, `beam version` printed 0.1.0). Other OS and CPU combinations were built but not run.
@@ -41,6 +43,7 @@ Observations that are not explained:
 
 ## Known problems on the supported path
 
+- **The relay's host holds a whole upload request before the relay sees it.** Measured on 2026-12-13 against `beamshare.onrender.com` (Render behind Cloudflare) with a test client: a sender streamed 31.5 MB over 17 s while the receiver was connected and reading; the receiver got 0 bytes until the upload ended, then all 31.5 MB in about 2 s. With the receiver not reading, the host accepted a 200 MB upload in full. `beam send` over the relay sends the file as one request, so the receiver sees no progress until the whole file has been uploaded. Not fixed for the CLI yet. This probably explains the 300 MB relay run above that did not complete (not confirmed).
 - The relay runs on a free plan and sleeps when idle.
 - Relay sessions can disappear while the sender runs (see above); `beam` does not re-register.
 - No TURN server by default.
