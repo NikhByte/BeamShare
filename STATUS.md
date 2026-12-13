@@ -30,13 +30,13 @@ Sender: Linux laptop (10.52.210.230, Wi-Fi network "U", gateway 10.52.210.193; w
 |---|---|---|---|---|
 | LAN HTTP (sender log: three GETs, last one a range) | Nikhil's phone browser | 300 MB | Nikhil reported the download completed; Downloads shows "315 MB", consistent with 314,572,800 bytes (exact bytes not read). Time, status label and browser not recorded. | **Not checked** |
 | Relay (label "Via relay", OPFS), different network | Headless Chromium in a cloud sandbox | 20 MB | Completed in 262-263 s (78 KB/s, sender and page agree) | **Matches** |
-| Relay, different network | Headless Chromium in a cloud sandbox | 300 MB | **Did not complete** in a 10-minute test window. The page logged "network error"; the sender log only reached "Bridge active". Cause not investigated. | n/a |
+| Relay, different network | Headless Chromium in a cloud sandbox | 300 MB | **Did not complete.** After about 10-11 minutes the transfer was still running (sender log: "Bridge active", no error) and the sender was then stopped on purpose. The page logged "network error", most likely because the sender was stopped (order of events not confirmed). At 78 KB/s it would need about an hour. | n/a |
 | Direct WebRTC between two real devices | | | **Not tested** | |
 | Strict network (campus or corporate) | | | **Not tested** | |
 | Second cellular device | | | **Not tested** | |
 
 Observations that are not explained:
-- The first relay link (session started 12:23, tried about 35 minutes later) returned 404 "not found" from the relay while the sender was still running. The cause was not investigated (relay restart, session expiry or a bug).
+- The first relay link (sender started 12:23) returned 404 "not found" from the relay about 35 minutes later. The sender was still running; its log showed the phone's LAN download and no relay activity or error. The cause was not investigated (relay restart, session expiry or a bug).
 - The relay speed of 78 KB/s was not isolated: the sender's uplink, the free-plan relay or the sandbox could each be the limit. Large files over the relay should be treated as impractical until measured on a fast uplink.
 
 ## Known problems on the supported path
@@ -50,7 +50,7 @@ Observations that are not explained:
 
 ## Next, in order
 
-1. Find out why the relay session returned 404 and why the 300 MB relay transfer did not finish; retest from a fast uplink.
+1. Find out why the relay session returned 404; retest the 300 MB relay transfer from a fast uplink and let it finish.
 2. Test direct WebRTC and the relay on a strict network and on a second cellular device; hash the file received on a real phone.
 3. Simplify before hardening more: `PROTOCOL.md` (#327), one encryption scheme for every transport, fewer browser storage targets, then split `app.js` and `runSend`.
 
