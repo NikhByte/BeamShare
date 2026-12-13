@@ -1,7 +1,7 @@
 {
   "name": "beamshare",
   "version": "1.0.0",
-  "description": "> **Unstoppable P2P file transfer that works even on restricted college Wi-Fi.**",
+  "description": "Send a file from the terminal to any browser: direct when possible, relay as a fallback.",
   "main": "index.js",
   "scripts": {
     "test": "node --test \"internal/assets/web/*.test.js\"",

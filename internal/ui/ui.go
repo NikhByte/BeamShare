@@ -62,7 +62,7 @@ func PrintBanner() {
 		"  ██████╔╝███████╗██║  ██║██║ ╚═╝ ██║",
 		"  ╚═════╝ ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝",
 		"",
-		colorize(dim+white, "  Unstoppable P2P file transfer — even on restricted Wi-Fi"),
+		colorize(dim+white, "  Send a file to any browser: direct when possible, relay as fallback"),
 		"",
 	}
 	for _, l := range lines {
