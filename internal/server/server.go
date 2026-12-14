@@ -45,6 +45,14 @@ type Server struct {
 	mu             sync.RWMutex
 	downloads      int
 
+	// SHA-256 of the file at digestPath, set once the sender has hashed it.
+	digestPath string
+	digestHex  string
+
+	// A served stream that is not one file on disk (a photo bundle). When
+	// set, filePath is only its key.
+	source *Source
+
 	// Phase 5: Live Pipe
 	isLivePipe   bool
 	liveBuf      *RingBuffer
@@ -62,6 +70,51 @@ type FileMeta struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
 	MIME string `json:"mime"`
+	// SHA256 is the hex SHA-256 of the whole file. It is empty until the
+	// sender has finished hashing, so a receiver asks again at the end.
+	SHA256 string `json:"sha256,omitempty"`
+	// Frames is the encrypted frame format of a relay session (set by the
+	// relay sender; the LAN server never sets it).
+	Frames int `json:"frames,omitempty"`
+	// Kind is "photos" for a photo bundle; Count is its number of photos.
+	Kind  string `json:"kind,omitempty"`
+	Count int    `json:"count,omitempty"`
+}
+
+// Source is a stream served in place of a file on disk.
+type Source struct {
+	Key   string // stands in for the file path (digests are keyed by it)
+	Name  string
+	Size  int64
+	MIME  string
+	Kind  string
+	Count int
+	Open  func() (io.ReadSeekCloser, error)
+}
+
+// NewWithSource creates a Server that serves src instead of a file.
+func NewWithSource(src *Source) (*Server, error) {
+	if src == nil || src.Open == nil || src.Key == "" {
+		return nil, fmt.Errorf("invalid source")
+	}
+	s, err := newServer("", false, 0)
+	if err != nil {
+		return nil, err
+	}
+	s.filePath = src.Key
+	s.fileName = src.Name
+	s.fileSize = src.Size
+	s.source = src
+	return s, nil
+}
+
+// SetSHA256 records the hex SHA-256 of the file at filePath. It is reported
+// by /api/meta only while that file is the one being served.
+func (s *Server) SetSHA256(filePath, hexDigest string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.digestPath = filePath
+	s.digestHex = hexDigest
 }
 
 func generateSessionToken() (string, error) {
@@ -95,6 +148,16 @@ func New(filePath string, bufferSize int) (*Server, error) {
 		isLive = true
 	}
 
+	s, err := newServer(filePath, isLive, bufferSize)
+	if err != nil {
+		return nil, err
+	}
+	s.fileName = fileName
+	s.fileSize = fileSize
+	return s, nil
+}
+
+func newServer(filePath string, isLive bool, bufferSize int) (*Server, error) {
 	port, err := findFreePort()
 	if err != nil {
 		return nil, fmt.Errorf("find free port: %w", err)
@@ -109,8 +172,6 @@ func New(filePath string, bufferSize int) (*Server, error) {
 
 	s := &Server{
 		filePath:     filePath,
-		fileName:     fileName,
-		fileSize:     fileSize,
 		port:         port,
 		sessionToken: token,
 		mux:          mux,
@@ -547,6 +608,7 @@ type fileSnapshot struct {
 	fileName   string
 	fileSize   int64
 	isLivePipe bool
+	source     *Source
 }
 
 func (s *Server) fileSnapshot() fileSnapshot {
@@ -557,18 +619,33 @@ func (s *Server) fileSnapshot() fileSnapshot {
 		fileName:   s.fileName,
 		fileSize:   s.fileSize,
 		isLivePipe: s.isLivePipe,
+		source:     s.source,
 	}
 }
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	snap := s.fileSnapshot()
+	s.mu.RLock()
+	var digest string
+	if s.digestPath != "" && s.digestPath == snap.filePath {
+		digest = s.digestHex
+	}
+	s.mu.RUnlock()
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(FileMeta{
-		Name: snap.fileName,
-		Size: snap.fileSize,
-		MIME: guessMIME(snap.fileName),
-	})
+	w.Header().Set("Cache-Control", "no-store")
+	meta := FileMeta{
+		Name:   snap.fileName,
+		Size:   snap.fileSize,
+		MIME:   guessMIME(snap.fileName),
+		SHA256: digest,
+	}
+	if snap.source != nil {
+		meta.MIME = snap.source.MIME
+		meta.Kind = snap.source.Kind
+		meta.Count = snap.source.Count
+	}
+	json.NewEncoder(w).Encode(meta)
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
@@ -580,6 +657,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		fileName:   s.fileName,
 		fileSize:   s.fileSize,
 		isLivePipe: s.isLivePipe,
+		source:     s.source,
 	}
 	var liveData []byte
 	if snap.isLivePipe && s.liveBuf != nil {
@@ -599,21 +677,32 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	f, err := os.Open(snap.filePath)
-	if err != nil {
-		http.Error(w, "file not found", http.StatusNotFound)
-		return
+	var f io.ReadSeekCloser
+	var modTime time.Time
+	contentType := guessMIME(snap.fileName)
+	if snap.source != nil {
+		src, err := snap.source.Open()
+		if err != nil {
+			http.Error(w, "file not found", http.StatusNotFound)
+			return
+		}
+		f = src
+		contentType = snap.source.MIME
+	} else {
+		file, err := os.Open(snap.filePath)
+		if err != nil {
+			http.Error(w, "file not found", http.StatusNotFound)
+			return
+		}
+		if stat, err := file.Stat(); err == nil {
+			modTime = stat.ModTime()
+		}
+		f = file
 	}
 	defer f.Close()
 
-	stat, err := f.Stat()
-	var modTime time.Time
-	if err == nil {
-		modTime = stat.ModTime()
-	}
-
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, snap.fileName))
-	w.Header().Set("Content-Type", guessMIME(snap.fileName))
+	w.Header().Set("Content-Type", contentType)
 
 	cw := &countingWriter{ResponseWriter: w}
 	start := time.Now()
@@ -980,6 +1069,7 @@ func (s *Server) UpdateSharedFile(filePath string, fileName string, fileSize int
 	s.filePath = filePath
 	s.fileName = fileName
 	s.fileSize = fileSize
+	s.source = nil
 	s.isLivePipe = false
 	s.liveFinished = true
 	for _, client := range s.liveClients {
@@ -999,6 +1089,7 @@ func (s *Server) AdoptUploadedFileIfIdle(filePath string, fileName string, fileS
 	s.filePath = filePath
 	s.fileName = fileName
 	s.fileSize = fileSize
+	s.source = nil
 	s.isLivePipe = false
 	s.liveFinished = true
 	return true

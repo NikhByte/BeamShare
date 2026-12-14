@@ -47,10 +47,6 @@ func IsTTY() bool {
 	return (fi.Mode() & os.ModeCharDevice) != 0
 }
 
-func isTTY() bool {
-	return IsTTY()
-}
-
 // PrintBanner renders the BEAM ASCII logo.
 func PrintBanner() {
 	lines := []string{
@@ -108,12 +104,6 @@ func PrintDiscovery(localURL, mdnsName string) {
 	fmt.Println()
 }
 
-// PrintReceiverURL shows the clickable URL the receiver must open.
-// Kept for backwards-compatibility; Phase 2 callers use PrintDiscovery.
-func PrintReceiverURL(url string) {
-	PrintDiscovery(url, "")
-}
-
 // PrintQR renders a proper, scannable QR code for the given URL using the
 // go-qrcode library. The image is drawn as UTF-8 half-block art
 // so each terminal cell represents two pixel rows.
@@ -167,10 +157,6 @@ func RenderHalfBlockLines(bitmap [][]bool) []string {
 		lines = append(lines, line)
 	}
 	return lines
-}
-
-func halfBlockChar(top, bottom bool) string {
-	return HalfBlockChar(top, bottom)
 }
 
 // HalfBlockChar maps two QR module values to a UTF-8 half-block character.
@@ -265,53 +251,6 @@ func CalculateSpeed(bytes int64, elapsed time.Duration) float64 {
 func FormatSpeed(bytes int64, elapsed time.Duration) string {
 	speed := CalculateSpeed(bytes, elapsed)
 	return fmt.Sprintf("%s/s", FormatBytes(int64(speed)))
-}
-
-// CalculateETA returns estimated remaining duration or 0 if speed is invalid.
-func CalculateETA(remainingBytes int64, bytesPerSec float64) time.Duration {
-	if remainingBytes <= 0 || bytesPerSec <= 0 {
-		return 0
-	}
-	seconds := float64(remainingBytes) / bytesPerSec
-	if seconds > float64(24*3600*365) { // Cap to 1 year
-		return 365 * 24 * time.Hour
-	}
-	return time.Duration(seconds * float64(time.Second))
-}
-
-// FormatETA formats remaining time into human-readable MM:SS or HH:MM:SS format, or "--:--" when indeterminate.
-func FormatETA(remainingBytes int64, bytesPerSec float64) string {
-	d := CalculateETA(remainingBytes, bytesPerSec)
-	if d <= 0 {
-		return "--:--"
-	}
-	totalSeconds := int64(d.Seconds())
-	hours := totalSeconds / 3600
-	minutes := (totalSeconds % 3600) / 60
-	seconds := totalSeconds % 60
-
-	if hours > 0 {
-		return fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds)
-	}
-	return fmt.Sprintf("%02d:%02d", minutes, seconds)
-}
-
-// RenderProgressBar generates a visual terminal progress bar string of specified width e.g. "[██████░░░░░░]".
-func RenderProgressBar(current, total int64, width int) string {
-	if width < 5 {
-		width = 20
-	}
-	pct := CalculateProgress(current, total)
-	completedBlocks := int((pct / 100.0) * float64(width))
-	if completedBlocks > width {
-		completedBlocks = width
-	}
-	if completedBlocks < 0 {
-		completedBlocks = 0
-	}
-	remainingBlocks := width - completedBlocks
-
-	return "[" + strings.Repeat("█", completedBlocks) + strings.Repeat("░", remainingBlocks) + "]"
 }
 
 // Transfer paths reported by TransferSummary.

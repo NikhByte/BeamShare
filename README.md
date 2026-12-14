@@ -88,6 +88,7 @@ direct WebRTC first, and file bytes go through the relay only when both fail.
 | Flag | Meaning |
 |---|---|
 | `--no-relay` | Do not use the relay (same as `--relay none`) |
+| `--fast` | Fast mode, **not private**: the relay carries the file unencrypted and WebRTC is skipped. Use it only for files you would be fine posting publicly |
 | `--relay <url>` | Relay to use as a fallback (default `https://beamshare.onrender.com`) |
 | `--receiver <url>`, `--receiver-url <url>` | Custom receiver page URL |
 | `--key <key>`, `-k <key>` | Decryption key for `beam receive` |
@@ -113,6 +114,27 @@ direct WebRTC first, and file bytes go through the relay only when both fail.
 | Direct WebRTC from the CLI | WebRTC's own DTLS transport encryption, but no extra BeamShare layer; the CLI data channel carries the file as plain frames inside it |
 | LAN HTTP (`http://192.168.x.x:port`) | **No.** Plain HTTP; anyone on the same network who can see the traffic can read the file. The session token in the link limits who can request it. |
 | Via the relay | Yes, AES-256-GCM end to end. The key is in the link's `#k=` fragment, so the relay never sees it. |
+| Via the relay in Fast mode (`beam send --fast`, or the "Fast · not private" switch in the browser sender) | **No.** Only HTTPS to the relay. The relay service and its hosts can read the file, and anyone with the link can download it while the sender is running. Both ends show a red "Fast · not private" label. |
+
+### Fast mode
+
+Fast mode is for files you would be fine posting publicly. It skips WebRTC (no STUN, offer or answer), sends the file through the relay without end-to-end encryption, starts with 4 relay chunks in flight, and hands the download to the browser's own download manager, which keeps going when a phone screen locks. It keeps HTTPS, the session token and the SHA-256: because the page cannot read a file the browser saved, the done screen has a "Check the downloaded file" button that hashes the file you pick and compares it with the sender's. Encryption is not what limits speed (measured: AES-GCM runs far faster than the relay), so Fast mode is about starting sooner and surviving a locked phone, not about more MB/s. That gain has not been measured on real devices.
+
+## Sending several photos
+
+`beam send a.jpg b.heic c.png` or `beam send ~/Pictures/trip/` sends several photos in one go (jpg, jpeg, png, heic, heif, webp, gif; up to 200 photos, 50 MB each, 2 GB in total). Every file must be a photo, checked by its extension and its first bytes; a folder contributes the files directly inside it. The photos travel as one stream, so LAN, WebRTC, the relay, resume and the SHA-256 check work as for one file. The list of photo names is inside that stream, so over the relay it is end-to-end encrypted; the relay sees only "N photos" and the total size.
+
+The receiver page shows the photos as a grid. Tap one to save it, or use "Save all to Photos" (the phone's share sheet, where the browser offers it), "Save all to a folder" (desktop Chromium) or "Download all". `beam receive` unpacks them into a folder. In the browser sender (experimental), pick several photos at once.
+
+## Checking the received file
+
+`beam send` hashes the file (SHA-256) while it sends and passes the digest to the receiver on every path:
+
+- **Relay:** each encrypted frame is tied to its position in the file, and the stream ends with an encrypted frame holding the digest. A frame that is altered, moved, repeated or dropped, or a stream cut short, fails to decrypt.
+- **LAN HTTP:** the digest is in `/api/meta` once hashing is done.
+- **Direct WebRTC:** the digest is sent just before the end of the file.
+
+The receiver page hashes what it saves and shows "SHA-256 matches the sender's file" when the two agree. A mismatch is reported as an error, and the file is not handed over. It shows "SHA-256 not checked" when it cannot compare: a file from the browser sender or from live stdin, a plain-HTTP page that hands the download to the browser, or a resumed download saved where the page cannot read it back. `beam receive` checks the same way.
 
 ## What has been tested
 
@@ -125,9 +147,10 @@ Only security controls verified in the codebase are listed below:
 - **Ephemeral Session Token Authentication**: `beam` generates a 256-bit random session token (`crypto/rand`) at startup and requires it via `X-Beam-Token` header, `Authorization: Bearer <token>`, or `?token=` query parameter on `/api/*` endpoints. Unauthenticated requests return `401 Unauthorized`. (`internal/server/server.go`, `cmd/beam/main.go`)
 - **Strict CORS & Private Network Access (PNA) Isolation**: `internal/server/server.go` restricts `Access-Control-Allow-Origin` to exact local/LAN origins and handles PNA preflight headers.
 - **Transport-scoped AES-256-GCM Encryption**: Browser-sender WebRTC and relay HTTP payloads use 32-byte AES-GCM framing. CLI direct WebRTC and local HTTP fallback are currently plaintext; the share key is passed in the URL hash fragment (`#k=...`), which browsers do not send to servers. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
+- **Position-bound frames and end-to-end SHA-256**: relay frames from `beam send` carry their plaintext offset as AES-GCM additional data, and a closing frame carries the file's SHA-256, so reordering, replay and truncation are detected. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
 - **Bounded Frame Allocation**: `DecryptingReader` enforces a 128KB maximum frame size limit before allocating buffers to prevent OOM crashes from malformed frame headers. (`internal/relay/crypto.go`)
-- **Filename & Path Sanitization**: Untrusted upload filenames are stripped using `filepath.Base` and cleaned before writing to disk. (`internal/server/sanitize.go`, `internal/fileutil/fileutil.go`)
-- **Offline Client-Side QR Generation**: QR codes are rendered locally in SVG/Canvas (`internal/assets/web/qrcode.min.js`, `internal/assets/web/app.js`) with no third-party API calls.
+- **Filename & Path Sanitization**: Untrusted upload filenames are stripped using `filepath.Base` and cleaned before writing to disk. (`internal/server/sanitize.go`)
+- **Offline Client-Side QR Generation**: QR codes are rendered locally in SVG/Canvas (`internal/assets/web/app.js`) with no third-party API calls.
 
 ### Known Gaps
 - **Local HTTP Plaintext**: The local `beam` HTTP server uses plain `http://` on the LAN (standard for local ephemeral servers without a trusted TLS cert), so local network sniffing of unencrypted HTTP fallback downloads is possible if WebRTC is bypassed.

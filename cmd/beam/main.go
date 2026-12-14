@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/beamshare/beam/internal/bundle"
 	"github.com/beamshare/beam/internal/mdns"
 	"github.com/beamshare/beam/internal/relay"
 	"github.com/beamshare/beam/internal/server"
@@ -51,7 +55,8 @@ var (
 	relayURL             string
 	receiverURL          string
 	keyFlag              string
-	liveBufferSize       int = 10 * 1024 * 1024 // 10MB
+	fastMode             bool                    // --fast: no relay encryption, no WebRTC
+	liveBufferSize       int  = 10 * 1024 * 1024 // 10MB
 	parsedTurnServers    []string
 	parsedTurnUsername   string
 	parsedTurnCredential string
@@ -131,16 +136,6 @@ type p2pFileStreamController struct {
 	streamDone   chan struct{}
 	wg           sync.WaitGroup
 	stopped      bool
-}
-
-func (c *p2pFileStreamController) Cancel() {
-	c.mu.Lock()
-	cancel := c.streamCancel
-	c.streamCancel = nil
-	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
 }
 
 func (c *p2pFileStreamController) Stop() {
@@ -234,7 +229,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "beam: 'send' requires a file path or piped stdin")
 			os.Exit(1)
 		}
-		runSend(args[1], iceServers, discoveryTimeout)
+		runSendPaths(args[1:], iceServers, discoveryTimeout)
 	case "receive":
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "beam: 'receive' requires a connection code or URL")
@@ -248,7 +243,7 @@ func main() {
 		printHelp()
 	default:
 		if _, err := os.Stat(cmd); err == nil {
-			runSend(cmd, iceServers, discoveryTimeout)
+			runSendPaths(args, iceServers, discoveryTimeout)
 		} else {
 			if isPipe {
 				runSend("", iceServers, discoveryTimeout)
@@ -268,6 +263,8 @@ func parseGlobalArgs(args []string) []string {
 		arg := args[i]
 		if arg == "--no-relay" {
 			relayURL = "none"
+		} else if arg == "--fast" {
+			fastMode = true
 		} else if arg == "--relay" && i+1 < len(args) {
 			relayURL = args[i+1]
 			i++ // skip next
@@ -476,6 +473,13 @@ type pauser interface {
 }
 
 func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName string, fileSize, offset int64, pausers ...pauser) error {
+	return streamFileWithDigest(ctx, dc, filePath, fileName, fileSize, offset, nil, pausers...)
+}
+
+// streamFileWithDigest is streamFile that, when digest is set, sends
+// "SHA256:<hex>" of the whole file just before "EOF" so the receiver can
+// check what it saved. Receivers that do not know the message ignore it.
+func streamFileWithDigest(ctx context.Context, dc dataChannelWriter, filePath, fileName string, fileSize, offset int64, digest *fileDigest, pausers ...pauser) error {
 	var pauseCtrl pauser
 	if len(pausers) > 0 {
 		pauseCtrl = pausers[0]
@@ -486,7 +490,7 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 	}
 
 	fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
-	file, err := os.Open(filePath)
+	file, err := openSendFile(filePath)
 	if err != nil {
 		fmt.Printf("  Error opening file: %v\n", err)
 		return err
@@ -671,6 +675,27 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 		return ctx.Err()
 	}
 
+	if digest != nil {
+		var sum []byte
+		var errDigest error
+		waited := make(chan struct{})
+		go func() {
+			sum, errDigest = digest.Wait()
+			close(waited)
+		}()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-waited:
+		}
+		if errDigest == nil {
+			if errSend := dc.SendText("SHA256:" + hex.EncodeToString(sum)); errSend != nil {
+				fmt.Printf("\n  Error sending file digest: %v\n", errSend)
+				return errSend
+			}
+		}
+	}
+
 	if errSend := dc.SendText("EOF"); errSend != nil {
 		fmt.Printf("\n  Error sending EOF: %v\n", errSend)
 		return errSend
@@ -717,7 +742,11 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	var fileSize int64
 	var fileInfo os.FileInfo
 
-	if filePath == "" {
+	if sendSource != nil {
+		fileName = sendSource.Name
+		fileSize = sendSource.Size
+		filePath = sendSource.Key
+	} else if filePath == "" {
 		isLive = true
 		fileName = "stdin.txt"
 		fileSize = -1
@@ -744,7 +773,13 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	ui.PrintFileMeta(fileName, fileSize)
 
 	// ── HTTP server ───────────────────────────────────────────────────────────
-	srv, err := server.New(filePath, liveBufferSize)
+	var srv *server.Server
+	var err error
+	if sendSource != nil {
+		srv, err = server.NewWithSource(sendSource)
+	} else {
+		srv, err = server.New(filePath, liveBufferSize)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "beam: %v\n", err)
 		os.Exit(1)
@@ -763,25 +798,46 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	mainCtx, mainCancel := context.WithCancel(context.Background())
 	defer mainCancel()
 
+	// Hash the file while the transfer runs; receivers check it at the end.
+	var digest *fileDigest
+	if !isLive {
+		digest = hashFileInBackground(mainCtx, filePath, func(sum []byte) {
+			srv.SetSHA256(filePath, hex.EncodeToString(sum))
+		})
+	}
+
 	var relClient *relay.Client
 	var relSessionID string
 	var relKey []byte
 	var relKeyStr string
 	var relayCh <-chan relayResult
 	if relayURL != "" {
-		relKey = make([]byte, 32)
-		rand.Read(relKey)
-		relKeyStr = base64.URLEncoding.EncodeToString(relKey)
+		if !fastMode {
+			relKey = make([]byte, 32)
+			rand.Read(relKey)
+			relKeyStr = base64.URLEncoding.EncodeToString(relKey)
+		}
 		relayCh = startRelay(mainCtx, relayURL, relKey)
+	}
+	if fastMode {
+		printFastModeWarning()
 	}
 
 	// ── Phase 3: WebRTC signaling session ─────────────────────────────────────
-	fmt.Printf("  %s\n", dimStr("Setting up WebRTC session…"))
-	session, err := signaling.NewSession(iceServers, discoveryTimeout)
+	var session *signaling.Session
+	if fastMode {
+		// Fast mode skips WebRTC: no STUN, no offer, nothing to negotiate.
+		err = errFastModeNoWebRTC
+	} else {
+		fmt.Printf("  %s\n", dimStr("Setting up WebRTC session…"))
+		session, err = signaling.NewSession(iceServers, discoveryTimeout)
+	}
 	if err == nil {
 		session.SetToken(srv.Token())
 	}
-	if err != nil {
+	if errors.Is(err, errFastModeNoWebRTC) {
+		// Nothing to report.
+	} else if err != nil {
 		fmt.Fprintf(os.Stderr, "  warn: WebRTC unavailable (%v) — HTTP-only mode\n", err)
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), discoveryTimeout+2*time.Second)
@@ -873,7 +929,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
 							streamCtrl.Start(mainCtx, func(ctx context.Context) {
-								if errStream := streamFile(ctx, dc, filePath, fileName, fileSize, reqOffset, pauseCtrl); errStream != nil && ctx.Err() == nil {
+								if errStream := streamFileWithDigest(ctx, dc, filePath, fileName, fileSize, reqOffset, digest, pauseCtrl); errStream != nil && ctx.Err() == nil {
 									fmt.Printf("  P2P transfer failed: %v\n", errStream)
 								}
 							})
@@ -1005,15 +1061,83 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		} else {
 			relClient = res.client
 			relSessionID = res.sessionID
+			if digest != nil {
+				relClient.Digest = digest.Wait
+			}
+			relClient.FullWindow = fastMode
 			fmt.Printf("  Other networks, via relay %s:\n", relayHost(relayURL))
-			fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name, size and LAN address; --no-relay turns it off)"))
+			if fastMode {
+				fmt.Printf("  %s\n", redStr("(Fast mode: the file passes through the relay NOT encrypted; the relay service can see it)"))
+			} else {
+				fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name, size and LAN address; --no-relay turns it off)"))
+			}
 		}
 	}
 
-	if relClient != nil && session != nil {
+	// Keep the default QR compact and let the receiver fetch the offer from the
+	// authenticated signaling endpoint. The old embedded-SDP form remains an
+	// opt-in compatibility mode for environments that explicitly need it.
+	embedSDPInQR := os.Getenv("BEAM_EMBED_SDP_IN_QR") == "1"
+
+	// relayLinks builds the link to print and the link for the QR code for a
+	// relay session.
+	relayLinks := func(sessionID string) (display, qr string) {
+		baseHost := relayURL
+		if receiverURL != "" {
+			baseHost = receiverURL
+		}
+		baseHost = strings.TrimRight(baseHost, "/")
+
+		// Fast mode links carry fast=1 and no key: the relay stream is plain.
+		linkMode := "enc=relay"
+		if fastMode {
+			linkMode = "fast=1"
+		}
+		// The LAN address and its token are stored with the relay session
+		// (meta "local"), so the link carries only the session and the key.
+		display = fmt.Sprintf("%s/?s=%s&%s", baseHost, sessionID, linkMode)
+		if receiverURL != "" {
+			display += "&backend=" + url.QueryEscape(relayURL)
+		}
+		if relKeyStr != "" {
+			display += "#k=" + relKeyStr
+		}
+
+		qr = fmt.Sprintf("%s/?s=%s&%s", baseHost, sessionID, linkMode)
+		if receiverURL != "" {
+			qr += "&backend=" + url.QueryEscape(relayURL)
+		}
+		if session != nil {
+			qr += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
+			if embedSDPInQR {
+				qr += "&sdp=" + session.CompressedOffer()
+			}
+			if len(parsedTurnServers) > 0 {
+				qr += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
+				if parsedTurnUsername != "" {
+					qr += "&turn_username=" + url.QueryEscape(parsedTurnUsername)
+				}
+				if parsedTurnCredential != "" {
+					qr += "&turn_credential=" + url.QueryEscape(parsedTurnCredential)
+				}
+			}
+		}
+		if relKeyStr != "" {
+			qr += "#k=" + relKeyStr
+		}
+		return display, qr
+	}
+
+	if relClient != nil {
 		// We need to convert candidates to map[string]interface{}
 		var mCands []map[string]interface{}
-		for _, c := range session.GetCandidates() {
+		var offer string
+		var candidates []webrtc.ICECandidateInit
+		if session != nil {
+			offer = session.RawOffer()
+			candidates = session.GetCandidates()
+		}
+		for _, c := range candidates {
 			mCands = append(mCands, map[string]interface{}{
 				"candidate":     c.Candidate,
 				"sdpMid":        c.SDPMid,
@@ -1029,16 +1153,39 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			})
 		}
 
-		pushCtx, pushCancel := context.WithTimeout(mainCtx, 10*time.Second)
-		errPush := relClient.PushState(pushCtx, session.RawOffer(), mCands, map[string]interface{}{
-			"name":            fileName,
-			"size":            fileSize,
-			"mime":            "application/octet-stream",
-			"relay_encrypted": len(relClient.Key) == 32,
-		}, mIceServers)
-		pushCancel()
+		pushRelayState := func() error {
+			pushCtx, pushCancel := context.WithTimeout(mainCtx, 10*time.Second)
+			defer pushCancel()
+			meta := map[string]interface{}{
+				"name":            fileName,
+				"size":            fileSize,
+				"mime":            "application/octet-stream",
+				"relay_encrypted": len(relClient.Key) == 32,
+				"kind":            sendSourceKind(),
+				"local":           localURLWithToken,
+				"count":           sendSourceCount(),
+				"frames":          relayFrameFormat(relClient),
+			}
+			// A plain (Fast mode) session shows the relay the file anyway, so
+			// its digest can be listed too; an encrypted one keeps it inside
+			// the encrypted stream.
+			if len(relClient.Key) == 0 && digest != nil {
+				if sum := digest.Hex(); sum != "" {
+					meta["sha256"] = sum
+				}
+			}
+			return relClient.PushState(pushCtx, offer, mCands, meta, mIceServers)
+		}
+		errPush := pushRelayState()
 		if errPush != nil {
 			fmt.Fprintf(os.Stderr, "  warn: Relay PushState failed (%v)\n", errPush)
+		}
+		if len(relClient.Key) == 0 && digest != nil {
+			go func() {
+				if _, errDigest := digest.Wait(); errDigest == nil && mainCtx.Err() == nil {
+					_ = pushRelayState()
+				}
+			}()
 		}
 
 		// Poll for answer and download commands with exponential backoff
@@ -1056,6 +1203,20 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 					if mainCtx.Err() != nil {
 						return
 					}
+					if relay.IsSessionGone(err) {
+						// The relay forgot the session (it restarted or was
+						// redeployed). Register again and show the new link;
+						// the LAN link keeps working meanwhile.
+						if newID, rerr := reregisterRelay(mainCtx, relClient, pushRelayState); rerr == nil {
+							display, qr := relayLinks(newID)
+							fmt.Printf("\n  %s\n    %s    (global relay)\n", "Relay restarted, so the old relay link no longer works. New link:", display)
+							ui.PrintQR(qr)
+							retryAttempt = 0
+							continue
+						} else if mainCtx.Err() == nil {
+							fmt.Fprintf(os.Stderr, "  warn: relay session lost and registering again failed (%v); retrying\n", rerr)
+						}
+					}
 					delay := backoff.CalculateBackoff(retryAttempt)
 					retryAttempt++
 					select {
@@ -1067,7 +1228,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				}
 				retryAttempt = 0
 				if cmd.Action == "answer" {
-					session.ProvideAnswer(cmd.Answer)
+					if session != nil {
+						session.ProvideAnswer(cmd.Answer)
+					}
 				} else if cmd.Action == "download" {
 					if cmd.Offset > 0 {
 						fmt.Printf("\n  [Relay] Bridge active! Resuming transfer from offset %d...\n", cmd.Offset)
@@ -1079,8 +1242,11 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 						r := srv.NewLiveStreamReader(mainCtx, cmd.Offset)
 						err = relClient.UploadReaderAtOffset(mainCtx, r, cmd.Offset)
 						r.Close()
+					} else if relClient.DataPipeline > 0 {
+						err = uploadFileChunked(mainCtx, relClient, filePath, cmd.Offset)
 					} else {
-						err = relClient.UploadDataAtOffset(mainCtx, filePath, cmd.Offset)
+						// Older relay: one request for the whole file.
+						err = uploadFileSingleRequest(mainCtx, relClient, filePath, cmd.Offset)
 					}
 					if err != nil {
 						if mainCtx.Err() == nil {
@@ -1129,17 +1295,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	}
 
 	if relClient != nil {
-		baseHost := relayURL
-		if receiverURL != "" {
-			baseHost = receiverURL
-		}
-		baseHost = strings.TrimRight(baseHost, "/")
-
-		relayDisplayURL := fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, relSessionID, token, url.QueryEscape(localURLWithToken))
-		if receiverURL != "" {
-			relayDisplayURL += "&backend=" + url.QueryEscape(relayURL)
-		}
-		relayDisplayURL += "#k=" + relKeyStr
+		relayDisplayURL, _ := relayLinks(relSessionID)
 		fmt.Printf("    %s    (global relay)\n", relayDisplayURL)
 	} else if receiverURL != "" {
 		baseHost := strings.TrimRight(receiverURL, "/")
@@ -1149,37 +1305,8 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 	// ── Print QR ─────────────────────────────────────────────────────────────
 	var qrURL string
-	// Keep the default QR compact and let the receiver fetch the offer from the
-	// authenticated signaling endpoint. The old embedded-SDP form remains an
-	// opt-in compatibility mode for environments that explicitly need it.
-	embedSDPInQR := os.Getenv("BEAM_EMBED_SDP_IN_QR") == "1"
 	if relClient != nil {
-		baseHost := relayURL
-		if receiverURL != "" {
-			baseHost = receiverURL
-		}
-		baseHost = strings.TrimRight(baseHost, "/")
-
-		qrURL = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, relSessionID, token, url.QueryEscape(localURLWithToken))
-		if receiverURL != "" {
-			qrURL += "&backend=" + url.QueryEscape(relayURL)
-		}
-		if session != nil {
-			qrURL += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
-			if embedSDPInQR {
-				qrURL += "&sdp=" + session.CompressedOffer()
-			}
-			if len(parsedTurnServers) > 0 {
-				qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
-				if parsedTurnUsername != "" {
-					qrURL += "&turn_username=" + url.QueryEscape(parsedTurnUsername)
-				}
-				if parsedTurnCredential != "" {
-					qrURL += "&turn_credential=" + url.QueryEscape(parsedTurnCredential)
-				}
-			}
-		}
-		qrURL += "#k=" + relKeyStr
+		_, qrURL = relayLinks(relSessionID)
 	} else {
 		if receiverURL != "" {
 			baseHost := strings.TrimRight(receiverURL, "/")
@@ -1284,6 +1411,9 @@ func printHelp() {
 
   USAGE:
     beam send <file>     Share a file — prints URL + QR, opens WebRTC tunnel
+    beam send <photos…>  Share several photos, or a folder of photos, at once
+                         (jpg, jpeg, png, heic, heif, webp, gif; up to 200
+                         photos, 50 MB each, 2 GB in total)
     beam <file>          Shorthand for 'beam send <file>'
     beam [piped stdin]   Live terminal piping (experimental)
     beam receive <code>  Download a file from an active Beam sender or relay session
@@ -1299,6 +1429,9 @@ func printHelp() {
 
   OPTIONS:
     --no-relay           Do not use the hosted relay (same as --relay none)
+    --fast               Fast mode, NOT private: the relay carries the file
+                         unencrypted and WebRTC is skipped. Use it only for
+                         files you would be fine posting publicly.
     --relay <url>        Relay to use as a fallback (default %s)
                          Accepts none, off or disabled to turn it off
     --receiver <url>     Custom receiver page URL (alias --receiver-url)
@@ -1339,6 +1472,7 @@ func printHelp() {
 
 func dimStr(s string) string   { return ui.Colorize("\033[2m", s) }
 func greenStr(s string) string { return ui.Colorize("\033[32m", s) }
+func redStr(s string) string   { return ui.Colorize("\033[1;31m", s) }
 
 func extractKeyFromURL(u *url.URL) string {
 	if k := u.Query().Get("k"); k != "" {
@@ -1359,8 +1493,14 @@ func extractKeyFromURL(u *url.URL) string {
 	return ""
 }
 
+// receive downloads code, using the --key/-k value when the link carries no
+// key of its own.
+func receive(code string) error {
+	return downloadFile(code, keyFlag)
+}
+
 func runReceive(code string) {
-	err := downloadFile(code)
+	err := receive(code)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\n  ❌ Download failed: %v\n", err)
 		os.Exit(1)
@@ -1520,33 +1660,39 @@ func downloadFile(code string, keyOverride ...string) error {
 	}
 	authQuery := buildAuthQuery()
 
-	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
-	metaURL := backend + "/api/meta" + authQuery
-	reqMeta, err := http.NewRequest(http.MethodGet, metaURL, nil)
-	if err != nil {
-		return fmt.Errorf("failed to create metadata request: %w", err)
-	}
-	if token != "" {
-		reqMeta.Header.Set("X-Beam-Token", token)
-	}
-	if bearerToken != "" {
-		reqMeta.Header.Set("Authorization", "Bearer "+bearerToken)
-	}
-	respMeta, err := http.DefaultClient.Do(reqMeta)
-	if err != nil {
-		return fmt.Errorf("failed to fetch metadata: %w", err)
-	}
-	if respMeta.StatusCode != http.StatusOK {
-		respMeta.Body.Close()
-		return fmt.Errorf("metadata request failed: HTTP %d", respMeta.StatusCode)
+	fetchMeta := func() (server.FileMeta, error) {
+		var meta server.FileMeta
+		metaURL := backend + "/api/meta" + authQuery
+		reqMeta, err := http.NewRequest(http.MethodGet, metaURL, nil)
+		if err != nil {
+			return meta, fmt.Errorf("failed to create metadata request: %w", err)
+		}
+		if token != "" {
+			reqMeta.Header.Set("X-Beam-Token", token)
+		}
+		if bearerToken != "" {
+			reqMeta.Header.Set("Authorization", "Bearer "+bearerToken)
+		}
+		respMeta, err := http.DefaultClient.Do(reqMeta)
+		if err != nil {
+			return meta, fmt.Errorf("failed to fetch metadata: %w", err)
+		}
+		defer respMeta.Body.Close()
+		if respMeta.StatusCode != http.StatusOK {
+			return meta, fmt.Errorf("metadata request failed: HTTP %d", respMeta.StatusCode)
+		}
+		err = json.NewDecoder(respMeta.Body).Decode(&meta)
+		io.Copy(io.Discard, respMeta.Body)
+		if err != nil {
+			return meta, fmt.Errorf("failed to parse metadata: %w", err)
+		}
+		return meta, nil
 	}
 
-	var meta server.FileMeta
-	err = json.NewDecoder(respMeta.Body).Decode(&meta)
-	io.Copy(io.Discard, respMeta.Body)
-	respMeta.Body.Close()
+	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
+	meta, err := fetchMeta()
 	if err != nil {
-		return fmt.Errorf("failed to parse metadata: %w", err)
+		return err
 	}
 
 	ui.PrintFileMeta(meta.Name, meta.Size)
@@ -1573,9 +1719,15 @@ func downloadFile(code string, keyOverride ...string) error {
 	}
 
 	var r io.Reader = respDL.Body
+	var dec *relay.DecryptingReader
 	if len(keyBytes) == 32 {
 		var errDec error
-		r, errDec = relay.NewDecryptingReader(respDL.Body, keyBytes)
+		if meta.Frames == relay.FrameFormatBound {
+			dec, errDec = relay.NewBoundDecryptingReader(respDL.Body, keyBytes, 0)
+		} else {
+			dec, errDec = relay.NewDecryptingReader(respDL.Body, keyBytes)
+		}
+		r = dec
 		if errDec != nil {
 			return fmt.Errorf("failed to initialize decryptor: %w", errDec)
 		}
@@ -1592,10 +1744,12 @@ func downloadFile(code string, keyOverride ...string) error {
 
 	start := time.Now()
 	totalWritten := int64(0)
+	hasher := sha256.New()
 	buf := make([]byte, 64*1024)
 	for {
 		n, errRead := r.Read(buf)
 		if n > 0 {
+			hasher.Write(buf[:n])
 			nWrite, errWrite := outFile.Write(buf[:n])
 			if errWrite != nil {
 				return fmt.Errorf("write error: %w", errWrite)
@@ -1617,39 +1771,238 @@ func downloadFile(code string, keyOverride ...string) error {
 		}
 	}
 
-	fmt.Printf("\n\n  ✅ Saved to %s\n", outName)
+	// The relay's closing frame carries the sender's digest; the LAN server
+	// reports it in /api/meta once its background hash is done.
+	var expected string
+	if dec != nil && dec.Digest() != nil {
+		expected = hex.EncodeToString(dec.Digest())
+	} else if dec == nil {
+		expected = meta.SHA256
+		if expected == "" {
+			if again, errMeta := fetchMeta(); errMeta == nil {
+				expected = again.SHA256
+			}
+		}
+	}
+	got := hex.EncodeToString(hasher.Sum(nil))
+	if expected != "" && !strings.EqualFold(expected, got) {
+		return fmt.Errorf("SHA-256 mismatch: %s differs from the sender's file (got %s, sender has %s)", outName, got, expected)
+	}
+
+	if meta.Kind == bundle.Kind {
+		outFile.Close()
+		dir, names, errX := extractPhotoBundle(outName)
+		if errX != nil {
+			return fmt.Errorf("unpack photos: %w", errX)
+		}
+		fmt.Printf("\n\n  ✅ Saved %d photos to %s\n", len(names), dir)
+	} else {
+		fmt.Printf("\n\n  ✅ Saved to %s\n", outName)
+	}
+	if expected != "" {
+		fmt.Printf("  %s\n", greenStr("SHA-256 matches the sender's file"))
+	} else {
+		fmt.Printf("  %s\n", dimStr("SHA-256 not checked (the sender did not send one)"))
+	}
 	return nil
 }
 
-// sanitizeFilename cleans and strips directory path components from a filename, ensuring
-// cross-platform safety across both Unix and Windows path separators.
-func sanitizeFilename(rawFilename string) string {
-	// Normalize Windows backslashes to forward slashes for cross-platform handling
-	normalized := strings.ReplaceAll(rawFilename, "\\", "/")
-	cleanBase := filepath.Base(filepath.Clean(normalized))
-	cleanBase = strings.Trim(cleanBase, "\x00./\\")
-	if cleanBase == "" || cleanBase == "." || cleanBase == ".." {
-		cleanBase = "upload.bin"
-	}
-	return cleanBase
+var errFastModeNoWebRTC = errors.New("fast mode: WebRTC skipped")
+
+func printFastModeWarning() {
+	fmt.Printf("\n  %s\n", redStr("FAST MODE · NOT PRIVATE"))
+	fmt.Printf("  %s\n", redStr("The relay service can see this file. Use it only for files you would be fine posting publicly."))
+	fmt.Printf("  %s\n\n", dimStr("Leave out --fast for end-to-end encryption."))
 }
 
-// verifyPathInOutputDir verifies that targetPath resides strictly within outputDir without path traversal.
-func verifyPathInOutputDir(targetPath, outputDir string) bool {
-	absOutput, err := filepath.Abs(outputDir)
+// relayFrameFormat is the encrypted frame format the relay client sends,
+// advertised to receivers in the session metadata.
+func relayFrameFormat(c *relay.Client) int {
+	if c.Digest != nil && len(c.Key) == 32 {
+		return relay.FrameFormatBound
+	}
+	return 1
+}
+
+// extractPhotoBundle splits a received photo bundle into a folder next to
+// it, one file per photo, and removes the bundle file.
+func extractPhotoBundle(bundlePath string) (string, []string, error) {
+	dir := strings.TrimSuffix(bundlePath, filepath.Ext(bundlePath))
+	if dir == bundlePath {
+		// The folder takes the bundle's name, so move the bundle aside.
+		moved := bundlePath + ".beamphotos"
+		if err := os.Rename(bundlePath, moved); err != nil {
+			return "", nil, err
+		}
+		bundlePath = moved
+	}
+	f, err := os.Open(bundlePath)
 	if err != nil {
-		return false
+		return "", nil, err
 	}
-	absTarget, err := filepath.Abs(targetPath)
+	defer f.Close()
+	br := bufio.NewReader(f)
+	manifest, _, err := bundle.ParseHeader(br)
 	if err != nil {
-		return false
+		return "", nil, err
 	}
-	rel, err := filepath.Rel(absOutput, absTarget)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", nil, err
+	}
+	var names []string
+	for _, p := range manifest.Photos {
+		name := server.SanitizeFilename(p.Name, "photo")
+		target := filepath.Join(dir, name)
+		for n := 2; ; n++ {
+			if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			ext := filepath.Ext(name)
+			target = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), n, ext))
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return "", nil, err
+		}
+		_, errCopy := io.CopyN(out, br, p.Size)
+		errClose := out.Close()
+		if errCopy != nil {
+			return "", nil, fmt.Errorf("%s: %w", p.Name, errCopy)
+		}
+		if errClose != nil {
+			return "", nil, errClose
+		}
+		names = append(names, filepath.Base(target))
+	}
+	f.Close()
+	if err := os.Remove(bundlePath); err != nil {
+		return dir, names, err
+	}
+	return dir, names, nil
+}
+
+// runSendPaths sends one file, or several photos (or a folder of photos)
+// joined into one bundle.
+func runSendPaths(paths []string, iceServers []webrtc.ICEServer, discoveryTimeout time.Duration) {
+	single := len(paths) == 1
+	if single {
+		if info, err := os.Stat(paths[0]); err == nil && info.IsDir() {
+			single = false
+		}
+	}
+	if single {
+		runSend(paths[0], iceServers, discoveryTimeout)
+		return
+	}
+	src, err := photoBundleSource(paths)
 	if err != nil {
-		return false
+		fmt.Fprintf(os.Stderr, "beam: %v\n", err)
+		os.Exit(1)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "..\\") || filepath.IsAbs(rel) {
-		return false
+	sendSource = src
+	runSend(src.Key, iceServers, discoveryTimeout)
+}
+
+// photoBundleSource checks that paths (files or folders) hold only photos
+// and returns them as one stream.
+func photoBundleSource(paths []string) (*server.Source, error) {
+	files, err := bundle.ExpandPaths(paths)
+	if err != nil {
+		return nil, err
 	}
-	return true
+	b, err := bundle.New(files)
+	if err != nil {
+		return nil, err
+	}
+	return &server.Source{
+		Key:   "beam-photos:" + b.DisplayName(),
+		Name:  b.DisplayName(),
+		Size:  b.Size(),
+		MIME:  bundle.MIME,
+		Kind:  bundle.Kind,
+		Count: b.Count(),
+		Open: func() (io.ReadSeekCloser, error) {
+			return b.Open()
+		},
+	}, nil
+}
+
+// sendSource, when set, is a photo bundle served in place of one file; its
+// Key stands in for the file path everywhere a path is passed around.
+var sendSource *server.Source
+
+// openSendFile opens what beam send is sending: the bundle stream when path
+// is its key, otherwise the file.
+func openSendFile(path string) (io.ReadSeekCloser, error) {
+	if sendSource != nil && path == sendSource.Key {
+		return sendSource.Open()
+	}
+	return os.Open(path)
+}
+
+func sendSourceKind() string {
+	if sendSource != nil {
+		return sendSource.Kind
+	}
+	return ""
+}
+
+func sendSourceCount() int {
+	if sendSource != nil {
+		return sendSource.Count
+	}
+	return 0
+}
+
+// uploadFileSingleRequest sends the file from offset in one request, for a
+// relay that does not take chunks.
+func uploadFileSingleRequest(ctx context.Context, client *relay.Client, filePath string, offset int64) error {
+	f, err := openSendFile(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return fmt.Errorf("seek file to offset %d: %w", offset, err)
+		}
+	}
+	return client.UploadReaderAtOffset(ctx, f, offset)
+}
+
+// uploadFileChunked sends the file from offset to the relay in numbered
+// chunks, keeping several in flight while the link allows it. The receiver
+// sees the bytes as each chunk is confirmed instead of only at the end.
+func uploadFileChunked(ctx context.Context, client *relay.Client, filePath string, offset int64) error {
+	f, err := openSendFile(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return fmt.Errorf("seek file to offset %d: %w", offset, err)
+		}
+	}
+	stats, err := client.UploadChunkedAtOffset(ctx, f, offset, nil)
+	if err == nil && stats.Resends > 0 {
+		fmt.Printf("  %s\n", dimStr(fmt.Sprintf("(relay: %d chunks, %d resent)", stats.Chunks, stats.Resends)))
+	}
+	return err
+}
+
+// reregisterRelay registers a new relay session for a sender whose session
+// the relay no longer knows, and publishes the sender's state to it again.
+func reregisterRelay(ctx context.Context, client *relay.Client, pushState func() error) (string, error) {
+	wakeCtx, cancel := context.WithTimeout(ctx, relayWakeBudget)
+	defer cancel()
+	backoff := relay.BackoffConfig{BaseDelay: time.Second, MaxDelay: 8 * time.Second, Factor: 2}
+	id, err := client.RegisterWithRetry(wakeCtx, relayAttemptTimeout, backoff)
+	if err != nil {
+		return "", err
+	}
+	if err := pushState(); err != nil {
+		return "", err
+	}
+	return id, nil
 }

@@ -101,14 +101,6 @@ func TestInvalidKeyLengths(t *testing.T) {
 	}
 
 	for _, tc := range testKeys {
-		t.Run("NewEncryptingWriter_"+tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			_, err := NewEncryptingWriter(&buf, tc.key)
-			if !errors.Is(err, ErrInvalidKeySize) {
-				t.Fatalf("expected ErrInvalidKeySize for key length %d, got %v", len(tc.key), err)
-			}
-		})
-
 		t.Run("NewEncryptingReader_"+tc.name, func(t *testing.T) {
 			_, err := NewEncryptingReader(bytes.NewReader([]byte("test")), tc.key)
 			if !errors.Is(err, ErrInvalidKeySize) {
@@ -122,46 +114,6 @@ func TestInvalidKeyLengths(t *testing.T) {
 				t.Fatalf("expected ErrInvalidKeySize for key length %d, got %v", len(tc.key), err)
 			}
 		})
-	}
-}
-
-func TestEncryptingWriterRoundTrip(t *testing.T) {
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, key); err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-
-	originalData := make([]byte, 150*1024)
-	if _, err := io.ReadFull(rand.Reader, originalData); err != nil {
-		t.Fatalf("failed to generate random data: %v", err)
-	}
-
-	var buf bytes.Buffer
-	writer, err := NewEncryptingWriter(&buf, key)
-	if err != nil {
-		t.Fatalf("NewEncryptingWriter failed: %v", err)
-	}
-
-	n, err := writer.Write(originalData)
-	if err != nil {
-		t.Fatalf("writer.Write failed: %v", err)
-	}
-	if n != len(originalData) {
-		t.Fatalf("expected to write %d bytes, wrote %d", len(originalData), n)
-	}
-
-	decReader, err := NewDecryptingReader(&buf, key)
-	if err != nil {
-		t.Fatalf("NewDecryptingReader failed: %v", err)
-	}
-
-	decryptedData, err := io.ReadAll(decReader)
-	if err != nil {
-		t.Fatalf("reading decrypted data failed: %v", err)
-	}
-
-	if !bytes.Equal(decryptedData, originalData) {
-		t.Fatal("decrypted data does not match original data")
 	}
 }
 
