@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -466,6 +468,13 @@ type pauser interface {
 }
 
 func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName string, fileSize, offset int64, pausers ...pauser) error {
+	return streamFileWithDigest(ctx, dc, filePath, fileName, fileSize, offset, nil, pausers...)
+}
+
+// streamFileWithDigest is streamFile that, when digest is set, sends
+// "SHA256:<hex>" of the whole file just before "EOF" so the receiver can
+// check what it saved. Receivers that do not know the message ignore it.
+func streamFileWithDigest(ctx context.Context, dc dataChannelWriter, filePath, fileName string, fileSize, offset int64, digest *fileDigest, pausers ...pauser) error {
 	var pauseCtrl pauser
 	if len(pausers) > 0 {
 		pauseCtrl = pausers[0]
@@ -661,6 +670,27 @@ func streamFile(ctx context.Context, dc dataChannelWriter, filePath, fileName st
 		return ctx.Err()
 	}
 
+	if digest != nil {
+		var sum []byte
+		var errDigest error
+		waited := make(chan struct{})
+		go func() {
+			sum, errDigest = digest.Wait()
+			close(waited)
+		}()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-waited:
+		}
+		if errDigest == nil {
+			if errSend := dc.SendText("SHA256:" + hex.EncodeToString(sum)); errSend != nil {
+				fmt.Printf("\n  Error sending file digest: %v\n", errSend)
+				return errSend
+			}
+		}
+	}
+
 	if errSend := dc.SendText("EOF"); errSend != nil {
 		fmt.Printf("\n  Error sending EOF: %v\n", errSend)
 		return errSend
@@ -752,6 +782,14 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 	mainCtx, mainCancel := context.WithCancel(context.Background())
 	defer mainCancel()
+
+	// Hash the file while the transfer runs; receivers check it at the end.
+	var digest *fileDigest
+	if !isLive {
+		digest = hashFileInBackground(mainCtx, filePath, func(sum []byte) {
+			srv.SetSHA256(filePath, hex.EncodeToString(sum))
+		})
+	}
 
 	var relClient *relay.Client
 	var relSessionID string
@@ -863,7 +901,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
 							streamCtrl.Start(mainCtx, func(ctx context.Context) {
-								if errStream := streamFile(ctx, dc, filePath, fileName, fileSize, reqOffset, pauseCtrl); errStream != nil && ctx.Err() == nil {
+								if errStream := streamFileWithDigest(ctx, dc, filePath, fileName, fileSize, reqOffset, digest, pauseCtrl); errStream != nil && ctx.Err() == nil {
 									fmt.Printf("  P2P transfer failed: %v\n", errStream)
 								}
 							})
@@ -995,6 +1033,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		} else {
 			relClient = res.client
 			relSessionID = res.sessionID
+			if digest != nil {
+				relClient.Digest = digest.Wait
+			}
 			fmt.Printf("  Other networks, via relay %s:\n", relayHost(relayURL))
 			fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name, size and LAN address; --no-relay turns it off)"))
 		}
@@ -1070,6 +1111,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				"size":            fileSize,
 				"mime":            "application/octet-stream",
 				"relay_encrypted": len(relClient.Key) == 32,
+				"frames":          relayFrameFormat(relClient),
 			}, mIceServers)
 		}
 		errPush := pushRelayState()
@@ -1540,33 +1582,39 @@ func downloadFile(code string, keyOverride ...string) error {
 	}
 	authQuery := buildAuthQuery()
 
-	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
-	metaURL := backend + "/api/meta" + authQuery
-	reqMeta, err := http.NewRequest(http.MethodGet, metaURL, nil)
-	if err != nil {
-		return fmt.Errorf("failed to create metadata request: %w", err)
-	}
-	if token != "" {
-		reqMeta.Header.Set("X-Beam-Token", token)
-	}
-	if bearerToken != "" {
-		reqMeta.Header.Set("Authorization", "Bearer "+bearerToken)
-	}
-	respMeta, err := http.DefaultClient.Do(reqMeta)
-	if err != nil {
-		return fmt.Errorf("failed to fetch metadata: %w", err)
-	}
-	if respMeta.StatusCode != http.StatusOK {
-		respMeta.Body.Close()
-		return fmt.Errorf("metadata request failed: HTTP %d", respMeta.StatusCode)
+	fetchMeta := func() (server.FileMeta, error) {
+		var meta server.FileMeta
+		metaURL := backend + "/api/meta" + authQuery
+		reqMeta, err := http.NewRequest(http.MethodGet, metaURL, nil)
+		if err != nil {
+			return meta, fmt.Errorf("failed to create metadata request: %w", err)
+		}
+		if token != "" {
+			reqMeta.Header.Set("X-Beam-Token", token)
+		}
+		if bearerToken != "" {
+			reqMeta.Header.Set("Authorization", "Bearer "+bearerToken)
+		}
+		respMeta, err := http.DefaultClient.Do(reqMeta)
+		if err != nil {
+			return meta, fmt.Errorf("failed to fetch metadata: %w", err)
+		}
+		defer respMeta.Body.Close()
+		if respMeta.StatusCode != http.StatusOK {
+			return meta, fmt.Errorf("metadata request failed: HTTP %d", respMeta.StatusCode)
+		}
+		err = json.NewDecoder(respMeta.Body).Decode(&meta)
+		io.Copy(io.Discard, respMeta.Body)
+		if err != nil {
+			return meta, fmt.Errorf("failed to parse metadata: %w", err)
+		}
+		return meta, nil
 	}
 
-	var meta server.FileMeta
-	err = json.NewDecoder(respMeta.Body).Decode(&meta)
-	io.Copy(io.Discard, respMeta.Body)
-	respMeta.Body.Close()
+	fmt.Printf("  %s\n", dimStr("Fetching metadata..."))
+	meta, err := fetchMeta()
 	if err != nil {
-		return fmt.Errorf("failed to parse metadata: %w", err)
+		return err
 	}
 
 	ui.PrintFileMeta(meta.Name, meta.Size)
@@ -1593,9 +1641,15 @@ func downloadFile(code string, keyOverride ...string) error {
 	}
 
 	var r io.Reader = respDL.Body
+	var dec *relay.DecryptingReader
 	if len(keyBytes) == 32 {
 		var errDec error
-		r, errDec = relay.NewDecryptingReader(respDL.Body, keyBytes)
+		if meta.Frames == relay.FrameFormatBound {
+			dec, errDec = relay.NewBoundDecryptingReader(respDL.Body, keyBytes, 0)
+		} else {
+			dec, errDec = relay.NewDecryptingReader(respDL.Body, keyBytes)
+		}
+		r = dec
 		if errDec != nil {
 			return fmt.Errorf("failed to initialize decryptor: %w", errDec)
 		}
@@ -1612,10 +1666,12 @@ func downloadFile(code string, keyOverride ...string) error {
 
 	start := time.Now()
 	totalWritten := int64(0)
+	hasher := sha256.New()
 	buf := make([]byte, 64*1024)
 	for {
 		n, errRead := r.Read(buf)
 		if n > 0 {
+			hasher.Write(buf[:n])
 			nWrite, errWrite := outFile.Write(buf[:n])
 			if errWrite != nil {
 				return fmt.Errorf("write error: %w", errWrite)
@@ -1637,8 +1693,40 @@ func downloadFile(code string, keyOverride ...string) error {
 		}
 	}
 
+	// The relay's closing frame carries the sender's digest; the LAN server
+	// reports it in /api/meta once its background hash is done.
+	var expected string
+	if dec != nil && dec.Digest() != nil {
+		expected = hex.EncodeToString(dec.Digest())
+	} else if dec == nil {
+		expected = meta.SHA256
+		if expected == "" {
+			if again, errMeta := fetchMeta(); errMeta == nil {
+				expected = again.SHA256
+			}
+		}
+	}
+	got := hex.EncodeToString(hasher.Sum(nil))
+	if expected != "" && !strings.EqualFold(expected, got) {
+		return fmt.Errorf("SHA-256 mismatch: %s differs from the sender's file (got %s, sender has %s)", outName, got, expected)
+	}
+
 	fmt.Printf("\n\n  ✅ Saved to %s\n", outName)
+	if expected != "" {
+		fmt.Printf("  %s\n", greenStr("SHA-256 matches the sender's file"))
+	} else {
+		fmt.Printf("  %s\n", dimStr("SHA-256 not checked (the sender did not send one)"))
+	}
 	return nil
+}
+
+// relayFrameFormat is the encrypted frame format the relay client sends,
+// advertised to receivers in the session metadata.
+func relayFrameFormat(c *relay.Client) int {
+	if c.Digest != nil && len(c.Key) == 32 {
+		return relay.FrameFormatBound
+	}
+	return 1
 }
 
 // uploadFileChunked sends the file from offset to the relay in numbered

@@ -71,10 +71,17 @@ type relayHarness struct {
 	ts       *httptest.Server
 	client   *Client
 	received chan []byte
+	digest   []byte // closing-frame digest (bound frames only), set before received
 }
 
 func newRelayHarness(t *testing.T, wrap func(next http.Handler) http.Handler, key []byte) *relayHarness {
 	t.Helper()
+	return newRelayHarnessFrames(t, wrap, key, false)
+}
+
+func newRelayHarnessFrames(t *testing.T, wrap func(next http.Handler) http.Handler, key []byte, bound bool) *relayHarness {
+	t.Helper()
+	hr := &relayHarness{}
 	srv := NewServer()
 	var h http.Handler = srv
 	if wrap != nil {
@@ -109,21 +116,34 @@ func newRelayHarness(t *testing.T, wrap func(next http.Handler) http.Handler, ke
 		}
 		defer resp.Body.Close()
 		var r io.Reader = resp.Body
+		var dr *DecryptingReader
 		if key != nil {
-			dr, err := NewDecryptingReader(resp.Body, key)
+			if bound {
+				dr, err = NewBoundDecryptingReader(resp.Body, key, 0)
+			} else {
+				dr, err = NewDecryptingReader(resp.Body, key)
+			}
 			if err != nil {
 				received <- nil
 				return
 			}
 			r = dr
 		}
-		b, _ := io.ReadAll(r)
+		b, errRead := io.ReadAll(r)
+		if errRead != nil {
+			received <- nil
+			return
+		}
+		if dr != nil {
+			hr.digest = dr.Digest()
+		}
 		received <- b
 	}()
 	cmd, err := client.Poll(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "download", cmd.Action)
-	return &relayHarness{ts: ts, client: client, received: received}
+	hr.ts, hr.client, hr.received = ts, client, received
+	return hr
 }
 
 func (h *relayHarness) wait(t *testing.T) []byte {
@@ -164,6 +184,32 @@ func TestUploadChunked_DeliversExactBytes(t *testing.T) {
 			assert.Equal(t, 0, stats.Resends)
 		})
 	}
+}
+
+// With position-bound frames the receiver gets the bytes and the sender's
+// digest from the closing frame, also when a chunk had to be sent again.
+func TestUploadChunked_BoundFramesCarryDigest(t *testing.T) {
+	var n atomic.Int32
+	failSecond := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if n.Add(1) == 2 {
+				io.Copy(io.Discard, r.Body)
+				http.Error(w, "edge hiccup", http.StatusBadGateway)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	h := newRelayHarnessFrames(t, failSecond, randomBytes(32), true)
+	data := randomBytes(6*ChunkMinBytes + 5)
+	sum := sha256.Sum256(data)
+	h.client.Digest = func() ([]byte, error) { return sum[:], nil }
+	_, err := h.client.UploadChunkedAtOffset(context.Background(), bytes.NewReader(data), 0, nil)
+	require.NoError(t, err)
+	got := h.wait(t)
+	require.NotNil(t, got)
+	assert.Equal(t, sum, sha256.Sum256(got))
+	assert.Equal(t, sum[:], h.digest)
 }
 
 // With a fixed cost per request (like the hosting edge adds), the window

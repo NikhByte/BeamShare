@@ -164,13 +164,9 @@ func (c *Client) UploadChunkedAtOffset(ctx context.Context, reader io.Reader, of
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var src io.Reader = reader
-	if len(c.Key) > 0 {
-		enc, err := NewEncryptingReader(reader, c.Key)
-		if err != nil {
-			return stats, err
-		}
-		src = enc
+	src, err := c.encryptFrom(reader, offset)
+	if err != nil {
+		return stats, err
 	}
 	br := bufio.NewReaderSize(src, 64*1024)
 

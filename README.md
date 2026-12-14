@@ -114,6 +114,16 @@ direct WebRTC first, and file bytes go through the relay only when both fail.
 | LAN HTTP (`http://192.168.x.x:port`) | **No.** Plain HTTP; anyone on the same network who can see the traffic can read the file. The session token in the link limits who can request it. |
 | Via the relay | Yes, AES-256-GCM end to end. The key is in the link's `#k=` fragment, so the relay never sees it. |
 
+## Checking the received file
+
+`beam send` hashes the file (SHA-256) while it sends and passes the digest to the receiver on every path:
+
+- **Relay:** each encrypted frame is tied to its position in the file, and the stream ends with an encrypted frame holding the digest. A frame that is altered, moved, repeated or dropped, or a stream cut short, fails to decrypt.
+- **LAN HTTP:** the digest is in `/api/meta` once hashing is done.
+- **Direct WebRTC:** the digest is sent just before the end of the file.
+
+The receiver page hashes what it saves and shows "SHA-256 matches the sender's file" when the two agree. A mismatch is reported as an error, and the file is not handed over. It shows "SHA-256 not checked" when it cannot compare: a file from the browser sender or from live stdin, a plain-HTTP page that hands the download to the browser, or a resumed download saved where the page cannot read it back. `beam receive` checks the same way.
+
 ## What has been tested
 
 All automated tests (Go, jsdom and Playwright on Chromium, with Firefox and WebKit in CI) run on one machine over loopback. The two-device results on real networks are recorded in the table in [`STATUS.md`](STATUS.md). The performance figures below were measured on loopback and say nothing about real network speed.
@@ -125,6 +135,7 @@ Only security controls verified in the codebase are listed below:
 - **Ephemeral Session Token Authentication**: `beam` generates a 256-bit random session token (`crypto/rand`) at startup and requires it via `X-Beam-Token` header, `Authorization: Bearer <token>`, or `?token=` query parameter on `/api/*` endpoints. Unauthenticated requests return `401 Unauthorized`. (`internal/server/server.go`, `cmd/beam/main.go`)
 - **Strict CORS & Private Network Access (PNA) Isolation**: `internal/server/server.go` restricts `Access-Control-Allow-Origin` to exact local/LAN origins and handles PNA preflight headers.
 - **Transport-scoped AES-256-GCM Encryption**: Browser-sender WebRTC and relay HTTP payloads use 32-byte AES-GCM framing. CLI direct WebRTC and local HTTP fallback are currently plaintext; the share key is passed in the URL hash fragment (`#k=...`), which browsers do not send to servers. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
+- **Position-bound frames and end-to-end SHA-256**: relay frames from `beam send` carry their plaintext offset as AES-GCM additional data, and a closing frame carries the file's SHA-256, so reordering, replay and truncation are detected. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
 - **Bounded Frame Allocation**: `DecryptingReader` enforces a 128KB maximum frame size limit before allocating buffers to prevent OOM crashes from malformed frame headers. (`internal/relay/crypto.go`)
 - **Filename & Path Sanitization**: Untrusted upload filenames are stripped using `filepath.Base` and cleaned before writing to disk. (`internal/server/sanitize.go`)
 - **Offline Client-Side QR Generation**: QR codes are rendered locally in SVG/Canvas (`internal/assets/web/app.js`) with no third-party API calls.

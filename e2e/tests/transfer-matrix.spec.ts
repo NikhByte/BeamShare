@@ -104,6 +104,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // Assert DOM lifecycle states
       // WebRTC mode starts at loading/webrtc -> downloading -> done
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
       await expect(page.locator('#done-title')).toHaveText(/Transfer complete|File Shared/i);
       await page.screenshot({ path: testInfo.outputPath('webrtc_transfer_done.png') });
 
@@ -174,6 +175,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
 
       // State transition: downloading -> done
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
       await expect(page.locator('#done-title')).toHaveText(/Transfer complete|File Shared/i);
 
       await page.screenshot({ path: testInfo.outputPath('transfer-matrix-done.png') });
@@ -322,6 +324,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
 
       // State transition to downloading -> done via relay stream
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
       await expect(page.locator('#done-title')).toHaveText(/Transfer complete|File Shared/i);
 
       const download = await downloadPromise;
@@ -386,6 +389,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
       await page.click('#btn-download');
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
 
       expect(rangeHeaders.length).toBe(2);
       expect(rangeHeaders[0]).toBeUndefined();
@@ -447,6 +451,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
       await page.click('#btn-download');
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
 
       const download = await downloadPromise;
       const downloadPath = await download.path();
@@ -481,6 +486,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
       await page.click('#btn-download');
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
       expect(requests).toBe(2);
 
       const download = await downloadPromise;
@@ -524,6 +530,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
       await page.click('#btn-download');
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
 
       expect(rangeHeaders.length).toBe(2);
       expect(rangeHeaders[0]).toBeUndefined();
@@ -639,6 +646,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await page.click('#btn-download');
 
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
       await expect(page.locator('#state-error')).toBeHidden();
       await expect(page.locator('#done-title')).toHaveText(/Transfer complete/i);
       await expect(page.locator('#done-meta')).toContainText('LAN HTTP (OPFS)');
@@ -695,6 +703,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await page.click('#btn-download');
 
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
       await expect(page.locator('#state-error')).toBeHidden();
       await expect(page.locator('#done-title')).toHaveText(/Transfer complete/i);
       await expect(page.locator('#done-meta')).toContainText('LAN HTTP (SW Pipe)');
@@ -712,6 +721,92 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
 
       expect(await page.evaluate(() => localStorage.getItem('beam_resume'))).toBeNull();
       expect(errors).toEqual([]);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
+  test('A relay stream altered in transit is refused and nothing is saved', async ({ page }) => {
+    let relayInstance: RelayServerInstance | null = null;
+    let beamInstance: BeamSenderInstance | null = null;
+    let downloads = 0;
+    try {
+      relayInstance = await startRelayServer();
+      beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
+      const parsed = await beamInstance.parsedPromise;
+      const relayURL = new URL(parsed.relayDisplayURL!);
+      relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+
+      await page.route('**/api/download**', async route => {
+        const response = await route.fetch();
+        const body = Buffer.from(await response.body());
+        body[100] ^= 0x01; // one bit inside the first encrypted frame
+        await route.fulfill({ status: 200, headers: { 'content-type': 'application/octet-stream' }, body });
+      });
+      page.on('download', () => { downloads++; });
+
+      await page.goto(relayURL.toString());
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
+      await expect(page.locator('#error-msg')).toContainText(/Download failed/i);
+      expect(downloads).toBe(0);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+      if (relayInstance) await relayInstance.stop();
+    }
+  });
+
+  test('A relay stream missing its closing frame is refused', async ({ page }) => {
+    let relayInstance: RelayServerInstance | null = null;
+    let beamInstance: BeamSenderInstance | null = null;
+    let downloads = 0;
+    try {
+      relayInstance = await startRelayServer();
+      beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
+      const parsed = await beamInstance.parsedPromise;
+      const relayURL = new URL(parsed.relayDisplayURL!);
+      relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+
+      await page.route('**/api/download**', async route => {
+        const response = await route.fetch();
+        const body = Buffer.from(await response.body());
+        // The closing frame is 4 + 12 + 32 + 16 = 64 bytes: every data byte
+        // arrives, only the proof that the stream is complete is missing.
+        await route.fulfill({ status: 200, headers: { 'content-type': 'application/octet-stream' }, body: body.subarray(0, body.length - 64) });
+      });
+      page.on('download', () => { downloads++; });
+
+      await page.goto(relayURL.toString());
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
+      await expect(page.locator('#error-msg')).toContainText(/closing frame/i);
+      expect(downloads).toBe(0);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+      if (relayInstance) await relayInstance.stop();
+    }
+  });
+
+  test('A LAN download whose SHA-256 differs from the sender\'s is reported as damaged', async ({ page }) => {
+    let beamInstance: BeamSenderInstance | null = null;
+    try {
+      beamInstance = startBeamSender({ filePath: testFilePath });
+      const parsed = await beamInstance.parsedPromise;
+
+      await page.route('**/api/meta**', async route => {
+        const response = await route.fetch();
+        const meta = await response.json();
+        meta.sha256 = '0'.repeat(64);
+        await route.fulfill({ response, json: meta });
+      });
+
+      await page.goto(parsed.localURL);
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
+      await expect(page.locator('#error-msg')).toContainText(/arrived damaged/i);
     } finally {
       if (beamInstance) await beamInstance.stop();
     }

@@ -73,6 +73,23 @@ type Client struct {
 	// a sender keep in flight (0 when it does not number chunks).
 	DataChunks   bool
 	DataPipeline int
+
+	// Digest, when set, switches uploads to position-bound frames (format 2)
+	// and supplies the whole-file SHA-256 for the closing frame. The sender
+	// must also put "frames": FrameFormatBound in the session metadata.
+	Digest func() ([]byte, error)
+}
+
+// encryptFrom wraps reader in the frame format this client sends. offset is
+// the plaintext offset of reader's first byte.
+func (c *Client) encryptFrom(reader io.Reader, offset int64) (io.Reader, error) {
+	if len(c.Key) == 0 {
+		return reader, nil
+	}
+	if c.Digest != nil {
+		return NewBoundEncryptingReader(reader, c.Key, offset, c.Digest)
+	}
+	return NewEncryptingReader(reader, c.Key)
 }
 
 func NewClient(url string) *Client {
@@ -292,13 +309,9 @@ func (c *Client) UploadReaderAtOffset(ctx context.Context, reader io.Reader, off
 		ctx = context.Background()
 	}
 
-	var r io.Reader = reader
-	var err error
-	if len(c.Key) > 0 {
-		r, err = NewEncryptingReader(reader, c.Key)
-		if err != nil {
-			return err
-		}
+	r, err := c.encryptFrom(reader, offset)
+	if err != nil {
+		return err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/relay/data?session=%s&offset=%d", c.BaseURL, c.SessionID, offset), r)

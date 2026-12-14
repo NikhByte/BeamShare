@@ -45,6 +45,10 @@ type Server struct {
 	mu             sync.RWMutex
 	downloads      int
 
+	// SHA-256 of the file at digestPath, set once the sender has hashed it.
+	digestPath string
+	digestHex  string
+
 	// Phase 5: Live Pipe
 	isLivePipe   bool
 	liveBuf      *RingBuffer
@@ -62,6 +66,21 @@ type FileMeta struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
 	MIME string `json:"mime"`
+	// SHA256 is the hex SHA-256 of the whole file. It is empty until the
+	// sender has finished hashing, so a receiver asks again at the end.
+	SHA256 string `json:"sha256,omitempty"`
+	// Frames is the encrypted frame format of a relay session (set by the
+	// relay sender; the LAN server never sets it).
+	Frames int `json:"frames,omitempty"`
+}
+
+// SetSHA256 records the hex SHA-256 of the file at filePath. It is reported
+// by /api/meta only while that file is the one being served.
+func (s *Server) SetSHA256(filePath, hexDigest string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.digestPath = filePath
+	s.digestHex = hexDigest
 }
 
 func generateSessionToken() (string, error) {
@@ -562,12 +581,20 @@ func (s *Server) fileSnapshot() fileSnapshot {
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	snap := s.fileSnapshot()
+	s.mu.RLock()
+	var digest string
+	if s.digestPath != "" && s.digestPath == snap.filePath {
+		digest = s.digestHex
+	}
+	s.mu.RUnlock()
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(FileMeta{
-		Name: snap.fileName,
-		Size: snap.fileSize,
-		MIME: guessMIME(snap.fileName),
+		Name:   snap.fileName,
+		Size:   snap.fileSize,
+		MIME:   guessMIME(snap.fileName),
+		SHA256: digest,
 	})
 }
 

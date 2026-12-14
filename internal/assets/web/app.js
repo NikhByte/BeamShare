@@ -1681,18 +1681,164 @@ class SequentialChunkQueue {
 // ── AES-GCM frame parser ───────────────────────────────────────────────────────
 // Both HTTP and WebRTC encrypted transfers use the same length-prefixed frame
 // format: [4-byte big-endian payload length][12-byte nonce][ciphertext+tag].
+// ── SHA-256 (incremental) ────────────────────────────────────────────────────
+// WebCrypto can only hash a whole buffer at once; a download is hashed as it
+// is written, so this keeps a running state instead.
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+class Sha256 {
+  constructor() {
+    this.h = new Uint32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    this.w = new Uint32Array(64);
+    this.block = new Uint8Array(64);
+    this.blockLen = 0;
+    this.length = 0; // bytes hashed so far
+    this.finished = false;
+  }
+
+  _compress(buf, off) {
+    const w = this.w;
+    const h = this.h;
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 4;
+      w[i] = (buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const a = w[i - 15];
+      const b = w[i - 2];
+      const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
+      const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (k + S1 + ch + SHA256_K[i] + w[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      k = g; g = f; f = e; e = (d + t1) | 0;
+      d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h[0] = (h[0] + a) | 0; h[1] = (h[1] + b) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0;
+    h[4] = (h[4] + e) | 0; h[5] = (h[5] + f) | 0; h[6] = (h[6] + g) | 0; h[7] = (h[7] + k) | 0;
+  }
+
+  update(data) {
+    if (this.finished) throw new Error('Sha256: update after digest');
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data.buffer ? data.buffer : data, data.byteOffset || 0, data.byteLength);
+    let i = 0;
+    this.length += bytes.length;
+    if (this.blockLen > 0) {
+      const take = Math.min(64 - this.blockLen, bytes.length);
+      this.block.set(bytes.subarray(0, take), this.blockLen);
+      this.blockLen += take;
+      i = take;
+      if (this.blockLen < 64) return this;
+      this._compress(this.block, 0);
+      this.blockLen = 0;
+    }
+    for (; i + 64 <= bytes.length; i += 64) this._compress(bytes, i);
+    if (i < bytes.length) {
+      this.block.set(bytes.subarray(i), 0);
+      this.blockLen = bytes.length - i;
+    }
+    return this;
+  }
+
+  digest() {
+    if (!this.finished) {
+      this.finished = true;
+      const bitsHi = Math.floor(this.length / 0x20000000);
+      const bitsLo = (this.length * 8) >>> 0;
+      this.block[this.blockLen++] = 0x80;
+      if (this.blockLen > 56) {
+        this.block.fill(0, this.blockLen);
+        this._compress(this.block, 0);
+        this.blockLen = 0;
+      }
+      this.block.fill(0, this.blockLen);
+      const dv = new DataView(this.block.buffer);
+      dv.setUint32(56, bitsHi, false);
+      dv.setUint32(60, bitsLo, false);
+      this._compress(this.block, 0);
+      const out = new Uint8Array(32);
+      const odv = new DataView(out.buffer);
+      for (let j = 0; j < 8; j++) odv.setUint32(j * 4, this.h[j], false);
+      this.result = out;
+    }
+    return this.result;
+  }
+
+  hexDigest() {
+    return bytesToHex(this.digest());
+  }
+}
+
+function bytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+// Hashes a Blob or File (a finished OPFS file, say) in slices.
+async function sha256OfBlob(blob, sliceBytes = 4 * 1024 * 1024) {
+  const hasher = new Sha256();
+  for (let off = 0; off < blob.size; off += sliceBytes) {
+    const buf = await blob.slice(off, off + sliceBytes).arrayBuffer();
+    hasher.update(new Uint8Array(buf));
+  }
+  return hasher.hexDigest();
+}
+
+// Additional data of a position-bound frame (frame format 2, see the relay's
+// crypto.go): a label and the 8-byte big-endian plaintext offset.
+const FRAME_FORMAT_BOUND = 2;
+const FRAME_AAD_DATA = 'beam-v2';
+const FRAME_AAD_END = 'beam-v2-end';
+
+function frameAAD(label, offset) {
+  const out = new Uint8Array(label.length + 8);
+  for (let i = 0; i < label.length; i++) out[i] = label.charCodeAt(i);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(label.length, Math.floor(offset / 0x100000000), false);
+  dv.setUint32(label.length + 4, offset >>> 0, false);
+  return out;
+}
+
 class AESGCMFrameParser {
   constructor(keyOrOptions, onChunk, onError) {
     if (keyOrOptions && typeof keyOrOptions === 'object' && !('algorithm' in keyOrOptions)) {
       this.key = keyOrOptions.key || null;
       this.onChunk = keyOrOptions.onChunk || null;
       this.onError = keyOrOptions.onError || null;
+      // Position-bound frames: each frame is tied to its plaintext offset and
+      // the stream ends with a frame holding the file's SHA-256.
+      this.bound = !!keyOrOptions.bound;
+      this.position = keyOrOptions.offset || 0;
     } else {
       this.key = keyOrOptions || null;
       this.onChunk = onChunk || null;
       this.onError = onError || null;
     }
 
+    if (this.bound === undefined) {
+      this.bound = false;
+      this.position = 0;
+    }
+    this.digest = null; // the sender's SHA-256, from the closing frame
     this.buffer = new Uint8Array(0);
     this.isProcessing = false;
     this.hasError = false;
@@ -1740,6 +1886,9 @@ class AESGCMFrameParser {
     if (this.buffer.length > 0) {
       throw this._fail(new Error('Incomplete encrypted frame remaining at EOF'));
     }
+    if (this.key && this.bound && !this.digest) {
+      throw this._fail(new Error('The encrypted stream ended before its closing frame'));
+    }
   }
 
   _startProcessing() {
@@ -1773,21 +1922,41 @@ class AESGCMFrameParser {
       const frame = this.buffer.subarray(4, 4 + frameLen);
       this.buffer = this.buffer.slice(4 + frameLen);
 
+      if (this.bound && this.digest) {
+        throw this._fail(new Error('Encrypted data after the closing frame'));
+      }
+
       const nonce = new Uint8Array(frame.subarray(0, 12));
       const ciphertext = new Uint8Array(frame.subarray(12));
 
       let decryptedBuffer;
       try {
-        decryptedBuffer = await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: nonce },
-          this.key,
-          ciphertext
-        );
+        const params = { name: "AES-GCM", iv: nonce };
+        if (this.bound) params.additionalData = frameAAD(FRAME_AAD_DATA, this.position);
+        decryptedBuffer = await crypto.subtle.decrypt(params, this.key, ciphertext);
       } catch (err) {
-        throw this._fail(err);
+        if (!this.bound) throw this._fail(err);
+        // Not a data frame at this position: it may be the closing frame.
+        let sum = null;
+        try {
+          sum = new Uint8Array(await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: nonce, additionalData: frameAAD(FRAME_AAD_END, this.position) },
+            this.key,
+            ciphertext
+          ));
+        } catch (_) {
+          sum = null;
+        }
+        if (!sum || sum.length !== 32) throw this._fail(err);
+        this.digest = sum;
+        continue;
       }
 
       const plaintext = new Uint8Array(decryptedBuffer);
+      if (this.bound) {
+        if (plaintext.length === 0) throw this._fail(new Error('Empty encrypted frame'));
+        this.position += plaintext.length;
+      }
       if (this.onChunk) {
         try {
           await this.onChunk(plaintext);
@@ -2781,7 +2950,7 @@ function startNativeLANDownload() {
   a.click();
   setTimeout(() => { if (a.parentNode) a.parentNode.removeChild(a); }, 5000);
   setMode('http', 'LAN');
-  showDone(currentFile.name, currentFile.size, 'LAN HTTP (browser download)');
+  showDone(currentFile.name, currentFile.size, 'LAN HTTP (browser download)', 'unchecked');
   const doneTitle = document.getElementById('done-title');
   if (doneTitle) doneTitle.textContent = 'Download started';
   const doneMeta = document.getElementById('done-meta');
@@ -2830,6 +2999,91 @@ async function openOPFSTarget(fileSize) {
   diskWritableStream = await createOPFSWriter(diskFileHandle, 0);
   useOPFS = true;
   useIndexedDB = false;
+}
+
+// ── End-to-end SHA-256 check ────────────────────────────────────────────────
+class IntegrityError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'IntegrityError';
+  }
+}
+
+// Compares the sender's digest with the received file's. Returns 'match', or
+// 'unchecked' when either side is unknown (an older sender, or a resumed
+// download written where it cannot be read back). A mismatch throws.
+function compareDigests(expectedHex, actualHex) {
+  if (!expectedHex || !actualHex) return 'unchecked';
+  if (String(expectedHex).toLowerCase() === String(actualHex).toLowerCase()) return 'match';
+  throw new IntegrityError('The file arrived damaged: its SHA-256 does not match the sender\'s file. Delete it and send it again.');
+}
+
+// The LAN server reports the digest in /api/meta once its background hash is
+// done, so ask again if the first answer had none.
+async function fetchSenderDigest() {
+  if (currentFile && currentFile.sha256) return currentFile.sha256;
+  try {
+    const res = await authFetch(apiPath('/api/meta'), { cache: 'no-store' });
+    if (!res.ok) return null;
+    const meta = await res.json();
+    return (meta && typeof meta.sha256 === 'string' && meta.sha256) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// The received file's digest: the running hash when the download started at
+// byte 0, or a re-read of the finished OPFS file after a resume.
+async function receivedFileDigest(hasher) {
+  if (hasher) return hasher.hexDigest();
+  if (useOPFS && diskFileHandle && typeof diskFileHandle.getFile === 'function') {
+    try {
+      return await sha256OfBlob(await diskFileHandle.getFile());
+    } catch (err) {
+      console.warn('Could not re-read the finished file to check it:', err);
+    }
+  }
+  return null;
+}
+
+// Closes the download target, checks the file against the sender's SHA-256
+// and only then hands it to the user. A file streamed through the Service
+// Worker is already on its way to the Downloads folder: on a mismatch that
+// download is aborted instead of completed.
+async function finishReceivedFile({ swPipePort, hasher, senderDigest }) {
+  if (diskWritableStream) {
+    await diskWritableStream.close();
+    const integrity = compareDigests(senderDigest, await receivedFileDigest(hasher));
+    if (useOPFS) {
+      const file = await diskFileHandle.getFile();
+      triggerSave(file, currentFile.name);
+      scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size);
+    }
+    return integrity;
+  }
+  if (swPipePort) {
+    let integrity;
+    try {
+      integrity = compareDigests(senderDigest, await receivedFileDigest(hasher));
+    } catch (err) {
+      swPipePort.postMessage({ type: 'ABORT', reason: err.message });
+      activeSWPipePort = null;
+      throw err;
+    }
+    swPipePort.postMessage('EOF');
+    activeSWPipePort = null;
+    return integrity;
+  }
+  let finalBlob;
+  if (useIndexedDB) {
+    finalBlob = await getAllChunksIDB(currentFile.mime);
+    await clearIDB();
+  } else {
+    finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
+  }
+  const integrity = compareDigests(senderDigest, await receivedFileDigest(hasher));
+  triggerSave(finalBlob, currentFile.name);
+  return integrity;
 }
 
 async function startHTTPDownload() {
@@ -2933,7 +3187,12 @@ async function startHTTPDownload() {
       baseHeaders['Authorization'] = 'Bearer ' + token;
     }
     let received = initialOffset;
+    // Hash what is written, in order, so the file can be checked at the end.
+    const hasher = initialOffset === 0 ? new Sha256() : null;
+    const boundFrames = !!decryptionKey && currentFile && currentFile.frames === FRAME_FORMAT_BOUND;
+    let senderDigest = null;
     const writePlain = async (value) => {
+      if (hasher) hasher.update(value);
       if (diskWritableStream) {
         await diskWritableStream.write(value);
       } else if (swPipePort) {
@@ -2966,7 +3225,9 @@ async function startHTTPDownload() {
 
         const reader = res.body.getReader();
         // Each response starts a fresh run of encrypted frames.
-        const frameParser = decryptionKey ? new AESGCMFrameParser(decryptionKey, writePlain) : null;
+        const frameParser = decryptionKey
+          ? new AESGCMFrameParser({ key: decryptionKey, onChunk: writePlain, bound: boundFrames, offset: received })
+          : null;
         let lastDataAt = Date.now();
         if (controller) {
           stallTimer = setInterval(() => {
@@ -3005,6 +3266,7 @@ async function startHTTPDownload() {
         }
         if (frameParser) {
           await frameParser.finish();
+          if (frameParser.digest) senderDigest = bytesToHex(frameParser.digest);
         }
         break;
       } catch (err) {
@@ -3020,29 +3282,11 @@ async function startHTTPDownload() {
       }
     }
 
-    if (diskWritableStream) {
-      await diskWritableStream.close();
-      if (useOPFS) {
-        const file = await diskFileHandle.getFile();
-        triggerSave(file, currentFile.name);
-        scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size);
-      }
-    } else if (swPipePort) {
-      swPipePort.postMessage('EOF');
-      activeSWPipePort = null;
-    } else {
-      let finalBlob;
-      if (useIndexedDB) {
-        finalBlob = await getAllChunksIDB(currentFile.mime);
-        await clearIDB();
-      } else {
-        finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
-      }
-      triggerSave(finalBlob, currentFile.name);
-    }
+    if (!decryptionKey) senderDigest = await fetchSenderDigest();
+    const integrity = await finishReceivedFile({ swPipePort, hasher, senderDigest });
 
     let modeDesc = httpModeDesc(diskWritableStream ? (useOPFS ? 'OPFS' : 'Direct Disk') : (swPipePort ? 'SW Pipe' : (useIndexedDB ? 'IndexedDB' : 'RAM Blob')));
-    showDone(currentFile.name, currentFile.size, modeDesc);
+    showDone(currentFile.name, currentFile.size, modeDesc, integrity);
 
   } catch (err) {
     console.error("HTTP Download failed error:", err);
@@ -3407,6 +3651,8 @@ async function startWebRTC() {
     if (totalBytes > 0) updateDLStats(initialOffset, totalBytes);
 
 
+    const webrtcHasher = initialOffset === 0 ? new Sha256() : null;
+    let webrtcIntegrity;
     await new Promise((resolve, reject) => {
       dc.binaryType = 'arraybuffer';
       let offsetSent = false;
@@ -3448,6 +3694,7 @@ async function startWebRTC() {
           reject(err);
         },
         writeHandler: async (chunk) => {
+          if (webrtcHasher) webrtcHasher.update(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
           if (diskWritableStream) {
             await diskWritableStream.write(chunk);
           } else if (swPipePort) {
@@ -3470,6 +3717,8 @@ async function startWebRTC() {
       const frameParser = decryptionKey ? new AESGCMFrameParser(decryptionKey, (decValue) => {
         chunkQueue.enqueue(decValue);
       }) : null;
+      // The sender sends "SHA256:<hex>" of the whole file just before "EOF".
+      let senderDigest = null;
 
       dc.onmessage = (e) => {
         msgChain = msgChain.then(async () => {
@@ -3477,6 +3726,11 @@ async function startWebRTC() {
             return;
           }
           if (typeof e.data === 'string') {
+            if (e.data.startsWith('SHA256:')) {
+              const hex = e.data.slice(7).trim();
+              if (/^[0-9a-fA-F]{64}$/.test(hex)) senderDigest = hex;
+              return;
+            }
             if (e.data === "EOF") {
               if (frameParser) await frameParser.finish();
               chunkQueue.enqueueEOF();
@@ -3486,26 +3740,7 @@ async function startWebRTC() {
                 // Handled in chunkQueue onError callback
                 return;
               }
-              if (diskWritableStream) {
-                await diskWritableStream.close();
-                if (useOPFS) {
-                  const file = await diskFileHandle.getFile();
-                  triggerSave(file, currentFile.name);
-                  scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size);
-                }
-              } else if (swPipePort) {
-                swPipePort.postMessage("EOF");
-                activeSWPipePort = null;
-              } else {
-                let finalBlob;
-                if (useIndexedDB) {
-                  finalBlob = await getAllChunksIDB(currentFile.mime);
-                  await clearIDB();
-                } else {
-                  finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
-                }
-                triggerSave(finalBlob, currentFile.name);
-              }
+              webrtcIntegrity = await finishReceivedFile({ swPipePort, hasher: webrtcHasher, senderDigest });
               resolve();
             }
             return;
@@ -3535,7 +3770,7 @@ async function startWebRTC() {
     });
 
     let modeDesc = diskWritableStream ? (useOPFS ? 'Direct WebRTC (OPFS)' : 'Direct WebRTC (Direct Disk)') : (swPipePort ? 'Direct WebRTC (SW Pipe)' : (useIndexedDB ? 'Direct WebRTC (IndexedDB)' : 'Direct WebRTC (RAM Blob)'));
-    showDone(currentFile.name, currentFile.size, modeDesc);
+    showDone(currentFile.name, currentFile.size, modeDesc, webrtcIntegrity);
     pc.close();
   }
 }
@@ -3777,7 +4012,9 @@ function appendTerminalText(text) {
   receivedBytes += text.length;
 }
 
-function showDone(name, size, mode) {
+// integrity is 'match' (the SHA-256 of the saved file equals the sender's),
+// 'unchecked', or undefined where a check does not apply (uploads, live logs).
+function showDone(name, size, mode, integrity) {
   clearSavedResumeState();
   const doneSub = document.getElementById('done-sub');
   if (doneSub) doneSub.textContent = `${name} · ${formatBytes(size)}`;
@@ -3786,6 +4023,15 @@ function showDone(name, size, mode) {
   const doneMeta = document.getElementById('done-meta');
   if (doneMeta) {
     doneMeta.innerHTML = `<span>${mode}</span><span>${elapsed}s · avg ${speed}</span>`;
+    if (integrity === 'match' || integrity === 'unchecked') {
+      const check = document.createElement('span');
+      check.id = 'done-integrity';
+      check.dataset.integrity = integrity;
+      check.textContent = integrity === 'match'
+        ? 'SHA-256 matches the sender\'s file'
+        : 'SHA-256 not checked';
+      doneMeta.appendChild(check);
+    }
   }
 
   const doneTitle = document.getElementById('done-title');
@@ -5110,6 +5356,13 @@ if (typeof module !== 'undefined' && module.exports) {
     generateClientQRCodeDataURL,
     SequentialChunkQueue,
     AESGCMFrameParser,
+    Sha256,
+    sha256OfBlob,
+    bytesToHex,
+    frameAAD,
+    FRAME_FORMAT_BOUND,
+    compareDigests,
+    IntegrityError,
     decompressOffer,
     setState,
     renderFileCard,
