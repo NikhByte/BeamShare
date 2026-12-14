@@ -2,15 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/beamshare/beam/internal/relay"
 )
 
 func TestParseGlobalArgsNoRelay(t *testing.T) {
@@ -136,4 +140,83 @@ func captureStdout(t *testing.T, fn func()) string {
 	w.Close()
 	os.Stdout = old
 	return <-done
+}
+
+// swappableHandler lets a test replace the relay behind a fixed URL, the way
+// a relay restart loses every session while its address stays the same.
+type swappableHandler struct {
+	mu sync.Mutex
+	h  http.Handler
+}
+
+func (s *swappableHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	h := s.h
+	s.mu.Unlock()
+	h.ServeHTTP(w, r)
+}
+
+func (s *swappableHandler) set(h http.Handler) {
+	s.mu.Lock()
+	s.h = h
+	s.mu.Unlock()
+}
+
+func TestReregisterRelay_AfterRelayRestart(t *testing.T) {
+	first := relay.NewServer()
+	defer first.Stop()
+	sw := &swappableHandler{h: first}
+	ts := httptest.NewServer(sw)
+	defer ts.Close()
+
+	client := relay.NewClient(ts.URL)
+	oldID, err := client.Register(context.Background())
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// The relay restarts: the old session is gone.
+	restarted := relay.NewServer()
+	defer restarted.Stop()
+	sw.set(restarted)
+
+	pollCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = client.Poll(pollCtx)
+	if !relay.IsSessionGone(err) {
+		t.Fatalf("poll after restart: want a session-gone error, got %v", err)
+	}
+
+	pushed := 0
+	newID, err := reregisterRelay(context.Background(), client, func() error {
+		pushed++
+		return client.PushState(context.Background(), "offer", nil, map[string]interface{}{"name": "f", "size": float64(1)}, nil)
+	})
+	if err != nil {
+		t.Fatalf("reregisterRelay: %v", err)
+	}
+	if newID == "" || newID == oldID {
+		t.Fatalf("want a new session id, got %q (old %q)", newID, oldID)
+	}
+	if pushed != 1 {
+		t.Fatalf("state pushed %d times, want 1", pushed)
+	}
+	if restarted.GetSession(newID) == nil {
+		t.Fatalf("restarted relay does not know session %s", newID)
+	}
+}
+
+func TestIsSessionGone(t *testing.T) {
+	if !relay.IsSessionGone(&relay.StatusError{Op: "poll", Status: http.StatusNotFound}) {
+		t.Fatal("404 must count as gone")
+	}
+	if !relay.IsSessionGone(&relay.StatusError{Op: "poll", Status: http.StatusGone}) {
+		t.Fatal("410 must count as gone")
+	}
+	if relay.IsSessionGone(&relay.StatusError{Op: "poll", Status: http.StatusServiceUnavailable}) {
+		t.Fatal("503 is not gone")
+	}
+	if relay.IsSessionGone(errors.New("network down")) {
+		t.Fatal("a network error is not gone")
+	}
 }

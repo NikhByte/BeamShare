@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -297,12 +298,19 @@ func TestEncryptedRelayResumeUsesPlaintextOffsetWithoutTruncatingFrames(t *testi
 					return
 				}
 				defer resp.Body.Close()
-				if resp.StatusCode != http.StatusPartialContent {
+				// The encrypted body is longer than the plaintext range, so the
+				// relay answers 200 with the plaintext offset instead of a
+				// Content-Range that browsers would hold the body to.
+				if resp.StatusCode != http.StatusOK {
 					errCh <- fmt.Errorf("unexpected status %d", resp.StatusCode)
 					return
 				}
-				if resp.Header.Get("Content-Length") != "" {
-					errCh <- fmt.Errorf("encrypted range declared plaintext Content-Length %q", resp.Header.Get("Content-Length"))
+				if got := resp.Header.Get("X-Beam-Range-Start"); got != strconv.Itoa(offset) {
+					errCh <- fmt.Errorf("X-Beam-Range-Start = %q, want %d", got, offset)
+					return
+				}
+				if resp.Header.Get("Content-Range") != "" || resp.Header.Get("Content-Length") != "" {
+					errCh <- fmt.Errorf("encrypted resume declared a plaintext length: Content-Range %q, Content-Length %q", resp.Header.Get("Content-Range"), resp.Header.Get("Content-Length"))
 					return
 				}
 				decReader, decErr := NewDecryptingReader(resp.Body, key)

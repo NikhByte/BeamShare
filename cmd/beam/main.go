@@ -1000,6 +1000,49 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 	}
 
+	// Keep the default QR compact and let the receiver fetch the offer from the
+	// authenticated signaling endpoint. The old embedded-SDP form remains an
+	// opt-in compatibility mode for environments that explicitly need it.
+	embedSDPInQR := os.Getenv("BEAM_EMBED_SDP_IN_QR") == "1"
+
+	// relayLinks builds the link to print and the link for the QR code for a
+	// relay session.
+	relayLinks := func(sessionID string) (display, qr string) {
+		baseHost := relayURL
+		if receiverURL != "" {
+			baseHost = receiverURL
+		}
+		baseHost = strings.TrimRight(baseHost, "/")
+
+		display = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, sessionID, token, url.QueryEscape(localURLWithToken))
+		if receiverURL != "" {
+			display += "&backend=" + url.QueryEscape(relayURL)
+		}
+		display += "#k=" + relKeyStr
+
+		qr = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, sessionID, token, url.QueryEscape(localURLWithToken))
+		if receiverURL != "" {
+			qr += "&backend=" + url.QueryEscape(relayURL)
+		}
+		if session != nil {
+			qr += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
+			if embedSDPInQR {
+				qr += "&sdp=" + session.CompressedOffer()
+			}
+			if len(parsedTurnServers) > 0 {
+				qr += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
+				if parsedTurnUsername != "" {
+					qr += "&turn_username=" + url.QueryEscape(parsedTurnUsername)
+				}
+				if parsedTurnCredential != "" {
+					qr += "&turn_credential=" + url.QueryEscape(parsedTurnCredential)
+				}
+			}
+		}
+		qr += "#k=" + relKeyStr
+		return display, qr
+	}
+
 	if relClient != nil && session != nil {
 		// We need to convert candidates to map[string]interface{}
 		var mCands []map[string]interface{}
@@ -1019,14 +1062,17 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			})
 		}
 
-		pushCtx, pushCancel := context.WithTimeout(mainCtx, 10*time.Second)
-		errPush := relClient.PushState(pushCtx, session.RawOffer(), mCands, map[string]interface{}{
-			"name":            fileName,
-			"size":            fileSize,
-			"mime":            "application/octet-stream",
-			"relay_encrypted": len(relClient.Key) == 32,
-		}, mIceServers)
-		pushCancel()
+		pushRelayState := func() error {
+			pushCtx, pushCancel := context.WithTimeout(mainCtx, 10*time.Second)
+			defer pushCancel()
+			return relClient.PushState(pushCtx, session.RawOffer(), mCands, map[string]interface{}{
+				"name":            fileName,
+				"size":            fileSize,
+				"mime":            "application/octet-stream",
+				"relay_encrypted": len(relClient.Key) == 32,
+			}, mIceServers)
+		}
+		errPush := pushRelayState()
 		if errPush != nil {
 			fmt.Fprintf(os.Stderr, "  warn: Relay PushState failed (%v)\n", errPush)
 		}
@@ -1045,6 +1091,20 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				if err != nil {
 					if mainCtx.Err() != nil {
 						return
+					}
+					if relay.IsSessionGone(err) {
+						// The relay forgot the session (it restarted or was
+						// redeployed). Register again and show the new link;
+						// the LAN link keeps working meanwhile.
+						if newID, rerr := reregisterRelay(mainCtx, relClient, pushRelayState); rerr == nil {
+							display, qr := relayLinks(newID)
+							fmt.Printf("\n  %s\n    %s    (global relay)\n", "Relay restarted, so the old relay link no longer works. New link:", display)
+							ui.PrintQR(qr)
+							retryAttempt = 0
+							continue
+						} else if mainCtx.Err() == nil {
+							fmt.Fprintf(os.Stderr, "  warn: relay session lost and registering again failed (%v); retrying\n", rerr)
+						}
 					}
 					delay := backoff.CalculateBackoff(retryAttempt)
 					retryAttempt++
@@ -1122,17 +1182,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	}
 
 	if relClient != nil {
-		baseHost := relayURL
-		if receiverURL != "" {
-			baseHost = receiverURL
-		}
-		baseHost = strings.TrimRight(baseHost, "/")
-
-		relayDisplayURL := fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, relSessionID, token, url.QueryEscape(localURLWithToken))
-		if receiverURL != "" {
-			relayDisplayURL += "&backend=" + url.QueryEscape(relayURL)
-		}
-		relayDisplayURL += "#k=" + relKeyStr
+		relayDisplayURL, _ := relayLinks(relSessionID)
 		fmt.Printf("    %s    (global relay)\n", relayDisplayURL)
 	} else if receiverURL != "" {
 		baseHost := strings.TrimRight(receiverURL, "/")
@@ -1142,37 +1192,8 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 
 	// ── Print QR ─────────────────────────────────────────────────────────────
 	var qrURL string
-	// Keep the default QR compact and let the receiver fetch the offer from the
-	// authenticated signaling endpoint. The old embedded-SDP form remains an
-	// opt-in compatibility mode for environments that explicitly need it.
-	embedSDPInQR := os.Getenv("BEAM_EMBED_SDP_IN_QR") == "1"
 	if relClient != nil {
-		baseHost := relayURL
-		if receiverURL != "" {
-			baseHost = receiverURL
-		}
-		baseHost = strings.TrimRight(baseHost, "/")
-
-		qrURL = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, relSessionID, token, url.QueryEscape(localURLWithToken))
-		if receiverURL != "" {
-			qrURL += "&backend=" + url.QueryEscape(relayURL)
-		}
-		if session != nil {
-			qrURL += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
-			if embedSDPInQR {
-				qrURL += "&sdp=" + session.CompressedOffer()
-			}
-			if len(parsedTurnServers) > 0 {
-				qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
-				if parsedTurnUsername != "" {
-					qrURL += "&turn_username=" + url.QueryEscape(parsedTurnUsername)
-				}
-				if parsedTurnCredential != "" {
-					qrURL += "&turn_credential=" + url.QueryEscape(parsedTurnCredential)
-				}
-			}
-		}
-		qrURL += "#k=" + relKeyStr
+		_, qrURL = relayLinks(relSessionID)
 	} else {
 		if receiverURL != "" {
 			baseHost := strings.TrimRight(receiverURL, "/")
@@ -1639,4 +1660,20 @@ func uploadFileChunked(ctx context.Context, client *relay.Client, filePath strin
 		fmt.Printf("  %s\n", dimStr(fmt.Sprintf("(relay: %d chunks, %d resent)", stats.Chunks, stats.Resends)))
 	}
 	return err
+}
+
+// reregisterRelay registers a new relay session for a sender whose session
+// the relay no longer knows, and publishes the sender's state to it again.
+func reregisterRelay(ctx context.Context, client *relay.Client, pushState func() error) (string, error) {
+	wakeCtx, cancel := context.WithTimeout(ctx, relayWakeBudget)
+	defer cancel()
+	backoff := relay.BackoffConfig{BaseDelay: time.Second, MaxDelay: 8 * time.Second, Factor: 2}
+	id, err := client.RegisterWithRetry(wakeCtx, relayAttemptTimeout, backoff)
+	if err != nil {
+		return "", err
+	}
+	if err := pushState(); err != nil {
+		return "", err
+	}
+	return id, nil
 }

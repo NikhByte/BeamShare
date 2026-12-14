@@ -1369,19 +1369,32 @@ function removeOPFSTempFile(fileName) {
 
 function checkResumeState() {
   const data = getSavedResumeRecord();
+  // A partial download of the same file continues where it stopped, without
+  // asking (a blocking dialog on a phone is easy to miss or dismiss).
   if (data && data.name === currentFile.name && data.size === currentFile.size && data.offset > 0) {
-    if (confirm(`Resume partial download of ${currentFile.name} from ${formatBytes(data.offset)}?`)) {
-      initialOffset = data.offset;
-      receivedBytes = initialOffset;
-      lastSavedOffset = initialOffset;
-      resumeOPFSFileName = typeof data.opfsFileName === 'string' ? data.opfsFileName : "";
-      return;
-    }
+    initialOffset = data.offset;
+    receivedBytes = initialOffset;
+    lastSavedOffset = initialOffset;
+    resumeOPFSFileName = typeof data.opfsFileName === 'string' ? data.opfsFileName : "";
+    return;
   }
   if (data && data.opfsFileName) {
     removeOPFSTempFile(data.opfsFileName);
   }
   clearSavedResumeState();
+}
+
+function saveProgressNow() {
+  if (!currentFile || currentFile.size === -1) return;
+  try {
+    localStorage.setItem('beam_resume', JSON.stringify({
+      name: currentFile.name,
+      size: currentFile.size,
+      offset: receivedBytes,
+      opfsFileName: activeOPFSFileName || ""
+    }));
+    lastSavedOffset = receivedBytes;
+  } catch (_) {}
 }
 
 function maybeSaveProgress() {
@@ -1893,6 +1906,11 @@ function getAllChunksIDB(mimeType = 'application/octet-stream') {
 const STATES = ['receive-home', 'loading', 'ready', 'webrtc', 'downloading', 'livepipe', 'done', 'error', 'send-home', 'send-ready', 'send-sharing'];
 
 function setState(name) {
+  if (name === 'downloading') {
+    acquireTransferWakeLock();
+  } else {
+    releaseTransferWakeLock();
+  }
   STATES.forEach((s) => {
     const el = document.getElementById(`state-${s}`);
     if (el) el.classList.toggle('hidden', s !== name);
@@ -1900,6 +1918,113 @@ function setState(name) {
   // Re-trigger entry animation
   const el = document.getElementById(`state-${name}`);
   if (el) { el.style.animation = 'none'; void el.offsetWidth; el.style.animation = ''; }
+}
+
+// ── Keeping a transfer alive on phones ─────────────────────────────────────
+// A phone that locks its screen pauses the page, and with it any download the
+// page runs itself. While a transfer runs, ask the browser to keep the screen
+// on (released when the transfer ends), and when the page comes back to the
+// front, retry a dropped connection at once instead of waiting out the backoff.
+const DOWNLOAD_MAX_ATTEMPTS = 6;
+const DOWNLOAD_STALL_MS = 20000;
+let transferWakeLock = null;
+let wakeLockWanted = false;
+let retryWaiters = [];
+
+class DownloadInterruptedError extends Error {}
+
+// responseContinuesAt tells whether a response to a ranged request starts at
+// offset: 206 for a plain range, or 200 with X-Beam-Range-Start for an
+// encrypted relay stream (whose frames are longer than the plaintext range).
+function responseContinuesAt(res, offset) {
+  if (res.status === 206) return true;
+  const start = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Beam-Range-Start') : null;
+  return res.status === 200 && start !== null && Number(start) === offset;
+}
+
+function downloadHTTPError(status) {
+  const err = new Error(`HTTP ${status}`);
+  err.httpStatus = status;
+  return err;
+}
+
+// isResumableDownloadError tells a dropped or stalled connection, which a
+// ranged request can continue, from errors that a retry cannot fix.
+function isResumableDownloadError(err) {
+  if (!err) return false;
+  if (err instanceof DownloadInterruptedError) return true;
+  if (err.httpStatus) return [408, 429, 500, 502, 503, 504].includes(err.httpStatus);
+  if (err.name === 'AbortError') return true;
+  if (err.name === 'TypeError') return true; // fetch network failure
+  const msg = String(err.message || '');
+  return /network|Failed to fetch|Load failed|ERR_|connection/i.test(msg) && !/Quota|disk is full|decrypt/i.test(msg);
+}
+
+async function acquireTransferWakeLock() {
+  wakeLockWanted = true;
+  if (transferWakeLock || typeof navigator === 'undefined' || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (!wakeLockWanted) {
+      lock.release().catch(() => {});
+      return;
+    }
+    transferWakeLock = lock;
+    if (typeof lock.addEventListener === 'function') {
+      lock.addEventListener('release', () => {
+        if (transferWakeLock === lock) transferWakeLock = null;
+      });
+    }
+  } catch (_) {
+    // Not allowed here (battery saver, no user gesture yet): the hint on screen still applies.
+  }
+}
+
+function releaseTransferWakeLock() {
+  wakeLockWanted = false;
+  const lock = transferWakeLock;
+  transferWakeLock = null;
+  if (lock) Promise.resolve(lock.release()).catch(() => {});
+}
+
+function wakeRetryWaiters() {
+  const waiters = retryWaiters;
+  retryWaiters = [];
+  waiters.forEach((resolve) => resolve());
+}
+
+function waitBeforeRetry(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      retryWaiters = retryWaiters.filter((r) => r !== done);
+      resolve();
+    }, ms);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    retryWaiters.push(done);
+  });
+}
+
+function setDownloadNotice(text) {
+  const el = typeof document !== 'undefined' ? document.getElementById('download-notice') : null;
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('hidden', !text);
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      if (wakeLockWanted) acquireTransferWakeLock();
+      wakeRetryWaiters();
+    }
+  });
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('online', wakeRetryWaiters);
 }
 
 function setLoadingSub(text) {
@@ -2802,69 +2927,97 @@ async function startHTTPDownload() {
   if (totalBytes > 0) updateDLStats(initialOffset, totalBytes);
 
   try {
-    const headers = {};
+    const baseHeaders = {};
     const token = new URLSearchParams(window.location.search).get('token') || new URLSearchParams(window.location.search).get('t');
     if (token) {
-      headers['Authorization'] = 'Bearer ' + token;
+      baseHeaders['Authorization'] = 'Bearer ' + token;
     }
-    if (initialOffset > 0) {
-      headers['Range'] = `bytes=${initialOffset}-`;
-    }
-    const res = await authFetch(apiPath('/api/download'), { headers });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-    const reader = res.body.getReader();
     let received = initialOffset;
-    const frameParser = decryptionKey ? new AESGCMFrameParser(decryptionKey, async (decValue) => {
+    const writePlain = async (value) => {
       if (diskWritableStream) {
-        await diskWritableStream.write(decValue);
+        await diskWritableStream.write(value);
       } else if (swPipePort) {
-        swPipePort.postMessage(decValue);
+        swPipePort.postMessage(value);
       } else if (useIndexedDB) {
-        await storeChunkIDB(decValue);
+        await storeChunkIDB(value);
       } else {
-        receivedChunks.push(decValue);
+        receivedChunks.push(value);
       }
-      received += decValue.length;
-    }) : null;
+      received += value.length;
+    };
 
-    while (true) {
-      const { done, value } = await reader.read();
+    // A dropped connection (a locked phone, a network switch, a stalled
+    // relay) is resumed from the bytes already saved, a few times, before the
+    // download is reported as failed.
+    for (let attempt = 0; ; attempt++) {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      let stallTimer = null;
+      try {
+        const headers = { ...baseHeaders };
+        if (received > 0) {
+          headers['Range'] = `bytes=${received}-`;
+        }
+        const res = await authFetch(apiPath('/api/download'), controller ? { headers, signal: controller.signal } : { headers });
+        if (!res.ok) throw downloadHTTPError(res.status);
+        if (received > 0 && !responseContinuesAt(res, received)) {
+          throw new Error('The sender cannot continue this download from where it stopped.');
+        }
+        if (attempt > 0) setDownloadNotice('');
 
-      if (value && value.length > 0) {
-        if (decryptionKey) {
-          await frameParser.push(value);
-        } else {
-          if (diskWritableStream) {
-            await diskWritableStream.write(value);
-          } else if (swPipePort) {
-            swPipePort.postMessage(value);
-          } else if (useIndexedDB) {
-            await storeChunkIDB(value);
-          } else {
-            receivedChunks.push(value);
+        const reader = res.body.getReader();
+        // Each response starts a fresh run of encrypted frames.
+        const frameParser = decryptionKey ? new AESGCMFrameParser(decryptionKey, writePlain) : null;
+        let lastDataAt = Date.now();
+        if (controller) {
+          stallTimer = setInterval(() => {
+            const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+            if (visible && Date.now() - lastDataAt > DOWNLOAD_STALL_MS) controller.abort();
+          }, 1000);
+        }
+
+        while (true) {
+          const { done, value } = await reader.read();
+
+          if (value && value.length > 0) {
+            lastDataAt = Date.now();
+            if (frameParser) {
+              await frameParser.push(value);
+            } else {
+              await writePlain(value);
+            }
+
+            receivedBytes = received;
+            maybeSaveProgress();
+            if (totalBytes > 0) {
+              updateProgress(received / totalBytes);
+              updateDLStats(received, totalBytes);
+              updateSpeed(received);
+            }
           }
-          received += value.length;
+
+          if (done) break;
         }
 
+        // A cut connection can also end inside an encrypted frame: the next
+        // request continues from the last whole frame written.
+        if (totalBytes > 0 && received < totalBytes) {
+          throw new DownloadInterruptedError(`Connection closed prematurely. Received ${formatBytes(received)} of ${formatBytes(totalBytes)}.`);
+        }
+        if (frameParser) {
+          await frameParser.finish();
+        }
+        break;
+      } catch (err) {
         receivedBytes = received;
-        maybeSaveProgress();
-        if (totalBytes > 0) {
-          updateProgress(received / totalBytes);
-          updateDLStats(received, totalBytes);
-          updateSpeed(received);
+        if (!isResumableDownloadError(err) || attempt + 1 >= DOWNLOAD_MAX_ATTEMPTS) {
+          if (isResumableDownloadError(err)) err.keepPartial = true;
+          throw err;
         }
+        setDownloadNotice(`Connection lost. Reconnecting… (attempt ${attempt + 2} of ${DOWNLOAD_MAX_ATTEMPTS})`);
+        await waitBeforeRetry(Math.min(16000, 1000 * 2 ** attempt));
+      } finally {
+        if (stallTimer) clearInterval(stallTimer);
       }
-
-      if (done) break;
-    }
-
-    if (frameParser) {
-      await frameParser.finish();
-    }
-
-    if (totalBytes > 0 && received < totalBytes) {
-      throw new Error(`Connection closed prematurely. Received ${formatBytes(received)} of ${formatBytes(totalBytes)}.`);
     }
 
     if (diskWritableStream) {
@@ -2895,6 +3048,8 @@ async function startHTTPDownload() {
     console.error("HTTP Download failed error:", err);
     if (err.name === 'QuotaExceededError' || err.message.includes('Quota') || (err.message && err.message.includes('disk is full'))) {
       showError("Transfer failed: Device disk is full.");
+    } else if (err.keepPartial) {
+      showError(`Download stopped: ${err.message} Tap Retry to continue from ${formatBytes(receivedBytes)}.`, { keepPartial: true });
     } else {
       showError(`Download failed: ${err.message}`);
     }
@@ -3664,7 +3819,22 @@ function showDone(name, size, mode) {
   setState('done');
 }
 
-function showError(msg) {
+function showError(msg, { keepPartial = false } = {}) {
+  setDownloadNotice('');
+  if (keepPartial && useOPFS && receivedBytes > 0) {
+    // Keep the partial file and its resume record so Retry continues from
+    // the bytes already saved instead of starting over.
+    saveProgressNow();
+    if (diskWritableStream && typeof diskWritableStream.close === 'function') {
+      Promise.resolve(diskWritableStream.close()).catch(() => {});
+    }
+    diskWritableStream = null;
+    diskFileHandle = null;
+    const errEl = document.getElementById('error-msg');
+    if (errEl) errEl.textContent = msg;
+    setState('error');
+    return;
+  }
   clearSavedResumeState();
   if (activeSWPipePort) {
     try { activeSWPipePort.postMessage({ type: 'ABORT', reason: msg }); } catch (_) {}
@@ -4985,6 +5155,14 @@ if (typeof module !== 'undefined' && module.exports) {
     shouldDecryptTransport,
     supportsStreamingRequestBodies,
     nextRelayChunkSize,
+    isResumableDownloadError,
+    responseContinuesAt,
+    DownloadInterruptedError,
+    waitBeforeRetry,
+    wakeRetryWaiters,
+    acquireTransferWakeLock,
+    releaseTransferWakeLock,
+    startHTTPDownload,
     RelayWindow,
     sendFileToRelayInChunks,
     parseSessionInput,

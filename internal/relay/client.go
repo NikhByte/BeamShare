@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -192,6 +193,23 @@ func (c *Client) PushState(ctx context.Context, offer string, candidates []map[s
 	return nil
 }
 
+// StatusError is a relay answer with an unexpected HTTP status.
+type StatusError struct {
+	Op     string
+	Status int
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("relay %s failed with status: %d", e.Op, e.Status)
+}
+
+// IsSessionGone reports whether err means the relay no longer knows the
+// session (404 after a relay restart, 410 after it expired).
+func IsSessionGone(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && (se.Status == http.StatusNotFound || se.Status == http.StatusGone)
+}
+
 type PollCommand struct {
 	Action   string `json:"action"`
 	Answer   string `json:"answer,omitempty"`
@@ -218,7 +236,7 @@ func (c *Client) Poll(ctx context.Context) (*PollCommand, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("relay poll failed with status: %d", resp.StatusCode)
+		return nil, &StatusError{Op: "poll", Status: resp.StatusCode}
 	}
 
 	var cmd PollCommand

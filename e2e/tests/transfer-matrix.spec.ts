@@ -340,6 +340,71 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
+  test('Mode 3b: a relay download cut mid-file resumes from the received bytes and preserves the exact source hash', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'Response truncation through route.fulfill is covered in Chromium.');
+    let relayInstance: RelayServerInstance | null = null;
+    let beamInstance: BeamSenderInstance | null = null;
+    const rangeHeaders: Array<string | undefined> = [];
+    // Several 64 KiB encrypted frames, so the cut lands after whole frames.
+    const bigContent = Buffer.alloc(640 * 1024);
+    for (let i = 0; i < bigContent.length; i++) bigContent[i] = (i * 31) % 251;
+    const bigPath = createTestFile('test-relay-resume.bin', bigContent);
+    try {
+      relayInstance = await startRelayServer();
+      beamInstance = startBeamSender({ filePath: bigPath, relayURL: relayInstance.url });
+      const parsed = await beamInstance.parsedPromise;
+      const relayURL = new URL(parsed.relayDisplayURL!);
+      relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+
+      await page.route('**/api/download**', async route => {
+        rangeHeaders.push(route.request().headers()['range']);
+        if (rangeHeaders.length === 1) {
+          // Deliver part of the encrypted stream, cutting a frame in two.
+          const response = await route.fetch();
+          const body = await response.body();
+          const part = body.subarray(0, Math.floor(body.length * 0.6));
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/octet-stream', 'content-length': String(part.length) },
+            body: part,
+          });
+          // Let the resumed request reach the relay untouched.
+          await page.unroute('**/api/download**');
+          return;
+        }
+        await route.continue();
+      });
+      page.on('request', req => {
+        if (req.url().includes('/api/download') && rangeHeaders.length >= 1 && req.headers()['range']) {
+          rangeHeaders.push(req.headers()['range']);
+        }
+      });
+
+      await page.goto(relayURL.toString());
+      await waitForServiceWorkerReady(page);
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+
+      expect(rangeHeaders.length).toBe(2);
+      expect(rangeHeaders[0]).toBeUndefined();
+      const resumedFrom = Number(/^bytes=(\d+)-$/.exec(rangeHeaders[1] ?? '')?.[1]);
+      expect(resumedFrom).toBeGreaterThan(0);
+      expect(resumedFrom % (64 * 1024)).toBe(0);
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(computeHash(bigContent));
+      }
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+      if (relayInstance) await relayInstance.stop();
+    }
+  });
+
   test('Resumed LAN HTTP transfer preserves the exact source hash', async ({ page, browserName }) => {
     test.skip(browserName !== 'chromium', 'The seeded OPFS resume fixture is covered in Chromium; WebKit does not expose the same OPFS API in CI.');
     let beamInstance: BeamSenderInstance | null = null;
@@ -377,7 +442,6 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
         prefix: Array.from(testFileContent.subarray(0, resumeOffset)),
       });
 
-      page.on('dialog', dialog => dialog.accept());
       const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
       await page.reload();
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
@@ -395,18 +459,99 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
-  test('Aborted transfer reports failure and retry preserves the exact source hash', async ({ page, browserName }) => {
-    test.skip(browserName !== 'chromium', 'The abort-and-retry UI assertion is covered in Chromium; WebKit does not surface the intercepted fetch abort consistently.');
+  test('A dropped download request is retried automatically and preserves the exact source hash', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'The intercepted fetch abort is covered in Chromium; WebKit does not surface it consistently.');
     let beamInstance: BeamSenderInstance | null = null;
-    let aborted = false;
+    let requests = 0;
     try {
       beamInstance = startBeamSender({ filePath: testFilePath });
       const parsed = await beamInstance.parsedPromise;
 
       await page.route('**/api/download**', async route => {
-        if (!aborted) {
-          aborted = true;
+        requests++;
+        if (requests === 1) {
           await route.abort('failed');
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto(parsed.localURL);
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      expect(requests).toBe(2);
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
+  test('A connection cut mid-file resumes from the received bytes and preserves the exact source hash', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'Response truncation through route.fulfill is covered in Chromium.');
+    let beamInstance: BeamSenderInstance | null = null;
+    const rangeHeaders: Array<string | undefined> = [];
+    try {
+      beamInstance = startBeamSender({ filePath: testFilePath });
+      const parsed = await beamInstance.parsedPromise;
+
+      await page.route('**/api/download**', async route => {
+        rangeHeaders.push(route.request().headers()['range']);
+        if (rangeHeaders.length === 1) {
+          // Deliver only the first half, then end the response.
+          const response = await route.fetch();
+          const body = await response.body();
+          const half = body.subarray(0, Math.floor(body.length / 2));
+          await route.fulfill({
+            status: 200,
+            headers: { 'content-type': 'application/octet-stream', 'content-length': String(half.length) },
+            body: half,
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto(parsed.localURL);
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+
+      expect(rangeHeaders.length).toBe(2);
+      expect(rangeHeaders[0]).toBeUndefined();
+      expect(rangeHeaders[1]).toBe(`bytes=${Math.floor(testFileContent.length / 2)}-`);
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
+  test('A download refused by the sender reports failure, leaves nothing behind, and Retry preserves the exact source hash', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'The OPFS cleanup assertion is covered in Chromium.');
+    let beamInstance: BeamSenderInstance | null = null;
+    let refused = false;
+    try {
+      beamInstance = startBeamSender({ filePath: testFilePath });
+      const parsed = await beamInstance.parsedPromise;
+
+      await page.route('**/api/download**', async route => {
+        if (!refused) {
+          refused = true;
+          await route.fulfill({ status: 403, body: 'forbidden' });
           return;
         }
         await route.continue();
@@ -416,9 +561,9 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
       await page.click('#btn-download');
       await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
-      await expect(page.locator('#error-msg')).toContainText(/Download failed|Could not reach/i);
+      await expect(page.locator('#error-msg')).toContainText(/Download failed/i);
 
-      // A failed transfer must not leave resumable metadata or an OPFS temp
+      // A refused transfer must not leave resumable metadata or an OPFS temp
       // file that a later retry could append to accidentally.
       await expect.poll(async () => page.evaluate(async () => {
         const root = await (navigator.storage as any).getDirectory();
@@ -485,7 +630,6 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await installCancelledSavePicker(page);
       const errors: string[] = [];
       page.on('pageerror', err => errors.push(err.message));
-      page.on('dialog', dialog => dialog.accept());
 
       await page.goto(parsed.localURL);
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
@@ -540,7 +684,6 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       await installCancelledSavePicker(page, { disableOPFS: true });
       const errors: string[] = [];
       page.on('pageerror', err => errors.push(err.message));
-      page.on('dialog', dialog => dialog.accept());
 
       await page.goto(parsed.localURL);
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });

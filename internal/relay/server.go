@@ -1922,7 +1922,17 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var offset int64
-	if hasRange {
+	// An encrypted stream starts again at the plaintext offset, but its bytes
+	// (whole AES-GCM frames) are more than the plaintext range. A Content-Range
+	// for the plaintext range makes browsers reject the longer body
+	// (Chromium: ERR_CONTENT_LENGTH_MISMATCH), so such a resume is answered
+	// 200 with the plaintext offset in X-Beam-Range-Start instead.
+	encryptedResume := hasRange && relayEncrypted
+	if encryptedResume {
+		offset = rng.start
+		w.Header().Set("X-Beam-Range-Start", strconv.FormatInt(rng.start, 10))
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-Beam-Range-Start")
+	} else if hasRange {
 		offset = rng.start
 		if totalSize > 0 && rng.end >= rng.start {
 			contentLen := rng.end - rng.start + 1
@@ -1965,7 +1975,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if hasRange {
+	if hasRange && !encryptedResume {
 		w.WriteHeader(http.StatusPartialContent)
 	} else {
 		w.WriteHeader(http.StatusOK)

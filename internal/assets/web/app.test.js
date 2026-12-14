@@ -2591,6 +2591,51 @@ describe('Gaze Web Sender Test Suite', () => {
     );
   });
 
+  test('dropped connections are resumable, refusals and storage errors are not', () => {
+    assert.equal(app.isResumableDownloadError(new TypeError('Failed to fetch')), true);
+    assert.equal(app.isResumableDownloadError(new app.DownloadInterruptedError('cut')), true);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('aborted'), { name: 'AbortError' })), true);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('HTTP 503'), { httpStatus: 503 })), true);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('HTTP 404'), { httpStatus: 404 })), false);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('HTTP 403'), { httpStatus: 403 })), false);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('quota'), { name: 'QuotaExceededError' })), false);
+    assert.equal(app.isResumableDownloadError(new Error('Decryption failed')), false);
+  });
+
+  test('a resumed response must start where the download stopped', () => {
+    const res = (status, start) => ({ status, headers: { get: (h) => (h === 'X-Beam-Range-Start' ? start : null) } });
+    assert.equal(app.responseContinuesAt(res(206, null), 100), true);
+    assert.equal(app.responseContinuesAt(res(200, '100'), 100), true);
+    assert.equal(app.responseContinuesAt(res(200, '99'), 100), false);
+    assert.equal(app.responseContinuesAt(res(200, null), 100), false);
+  });
+
+  test('a waiting retry is woken early when the page comes back or the network returns', async () => {
+    const started = Date.now();
+    const waiting = app.waitBeforeRetry(60000);
+    setTimeout(() => app.wakeRetryWaiters(), 10);
+    await waiting;
+    assert.ok(Date.now() - started < 5000);
+  });
+
+  test('the screen wake lock is held only while downloading', async () => {
+    const events = [];
+    const lock = { release: async () => { events.push('release'); }, addEventListener: () => {} };
+    const wakeLock = { request: async (type) => { events.push(`request:${type}`); return lock; } };
+    // app.js sees Node's global navigator; give both the API.
+    const navs = [...new Set([window.navigator, globalThis.navigator])];
+    navs.forEach((n) => Object.defineProperty(n, 'wakeLock', { configurable: true, value: wakeLock }));
+    try {
+      await app.acquireTransferWakeLock();
+      assert.deepEqual(events, ['request:screen']);
+      app.releaseTransferWakeLock();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, ['request:screen', 'release']);
+    } finally {
+      navs.forEach((n) => delete n.wakeLock);
+    }
+  });
+
   test('relay chunk size grows on fast links and shrinks on slow ones within bounds', () => {
     const KB = 1024;
     const MB = 1024 * KB;
