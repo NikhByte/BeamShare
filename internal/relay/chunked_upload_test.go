@@ -306,3 +306,25 @@ func TestUploadChunked_ReportsProgress(t *testing.T) {
 	assert.Equal(t, int64(len(data)), last)
 	assert.GreaterOrEqual(t, calls, 2)
 }
+
+func TestWindow_FullStartsAtMaxAndFallsBackOnFailure(t *testing.T) {
+	now := time.Now()
+	w := NewFullWindow(4, now)
+	assert.Equal(t, 4, w.Size())
+	for i := 0; i < 10; i++ {
+		w.Success(1000, now.Add(time.Duration(i)*time.Second))
+	}
+	assert.Equal(t, 4, w.Size())
+	w.Failure(now)
+	assert.Equal(t, 1, w.Size())
+}
+
+func TestUploadChunked_FullWindowStartsPipelined(t *testing.T) {
+	h := newRelayHarness(t, nil, nil)
+	h.client.FullWindow = true
+	data := randomBytes(8 * ChunkMinBytes)
+	stats, err := h.client.UploadChunkedAtOffset(context.Background(), bytes.NewReader(data), 0, nil)
+	require.NoError(t, err)
+	assert.Equal(t, sha256.Sum256(data), sha256.Sum256(h.wait(t)))
+	assert.Equal(t, DefaultMaxPipelinedChunks, stats.MaxWindow)
+}

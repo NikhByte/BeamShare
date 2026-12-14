@@ -220,3 +220,18 @@ func TestIsSessionGone(t *testing.T) {
 		t.Fatal("a network error is not gone")
 	}
 }
+
+func TestParseGlobalArgsFast(t *testing.T) {
+	old := fastMode
+	t.Cleanup(func() { fastMode = old })
+	fastMode = false
+	got := parseGlobalArgs([]string{"beam", "send", "--fast", "photo.jpg"})
+	if !fastMode {
+		t.Fatal("--fast did not turn Fast mode on")
+	}
+	for _, a := range got {
+		if a == "--fast" {
+			t.Fatalf("--fast left in args: %v", got)
+		}
+	}
+}

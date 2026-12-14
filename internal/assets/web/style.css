@@ -789,3 +789,29 @@ code, pre { font-family: 'Geist Mono', ui-monospace, monospace; }
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
   .beam-packets { display: none !important; }
 }
+
+/* Fast (not private) mode */
+.fast-warning {
+  margin: 0.75rem 0 0;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid #dc2626;
+  border-radius: 8px;
+  color: #fca5a5;
+  background: rgba(220, 38, 38, 0.12);
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+.fast-warning strong { color: #f87171; }
+.verify-box { margin-top: 0.75rem; }
+.verify-box .hint { margin-top: 0.4rem; }
+.fast-toggle {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-start;
+  margin: 0.75rem 0 0;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.fast-toggle input { margin-top: 0.2rem; accent-color: #dc2626; }
+.fast-toggle strong { color: #f87171; }

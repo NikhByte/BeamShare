@@ -812,6 +812,56 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
+  test('Fast mode: a plain relay link goes straight to the browser download and the file can be checked', async ({ page }) => {
+    let relayInstance: RelayServerInstance | null = null;
+    let beamInstance: BeamSenderInstance | null = null;
+    const bigContent = Buffer.alloc(900 * 1024);
+    for (let i = 0; i < bigContent.length; i++) bigContent[i] = (i * 13) % 253;
+    const bigPath = createTestFile('test-fast-mode.bin', bigContent);
+    let offerRequests = 0;
+    try {
+      relayInstance = await startRelayServer();
+      beamInstance = startBeamSender({ filePath: bigPath, relayURL: relayInstance.url, extraArgs: ['--fast'] });
+      const parsed = await beamInstance.parsedPromise;
+      const relayURL = new URL(parsed.relayDisplayURL!);
+      expect(relayURL.searchParams.get('fast')).toBe('1');
+      expect(relayURL.searchParams.get('enc')).toBeNull();
+      expect(relayURL.hash).toBe('');
+      relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+
+      page.on('request', req => {
+        if (req.url().includes('/api/offer')) offerRequests++;
+      });
+
+      await page.goto(relayURL.toString());
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await expect(page.locator('#fast-warning')).toBeVisible();
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 15000 });
+      await expect(page.locator('#done-title')).toHaveText('Download started');
+
+      const download = await downloadPromise;
+      expect(download.suggestedFilename()).toBe('test-fast-mode.bin');
+      expect(new URL(download.url()).searchParams.get('dl')).toBe('1');
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      expect(computeHash(fs.readFileSync(downloadPath!))).toBe(computeHash(bigContent));
+      expect(offerRequests).toBe(0);
+
+      // The page cannot read a browser-managed download, so the user picks it.
+      await expect(page.locator('#verify-box')).toBeVisible();
+      await page.setInputFiles('#verify-file-input', downloadPath!);
+      await expect(page.locator('#verify-result')).toHaveAttribute('data-result', 'match', { timeout: 15000 });
+
+      await page.setInputFiles('#verify-file-input', testFilePath);
+      await expect(page.locator('#verify-result')).toHaveAttribute('data-result', 'mismatch', { timeout: 15000 });
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+      if (relayInstance) await relayInstance.stop();
+    }
+  });
+
   test('Mode 4: Seamless Automatic Fallback on WebRTC Failure', async ({ page }) => {
     let beamInstance: BeamSenderInstance | null = null;
     try {

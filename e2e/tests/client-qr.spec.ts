@@ -154,4 +154,56 @@ test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
       if (relayServer) await relayServer.stop();
     }
   });
+  test('Web Sender in Fast mode sends a plain relay stream the receiver downloads natively', async ({ page, browser }) => {
+    relayServer = await startRelayServer();
+    const expectedHash = computeHash(fs.readFileSync(testFilePath));
+    const receiverPage = await browser.newPage();
+    let senderPeerConnections = 0;
+
+    try {
+      await page.exposeFunction('countPeerConnection', () => { senderPeerConnections++; });
+      await page.addInitScript(() => {
+        const Original = (window as any).RTCPeerConnection;
+        (window as any).RTCPeerConnection = function (...args: any[]) {
+          (window as any).countPeerConnection();
+          return new Original(...args);
+        };
+      });
+      await page.goto(`${relayServer.url}/`);
+      await page.evaluate(() => {
+        document.getElementById('tab-header')?.classList.remove('hidden');
+        document.getElementById('tab-send')?.click();
+      });
+      await page.locator('#sender-file-input').setInputFiles(testFilePath);
+      await page.waitForSelector('#btn-start-share:not([disabled])');
+      await page.check('#sender-fast-mode');
+      await page.click('#btn-start-share');
+      await expect(page.locator('#send-url-input')).toHaveValue(/fast=1/);
+      await expect(page.locator('#send-fast-warning')).toBeVisible();
+
+      const shareURL = new URL(await page.inputValue('#send-url-input'));
+      expect(shareURL.hash).toBe('');
+      expect(shareURL.searchParams.get('enc')).toBeNull();
+      expect(senderPeerConnections).toBe(0);
+
+      const downloadPromise = receiverPage.waitForEvent('download', { timeout: 45000 });
+      await receiverPage.goto(shareURL.toString());
+      await expect(receiverPage.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await expect(receiverPage.locator('#fast-warning')).toBeVisible();
+      await receiverPage.click('#btn-download');
+      await expect(receiverPage.locator('#done-title')).toHaveText('Download started', { timeout: 15000 });
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      expect(computeHash(fs.readFileSync(downloadPath!))).toBe(expectedHash);
+
+      // The sender publishes the digest for a plain session; the receiver can check the file.
+      await receiverPage.setInputFiles('#verify-file-input', downloadPath!);
+      await expect(receiverPage.locator('#verify-result')).toHaveAttribute('data-result', 'match', { timeout: 15000 });
+    } finally {
+      await receiverPage.close();
+      if (relayServer) await relayServer.stop();
+    }
+  });
 });

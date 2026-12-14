@@ -53,7 +53,8 @@ var (
 	relayURL             string
 	receiverURL          string
 	keyFlag              string
-	liveBufferSize       int = 10 * 1024 * 1024 // 10MB
+	fastMode             bool                    // --fast: no relay encryption, no WebRTC
+	liveBufferSize       int  = 10 * 1024 * 1024 // 10MB
 	parsedTurnServers    []string
 	parsedTurnUsername   string
 	parsedTurnCredential string
@@ -260,6 +261,8 @@ func parseGlobalArgs(args []string) []string {
 		arg := args[i]
 		if arg == "--no-relay" {
 			relayURL = "none"
+		} else if arg == "--fast" {
+			fastMode = true
 		} else if arg == "--relay" && i+1 < len(args) {
 			relayURL = args[i+1]
 			i++ // skip next
@@ -797,19 +800,32 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	var relKeyStr string
 	var relayCh <-chan relayResult
 	if relayURL != "" {
-		relKey = make([]byte, 32)
-		rand.Read(relKey)
-		relKeyStr = base64.URLEncoding.EncodeToString(relKey)
+		if !fastMode {
+			relKey = make([]byte, 32)
+			rand.Read(relKey)
+			relKeyStr = base64.URLEncoding.EncodeToString(relKey)
+		}
 		relayCh = startRelay(mainCtx, relayURL, relKey)
+	}
+	if fastMode {
+		printFastModeWarning()
 	}
 
 	// ── Phase 3: WebRTC signaling session ─────────────────────────────────────
-	fmt.Printf("  %s\n", dimStr("Setting up WebRTC session…"))
-	session, err := signaling.NewSession(iceServers, discoveryTimeout)
+	var session *signaling.Session
+	if fastMode {
+		// Fast mode skips WebRTC: no STUN, no offer, nothing to negotiate.
+		err = errFastModeNoWebRTC
+	} else {
+		fmt.Printf("  %s\n", dimStr("Setting up WebRTC session…"))
+		session, err = signaling.NewSession(iceServers, discoveryTimeout)
+	}
 	if err == nil {
 		session.SetToken(srv.Token())
 	}
-	if err != nil {
+	if errors.Is(err, errFastModeNoWebRTC) {
+		// Nothing to report.
+	} else if err != nil {
 		fmt.Fprintf(os.Stderr, "  warn: WebRTC unavailable (%v) — HTTP-only mode\n", err)
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), discoveryTimeout+2*time.Second)
@@ -1036,8 +1052,13 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			if digest != nil {
 				relClient.Digest = digest.Wait
 			}
+			relClient.FullWindow = fastMode
 			fmt.Printf("  Other networks, via relay %s:\n", relayHost(relayURL))
-			fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name, size and LAN address; --no-relay turns it off)"))
+			if fastMode {
+				fmt.Printf("  %s\n", redStr("(Fast mode: the file passes through the relay NOT encrypted; the relay service can see it)"))
+			} else {
+				fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name, size and LAN address; --no-relay turns it off)"))
+			}
 		}
 	}
 
@@ -1055,13 +1076,20 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 		baseHost = strings.TrimRight(baseHost, "/")
 
-		display = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, sessionID, token, url.QueryEscape(localURLWithToken))
+		// Fast mode links carry fast=1 and no key: the relay stream is plain.
+		linkMode := "enc=relay"
+		if fastMode {
+			linkMode = "fast=1"
+		}
+		display = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&%s", baseHost, sessionID, token, url.QueryEscape(localURLWithToken), linkMode)
 		if receiverURL != "" {
 			display += "&backend=" + url.QueryEscape(relayURL)
 		}
-		display += "#k=" + relKeyStr
+		if relKeyStr != "" {
+			display += "#k=" + relKeyStr
+		}
 
-		qr = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&enc=relay", baseHost, sessionID, token, url.QueryEscape(localURLWithToken))
+		qr = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&%s", baseHost, sessionID, token, url.QueryEscape(localURLWithToken), linkMode)
 		if receiverURL != "" {
 			qr += "&backend=" + url.QueryEscape(relayURL)
 		}
@@ -1080,14 +1108,22 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				}
 			}
 		}
-		qr += "#k=" + relKeyStr
+		if relKeyStr != "" {
+			qr += "#k=" + relKeyStr
+		}
 		return display, qr
 	}
 
-	if relClient != nil && session != nil {
+	if relClient != nil {
 		// We need to convert candidates to map[string]interface{}
 		var mCands []map[string]interface{}
-		for _, c := range session.GetCandidates() {
+		var offer string
+		var candidates []webrtc.ICECandidateInit
+		if session != nil {
+			offer = session.RawOffer()
+			candidates = session.GetCandidates()
+		}
+		for _, c := range candidates {
 			mCands = append(mCands, map[string]interface{}{
 				"candidate":     c.Candidate,
 				"sdpMid":        c.SDPMid,
@@ -1106,17 +1142,33 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		pushRelayState := func() error {
 			pushCtx, pushCancel := context.WithTimeout(mainCtx, 10*time.Second)
 			defer pushCancel()
-			return relClient.PushState(pushCtx, session.RawOffer(), mCands, map[string]interface{}{
+			meta := map[string]interface{}{
 				"name":            fileName,
 				"size":            fileSize,
 				"mime":            "application/octet-stream",
 				"relay_encrypted": len(relClient.Key) == 32,
 				"frames":          relayFrameFormat(relClient),
-			}, mIceServers)
+			}
+			// A plain (Fast mode) session shows the relay the file anyway, so
+			// its digest can be listed too; an encrypted one keeps it inside
+			// the encrypted stream.
+			if len(relClient.Key) == 0 && digest != nil {
+				if sum := digest.Hex(); sum != "" {
+					meta["sha256"] = sum
+				}
+			}
+			return relClient.PushState(pushCtx, offer, mCands, meta, mIceServers)
 		}
 		errPush := pushRelayState()
 		if errPush != nil {
 			fmt.Fprintf(os.Stderr, "  warn: Relay PushState failed (%v)\n", errPush)
+		}
+		if len(relClient.Key) == 0 && digest != nil {
+			go func() {
+				if _, errDigest := digest.Wait(); errDigest == nil && mainCtx.Err() == nil {
+					_ = pushRelayState()
+				}
+			}()
 		}
 
 		// Poll for answer and download commands with exponential backoff
@@ -1159,7 +1211,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				}
 				retryAttempt = 0
 				if cmd.Action == "answer" {
-					session.ProvideAnswer(cmd.Answer)
+					if session != nil {
+						session.ProvideAnswer(cmd.Answer)
+					}
 				} else if cmd.Action == "download" {
 					if cmd.Offset > 0 {
 						fmt.Printf("\n  [Relay] Bridge active! Resuming transfer from offset %d...\n", cmd.Offset)
@@ -1355,6 +1409,9 @@ func printHelp() {
 
   OPTIONS:
     --no-relay           Do not use the hosted relay (same as --relay none)
+    --fast               Fast mode, NOT private: the relay carries the file
+                         unencrypted and WebRTC is skipped. Use it only for
+                         files you would be fine posting publicly.
     --relay <url>        Relay to use as a fallback (default %s)
                          Accepts none, off or disabled to turn it off
     --receiver <url>     Custom receiver page URL (alias --receiver-url)
@@ -1395,6 +1452,7 @@ func printHelp() {
 
 func dimStr(s string) string   { return ui.Colorize("\033[2m", s) }
 func greenStr(s string) string { return ui.Colorize("\033[32m", s) }
+func redStr(s string) string   { return ui.Colorize("\033[1;31m", s) }
 
 func extractKeyFromURL(u *url.URL) string {
 	if k := u.Query().Get("k"); k != "" {
@@ -1718,6 +1776,14 @@ func downloadFile(code string, keyOverride ...string) error {
 		fmt.Printf("  %s\n", dimStr("SHA-256 not checked (the sender did not send one)"))
 	}
 	return nil
+}
+
+var errFastModeNoWebRTC = errors.New("fast mode: WebRTC skipped")
+
+func printFastModeWarning() {
+	fmt.Printf("\n  %s\n", redStr("FAST MODE · NOT PRIVATE"))
+	fmt.Printf("  %s\n", redStr("The relay service can see this file. Use it only for files you would be fine posting publicly."))
+	fmt.Printf("  %s\n\n", dimStr("Leave out --fast for end-to-end encryption."))
 }
 
 // relayFrameFormat is the encrypted frame format the relay client sends,

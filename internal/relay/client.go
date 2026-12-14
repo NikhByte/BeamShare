@@ -78,6 +78,10 @@ type Client struct {
 	// and supplies the whole-file SHA-256 for the closing frame. The sender
 	// must also put "frames": FrameFormatBound in the session metadata.
 	Digest func() ([]byte, error)
+
+	// FullWindow starts chunked uploads with DataPipeline chunks in flight
+	// instead of one (Fast mode).
+	FullWindow bool
 }
 
 // encryptFrom wraps reader in the frame format this client sends. offset is

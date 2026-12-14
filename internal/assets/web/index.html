@@ -117,6 +117,7 @@
           <span class="file-size" id="file-size">—</span>
           <span class="file-badge" id="file-mime">—</span>
         </div>
+        <p class="fast-warning hidden" id="fast-warning" role="note"><strong>Fast · not private.</strong> The relay service can see this file. The sender chose this for a file they are fine sharing publicly.</p>
         <p class="lede">Nothing is stored on a server. Keep this tab open until it finishes.</p>
         <div class="actions actions-end">
           <button class="btn-download" id="btn-download" aria-label="Download file">
@@ -188,6 +189,11 @@
         <h1 class="headline state-label done-label" id="done-title">Transfer complete</h1>
         <p class="lede" id="done-sub">—</p>
         <div class="done-meta" id="done-meta"></div>
+        <div class="verify-box hidden" id="verify-box">
+          <button class="btn-link" id="btn-verify-file" type="button">Check the downloaded file (SHA-256)</button>
+          <input type="file" id="verify-file-input" class="hidden" />
+          <p class="hint" id="verify-result" role="status"></p>
+        </div>
 
         <div id="done-share-container" class="share-box hidden">
           <p class="hint">Other devices can scan this QR to receive your file:</p>
@@ -230,6 +236,10 @@
           <div class="file-icon-wrap" id="sender-file-icon-wrap" aria-hidden="true"></div>
           <span class="file-size" id="sender-file-size">—</span>
         </div>
+        <label class="fast-toggle" for="sender-fast-mode">
+          <input type="checkbox" id="sender-fast-mode" />
+          <span><strong>Fast · not private.</strong> Skip encryption and the direct connection; the file goes through the relay as is, and the relay service can see it. Use it only for files you would be fine posting publicly.</span>
+        </label>
         <div class="actions actions-end">
           <button class="btn-download" id="btn-start-share"><span class="btn-text">Start P2P sharing</span></button>
           <button class="btn-again" id="btn-cancel-share">Cancel</button>
@@ -238,6 +248,7 @@
 
       <!-- Send tab: link and progress -->
       <div id="state-send-sharing" class="state hidden" aria-live="polite">
+        <p class="fast-warning hidden" id="send-fast-warning" role="note"><strong>Fast · not private.</strong> The relay service can see this file.</p>
         <div id="send-link-section" class="share-box">
           <div class="qr-tile">
             <canvas id="send-qr-canvas" width="180" height="180"></canvas>

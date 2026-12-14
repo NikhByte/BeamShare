@@ -88,6 +88,7 @@ direct WebRTC first, and file bytes go through the relay only when both fail.
 | Flag | Meaning |
 |---|---|
 | `--no-relay` | Do not use the relay (same as `--relay none`) |
+| `--fast` | Fast mode, **not private**: the relay carries the file unencrypted and WebRTC is skipped. Use it only for files you would be fine posting publicly |
 | `--relay <url>` | Relay to use as a fallback (default `https://beamshare.onrender.com`) |
 | `--receiver <url>`, `--receiver-url <url>` | Custom receiver page URL |
 | `--key <key>`, `-k <key>` | Decryption key for `beam receive` |
@@ -113,6 +114,11 @@ direct WebRTC first, and file bytes go through the relay only when both fail.
 | Direct WebRTC from the CLI | WebRTC's own DTLS transport encryption, but no extra BeamShare layer; the CLI data channel carries the file as plain frames inside it |
 | LAN HTTP (`http://192.168.x.x:port`) | **No.** Plain HTTP; anyone on the same network who can see the traffic can read the file. The session token in the link limits who can request it. |
 | Via the relay | Yes, AES-256-GCM end to end. The key is in the link's `#k=` fragment, so the relay never sees it. |
+| Via the relay in Fast mode (`beam send --fast`, or the "Fast · not private" switch in the browser sender) | **No.** Only HTTPS to the relay. The relay service and its hosts can read the file, and anyone with the link can download it while the sender is running. Both ends show a red "Fast · not private" label. |
+
+### Fast mode
+
+Fast mode is for files you would be fine posting publicly. It skips WebRTC (no STUN, offer or answer), sends the file through the relay without end-to-end encryption, starts with 4 relay chunks in flight, and hands the download to the browser's own download manager, which keeps going when a phone screen locks. It keeps HTTPS, the session token and the SHA-256: because the page cannot read a file the browser saved, the done screen has a "Check the downloaded file" button that hashes the file you pick and compares it with the sender's. Encryption is not what limits speed (measured: AES-GCM runs far faster than the relay), so Fast mode is about starting sooner and surviving a locked phone, not about more MB/s. That gain has not been measured on real devices.
 
 ## Checking the received file
 

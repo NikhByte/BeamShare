@@ -72,6 +72,16 @@ func NewWindow(max int, now time.Time) *Window {
 	return &Window{max: max, size: 1, levelAt: now}
 }
 
+// NewFullWindow returns a window that starts with max chunks in flight, for
+// a sender that chose speed over caution (Fast mode). A failure still drops
+// it to one, and it grows back like any window.
+func NewFullWindow(max int, now time.Time) *Window {
+	w := NewWindow(max, now)
+	w.size = w.max
+	w.frozen = true
+	return w
+}
+
 // Size is the number of chunks that may be in flight.
 func (w *Window) Size() int { return w.size }
 
@@ -178,7 +188,10 @@ func (c *Client) UploadChunkedAtOffset(ctx context.Context, reader io.Reader, of
 		maxWindow = 1
 	}
 	window := NewWindow(maxWindow, time.Now())
-	stats.MaxWindow = 1
+	if c.FullWindow {
+		window = NewFullWindow(maxWindow, time.Now())
+	}
+	stats.MaxWindow = window.Size()
 	results := make(chan chunkResult, maxWindow)
 	inFlight := map[int64]*uploadChunk{}
 	var resend []*uploadChunk

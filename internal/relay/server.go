@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -1896,7 +1897,9 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	sess.mu.Lock()
 	var totalSize int64
 	var relayEncrypted bool
+	var fileName string
 	if sess.Meta != nil {
+		fileName, _ = sess.Meta["name"].(string)
 		if sVal, ok := sess.Meta["size"].(int64); ok {
 			totalSize = sVal
 		} else if fVal, ok := sess.Meta["size"].(float64); ok {
@@ -1919,6 +1922,25 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, "Range Not Satisfiable", http.StatusRequestedRangeNotSatisfiable)
 		return
+	}
+
+	// A plain (Fast mode) session can be handed to the browser's own download
+	// manager: dl=1 names the file and gives its length, so the browser shows
+	// progress and notices a cut-short download.
+	nativeDownload := !relayEncrypted && r.URL.Query().Get("dl") == "1"
+	if nativeDownload {
+		name := strings.TrimSpace(fileName)
+		if name == "" {
+			name = "download.bin"
+		}
+		if cd := mime.FormatMediaType("attachment", map[string]string{"filename": name}); cd != "" {
+			w.Header().Set("Content-Disposition", cd)
+		} else {
+			w.Header().Set("Content-Disposition", "attachment")
+		}
+		if !hasRange && totalSize > 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(totalSize, 10))
+		}
 	}
 
 	var offset int64

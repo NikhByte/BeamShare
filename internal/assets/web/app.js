@@ -2518,6 +2518,14 @@ function init() {
   setMode('connecting', 'Connecting…');
 
   document.getElementById('btn-download')?.addEventListener('click', startHTTPDownload);
+  document.getElementById('btn-verify-file')?.addEventListener('click', () => {
+    document.getElementById('verify-file-input')?.click();
+  });
+  document.getElementById('verify-file-input')?.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) verifyPickedFile(file);
+    e.target.value = '';
+  });
   document.getElementById('btn-upload-trigger')?.addEventListener('click', () => {
     document.getElementById('file-upload-input')?.click();
   });
@@ -2704,7 +2712,8 @@ async function bootstrap() {
     try {
       setLoadingSub('Attempting direct local connection…');
       const controller = new AbortController();
-      const timeoutMs = (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) ? 10 : 1500;
+      // Fast mode does not wait long for the LAN before going to the relay.
+      const timeoutMs = (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) ? 10 : (isFastLink() ? 800 : 1500);
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
       
       const res = await authFetch(apiPath('/api/meta', localURL), { signal: controller.signal }, localURL);
@@ -2722,7 +2731,8 @@ async function bootstrap() {
 
   // On a plain-HTTP LAN page the sender's HTTP download is already direct, and
   // only a native browser download can stream it to disk there.
-  const skipWebRTC = isInsecureContext() && !isRelayPage();
+  // Fast mode skips WebRTC altogether.
+  const skipWebRTC = (isInsecureContext() && !isRelayPage()) || isFastLink();
   if (isWebRTCMode && typeof RTCPeerConnection !== 'undefined' && !skipWebRTC) {
     setLoadingSub('Connecting WebRTC signaling tunnel…');
     try {
@@ -2873,6 +2883,31 @@ function canUseNativeLANDownload() {
     !!currentFile && currentFile.size !== -1;
 }
 
+// A Fast mode link (fast=1, no key) asks for speed over privacy: no WebRTC,
+// and the file goes straight to the browser's own download manager, which
+// keeps going when the phone locks.
+function isFastLink() {
+  const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
+  return params.get('fast') === '1' && !extractKeyFragment((typeof window !== 'undefined' && window.location) ? window.location.hash : '');
+}
+
+function canUseNativeDownload() {
+  if (canUseNativeLANDownload()) return true;
+  return isFastLink() && !shouldDecryptTransport('http') && !!currentFile && currentFile.size !== -1;
+}
+
+function nativeDownloadURL() {
+  const href = apiPath('/api/download');
+  if (!isRelayPage() || isDirectLocalBackendActive()) return href;
+  try {
+    const u = new URL(href, window.location.href);
+    u.searchParams.set('dl', '1');
+    return u.toString();
+  } catch (_) {
+    return href + (href.includes('?') ? '&' : '?') + 'dl=1';
+  }
+}
+
 // transportLabel names the path a transfer uses, for the status line.
 function transportLabel(transport) {
   if (transport === 'webrtc') return 'Direct';
@@ -2945,16 +2980,68 @@ async function sweepStaleOPFSTempFiles(now = Date.now()) {
 function startNativeLANDownload() {
   clearSavedResumeState();
   startTime = Date.now();
-  const a = Object.assign(document.createElement('a'), { href: apiPath('/api/download'), download: currentFile.name, rel: 'noopener' });
+  const viaRelay = isRelayPage() && !isDirectLocalBackendActive();
+  const label = viaRelay ? 'Via relay, not encrypted (browser download)' : 'LAN HTTP (browser download)';
+  const a = Object.assign(document.createElement('a'), { href: nativeDownloadURL(), download: currentFile.name, rel: 'noopener' });
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { if (a.parentNode) a.parentNode.removeChild(a); }, 5000);
-  setMode('http', 'LAN');
-  showDone(currentFile.name, currentFile.size, 'LAN HTTP (browser download)', 'unchecked');
+  setMode('http', viaRelay ? 'Via relay' : 'LAN');
+  showDone(currentFile.name, currentFile.size, label, 'unchecked');
   const doneTitle = document.getElementById('done-title');
   if (doneTitle) doneTitle.textContent = 'Download started';
   const doneMeta = document.getElementById('done-meta');
-  if (doneMeta) doneMeta.innerHTML = '<span>LAN HTTP (browser download)</span><span>Your browser is saving the file. Check its downloads.</span>';
+  if (doneMeta) {
+    doneMeta.innerHTML = '';
+    for (const text of [label, 'Your browser is saving the file. Check its downloads.']) {
+      const span = document.createElement('span');
+      span.textContent = text;
+      doneMeta.appendChild(span);
+    }
+  }
+  const verifyBox = document.getElementById('verify-box');
+  if (verifyBox) verifyBox.classList.remove('hidden');
+  setVerifyResult('');
+}
+
+function setVerifyResult(text, state) {
+  const el = document.getElementById('verify-result');
+  if (!el) return;
+  el.textContent = text;
+  if (state) el.dataset.result = state;
+  else delete el.dataset.result;
+}
+
+// After a browser-managed download the page cannot read the file itself, so
+// the user can pick it to compare its SHA-256 with the sender's.
+async function verifyPickedFile(file) {
+  if (!file) return null;
+  setVerifyResult('Checking…');
+  try {
+    if (currentFile) currentFile.sha256 = null; // ask the sender again
+    const [actual, expected] = await Promise.all([sha256OfBlob(file), fetchSenderDigest()]);
+    if (!expected) {
+      setVerifyResult('The sender has not shared a SHA-256 for this file, so it cannot be checked.', 'unchecked');
+      return 'unchecked';
+    }
+    if (compareDigestsSafe(expected, actual)) {
+      setVerifyResult('SHA-256 matches the sender\'s file.', 'match');
+      return 'match';
+    }
+    setVerifyResult('SHA-256 does not match: this is a different file, or it arrived damaged.', 'mismatch');
+    return 'mismatch';
+  } catch (err) {
+    setVerifyResult(`Could not check the file: ${err.message}`, 'error');
+    return 'error';
+  }
+}
+
+function compareDigestsSafe(expectedHex, actualHex) {
+  try {
+    return compareDigests(expectedHex, actualHex) === 'match';
+  } catch (_) {
+    return false;
+  }
 }
 
 function shouldDecryptTransport(transport) {
@@ -3089,7 +3176,7 @@ async function finishReceivedFile({ swPipePort, hasher, senderDigest }) {
 async function startHTTPDownload() {
   if (!currentFile) return;
 
-  if (canUseNativeLANDownload()) {
+  if (canUseNativeDownload()) {
     startNativeLANDownload();
     return;
   }
@@ -3988,6 +4075,8 @@ function renderFileCard(meta) {
   document.getElementById('file-size').textContent = formatBytes(meta.size);
   document.getElementById('file-mime').textContent = mimeLabel(meta.mime);
   document.getElementById('file-icon-wrap').innerHTML = mimeIcon(meta.mime);
+  const fastWarning = document.getElementById('fast-warning');
+  if (fastWarning) fastWarning.classList.toggle('hidden', !isFastLink());
 }
 
 function triggerSave(blob, name) {
@@ -4016,6 +4105,8 @@ function appendTerminalText(text) {
 // 'unchecked', or undefined where a check does not apply (uploads, live logs).
 function showDone(name, size, mode, integrity) {
   clearSavedResumeState();
+  const verifyBox = document.getElementById('verify-box');
+  if (verifyBox) verifyBox.classList.add('hidden');
   const doneSub = document.getElementById('done-sub');
   if (doneSub) doneSub.textContent = `${name} · ${formatBytes(size)}`;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -4191,6 +4282,8 @@ function renderClientQRCode(text, imgElement) {
 // ── Web Sender States & Functions ──
 let senderFile = null;
 let senderPeerConnection = null;
+let senderFastMode = false; // "Fast · not private": plain relay, no WebRTC
+let senderFileDigest = null; // hex SHA-256 of senderFile, Fast mode only
 let senderDataChannel = null;
 let senderSessionID = null;
 let senderControlToken = null;
@@ -4248,10 +4341,22 @@ async function startSenderSharing() {
     senderRelayPipeline = Math.max(0, parseInt(regData.data_pipeline, 10) || 0);
     const sessionID = senderSessionID;
     const controlToken = senderControlToken;
+    const fast = typeof document !== 'undefined' && !!document.getElementById('sender-fast-mode')?.checked;
+    senderFastMode = fast;
+    const senderMeta = () => {
+      const meta = {
+        name: senderFile ? senderFile.name : 'file.bin',
+        size: senderFile ? senderFile.size : 0,
+        mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream',
+        relay_encrypted: !fast
+      };
+      // A plain session shows the relay the file anyway, so the digest can
+      // be listed for the receiver to check a browser-managed download.
+      if (fast && senderFileDigest) meta.sha256 = senderFileDigest;
+      return meta;
+    };
+    senderFileDigest = null;
 
-    setLoadingSub('Creating WebRTC peer connection…');
-    senderPeerConnection = new RTCPeerConnection({ iceServers: getIceServers({}) });
-    
     const localCandidates = [];
     let senderStatePublished = false;
     const publishCandidateUpdate = () => {
@@ -4273,6 +4378,9 @@ async function startSenderSharing() {
       }, 50);
     };
 
+    if (!fast) {
+    setLoadingSub('Creating WebRTC peer connection…');
+    senderPeerConnection = new RTCPeerConnection({ iceServers: getIceServers({}) });
     senderPeerConnection.onicecandidate = (e) => {
       if (e.candidate) {
         localCandidates.push(e.candidate.toJSON());
@@ -4294,26 +4402,36 @@ async function startSenderSharing() {
       (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) ? 10 : 750,
       { preferPublic: true }
     );
+    } else {
+      senderPeerConnection = null;
+      senderDataChannel = null;
+    }
 
-
-    setLoadingSub('Publishing SDP offer to relay…');
+    setLoadingSub(fast ? 'Publishing the file details to the relay…' : 'Publishing SDP offer to relay…');
     const stateRes = await safeFetch(`${backend}/relay/state?session=${sessionID}`, {
       method: 'POST',
       headers: senderRelayHeaders({ 'Content-Type': 'application/json' }, controlToken),
       body: JSON.stringify({
-        offer: senderPeerConnection.localDescription.sdp,
+        offer: senderPeerConnection ? senderPeerConnection.localDescription.sdp : '',
         candidates: localCandidates,
-        meta: {
-          name: senderFile ? senderFile.name : 'file.bin',
-          size: senderFile ? senderFile.size : 0,
-          mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream',
-          relay_encrypted: true
-        }
+        meta: senderMeta()
       })
     });
     if (!stateRes.ok) throw new Error(`Publish state failed: HTTP ${stateRes.status}`);
     senderStatePublished = true;
     publishCandidateUpdate();
+    if (fast && senderFile && !(typeof window !== 'undefined' && window.__BEAM_TEST_ENV__)) {
+      const fileForDigest = senderFile;
+      sha256OfBlob(fileForDigest).then(async (hex) => {
+        if (shareGeneration !== senderShareGeneration || senderFile !== fileForDigest) return;
+        senderFileDigest = hex;
+        await safeFetch(`${backend}/relay/state?session=${sessionID}`, {
+          method: 'POST',
+          headers: senderRelayHeaders({ 'Content-Type': 'application/json' }, controlToken),
+          body: JSON.stringify({ meta: senderMeta() })
+        });
+      }).catch((err) => console.warn('Could not publish the file digest:', err));
+    }
 
     const baseOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
     const shareURL = new URL(baseOrigin);
@@ -4322,6 +4440,11 @@ async function startSenderSharing() {
     // name the backend when it differs, to keep the QR code less dense.
     const derivedBackend = baseOrigin.includes('vercel.app') ? 'https://beamshare.onrender.com' : baseOrigin;
     if (backend !== derivedBackend) shareURL.searchParams.set('backend', backend);
+    if (fast) {
+      // No key and no WebRTC: the receiver downloads the plain relay stream.
+      shareURL.searchParams.set('fast', '1');
+      senderEncryptionKey = null;
+    } else {
     shareURL.searchParams.set('mode', 'webrtc');
     shareURL.searchParams.set('enc', 'all');
 
@@ -4337,6 +4460,9 @@ async function startSenderSharing() {
       .replace(/\//g, '_')
       .replace(/=+/g, '');
     shareURL.hash = `k=${keyB64}`;
+    }
+    const fastNote = document.getElementById('send-fast-warning');
+    if (fastNote) fastNote.classList.toggle('hidden', !fast);
 
     const urlInput = document.getElementById('send-url-input');
     if (urlInput) urlInput.value = shareURL.href;
@@ -4349,7 +4475,7 @@ async function startSenderSharing() {
     const statusLabel = document.getElementById('send-status-label');
     if (statusLabel) statusLabel.textContent = "Waiting for receiver…";
 
-    setMode('sender', 'P2P Sender Mode');
+    setMode('sender', fast ? 'Fast · not private' : 'P2P Sender Mode');
     setState('send-sharing');
 
     if (!(typeof window !== 'undefined' && window.__BEAM_TEST_ENV__)) {
@@ -4798,7 +4924,7 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
     };
 
     if (senderRelayDataChunks && typeof fetch === 'function') {
-      await sendFileToRelayInChunks(backend, sessionID, relayToken, updateUploadUI);
+      await sendFileToRelayInChunks(backend, sessionID, relayToken, updateUploadUI, senderRelayPipeline, { fullWindow: senderFastMode });
       if (!senderAborted) document.getElementById('send-status-label').textContent = "Transfer Complete!";
       return;
     }
@@ -4961,6 +5087,12 @@ class RelayWindow {
     this.levelAt = now;
     this.levelBytes = 0;
   }
+  // Fast mode: start with every chunk the relay allows in flight. A failure
+  // still drops back to one.
+  startFull() {
+    this.size = this.max;
+    this.frozen = true;
+  }
   success(bytes, now) {
     this.streak++;
     this.levelBytes += bytes;
@@ -5006,6 +5138,7 @@ async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgres
   const total = senderFile.size;
   const numbered = maxWindow > 0;
   const win = new RelayWindow(numbered ? maxWindow : 1, Date.now());
+  if (options.fullWindow) win.startFull();
   let nextOffset = 0;
   let nextSeq = 0;
   let chunkBytes = RELAY_CHUNK_MIN_BYTES;
@@ -5401,6 +5534,10 @@ if (typeof module !== 'undefined' && module.exports) {
     isRelayReverseUploadDisabled,
     isInsecureContext,
     canUseNativeLANDownload,
+    canUseNativeDownload,
+    isFastLink,
+    nativeDownloadURL,
+    verifyPickedFile,
     transportLabel,
     httpModeDesc,
     opfsCleanupDelay,
