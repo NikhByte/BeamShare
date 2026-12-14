@@ -1626,6 +1626,15 @@ class SequentialChunkQueue {
     this._startProcessing();
   }
 
+  // abandon drops what is still queued and waits for the write in flight, so
+  // the storage can be handed to another transport.
+  async abandon() {
+    if (!this.error) this.error = new Error('queue abandoned');
+    this.queue.length = 0;
+    this.totalBytes = 0;
+    while (this.isProcessing) await new Promise(r => setTimeout(r, 10));
+  }
+
   drain() {
     if (this.queue.length === 0 && this.isEOF && !this.isProcessing && !this.isDrained && !this.error) {
       this.isDrained = true;
@@ -2104,6 +2113,12 @@ let wakeLockWanted = false;
 let retryWaiters = [];
 
 class DownloadInterruptedError extends Error {}
+
+// WebRTCFailoverError: the direct channel died or stalled after the transfer
+// had started; the caller carries on over HTTP/relay from the bytes saved.
+class WebRTCFailoverError extends Error {}
+// No data on an open channel for this long (page visible) means it is stuck.
+const WEBRTC_STALL_MS = 8000;
 
 // responseContinuesAt tells whether a response to a ranged request starts at
 // offset: 206 for a plain range, or 200 with X-Beam-Range-Start for an
@@ -2749,6 +2764,13 @@ async function bootstrap() {
       return;
     } catch (err) {
       console.warn('WebRTC failed, falling back to HTTP:', err);
+      if (err instanceof WebRTCFailoverError && currentFile) {
+        // The transfer was under way: carry on over HTTP/relay, from the
+        // bytes already saved when the file target allows it.
+        setDownloadNotice('Direct connection lost. Continuing through the relay…');
+        await startHTTPDownload();
+        return;
+      }
     }
   }
 
@@ -3841,6 +3863,36 @@ function captureIncomingDataChannel(peerConnection) {
 }
 
 // ── WebRTC P2P mode ───────────────────────────────────────────────────────────
+// releaseStorageForFailover frees the download target so the HTTP path can
+// open it again. An OPFS partial file is kept (HTTP resumes from it); every
+// other target cannot be appended to, so it is discarded and HTTP starts over.
+async function releaseStorageForFailover() {
+  if (useOPFS && receivedBytes > 0) {
+    saveProgressNow();
+    if (diskWritableStream && typeof diskWritableStream.close === 'function') {
+      try { await diskWritableStream.close(); } catch (_) {}
+    }
+  } else {
+    clearSavedResumeState();
+    if (activeSWPipePort) {
+      try { activeSWPipePort.postMessage({ type: 'ABORT', reason: 'switching transport' }); } catch (_) {}
+      try { activeSWPipePort.close(); } catch (_) {}
+    }
+    if (diskWritableStream && typeof diskWritableStream.abort === 'function') {
+      try { await diskWritableStream.abort(); } catch (_) {}
+    }
+    if (useIndexedDB) { try { await clearIDB(); } catch (_) {} }
+    if (useOPFS) removeOPFSTempFile(activeOPFSFileName || 'beam_temp');
+    activeOPFSFileName = "";
+  }
+  activeSWPipePort = null;
+  diskWritableStream = null;
+  diskFileHandle = null;
+  useIndexedDB = false;
+  useOPFS = false;
+  receivedChunks = [];
+}
+
 // Race WebRTC against the HTTP path: once /api/meta has answered, the file can
 // already be fetched over HTTP, so WebRTC only gets a short budget from then on.
 async function raceWebRTCAgainstHTTP(channelPromise, httpReadyPromise, budgetMs = WEBRTC_RACE_BUDGET_MS) {
@@ -4092,8 +4144,24 @@ async function startWebRTC() {
 
     const webrtcHasher = initialOffset === 0 ? new Sha256() : null;
     let webrtcIntegrity;
+    let webrtcQueue = null;
+    let stallWatch = null;
+    try {
     await new Promise((resolve, reject) => {
       dc.binaryType = 'arraybuffer';
+      let transferFailed = false;
+      let lastDataAt = Date.now();
+      let failedOver = false;
+      const failOver = (reason) => {
+        if (failedOver || transferFailed) return;
+        failedOver = true;
+        transferFailed = true;
+        reject(new WebRTCFailoverError(reason));
+      };
+      stallWatch = setInterval(() => {
+        const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+        if (visible && Date.now() - lastDataAt > WEBRTC_STALL_MS) failOver('direct channel stalled');
+      }, 1000);
       let offsetSent = false;
       const sendOffset = () => {
         if (offsetSent) return;
@@ -4115,7 +4183,6 @@ async function startWebRTC() {
       }
 
       let msgChain = Promise.resolve();
-      let transferFailed = false;
 
       const chunkQueue = new SequentialChunkQueue({
         highWatermark: 16 * 1024 * 1024,
@@ -4153,6 +4220,7 @@ async function startWebRTC() {
           }
         }
       });
+      webrtcQueue = chunkQueue;
       const frameParser = decryptionKey ? new AESGCMFrameParser(decryptionKey, (decValue) => {
         chunkQueue.enqueue(decValue);
       }) : null;
@@ -4160,6 +4228,7 @@ async function startWebRTC() {
       let senderDigest = null;
 
       dc.onmessage = (e) => {
+        lastDataAt = Date.now();
         msgChain = msgChain.then(async () => {
           if (transferFailed) {
             return;
@@ -4202,11 +4271,24 @@ async function startWebRTC() {
         });
       };
 
-      dc.onerror = (e) => reject(new Error('data channel error: ' + e));
+      dc.onerror = () => failOver('direct channel error');
       dc.onclose = () => {
-        if (receivedBytes < totalBytes) reject(new Error('channel closed early'));
+        if (receivedBytes < totalBytes) failOver('direct channel closed early');
       };
     });
+    } catch (err) {
+      if (err instanceof WebRTCFailoverError) {
+        try { dc.close(); } catch (_) {}
+        try { pc.close(); } catch (_) {}
+        if (webrtcQueue) await webrtcQueue.abandon();
+        await releaseStorageForFailover();
+        checkResumeState();
+        err.resumeFrom = initialOffset;
+      }
+      throw err;
+    } finally {
+      if (stallWatch) clearInterval(stallWatch);
+    }
 
     let modeDesc = diskWritableStream ? (useOPFS ? 'Direct WebRTC (OPFS)' : 'Direct WebRTC (Direct Disk)') : (swPipePort ? 'Direct WebRTC (SW Pipe)' : (useIndexedDB ? 'Direct WebRTC (IndexedDB)' : 'Direct WebRTC (RAM Blob)'));
     showDone(currentFile.name, currentFile.size, modeDesc, webrtcIntegrity);
@@ -5956,6 +6038,8 @@ if (typeof module !== 'undefined' && module.exports) {
     renderClientQRCode,
     captureIncomingDataChannel,
     raceWebRTCAgainstHTTP,
+    WebRTCFailoverError,
+    releaseStorageForFailover,
     sanitizeReverseFilename
   };
 }
