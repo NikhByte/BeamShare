@@ -953,7 +953,7 @@ func TestWebRTC_SenderDeduplicationAndChecksum(t *testing.T) {
 
 		dc.OnClose(func() {
 			pauseCtrl.Close()
-			streamCtrl.Cancel()
+			streamCtrl.Stop()
 		})
 
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -2027,4 +2027,47 @@ func TestDownloadFile_KeyScenarios(t *testing.T) {
 			t.Fatalf("expected '0123456789', got '%s'", string(downloaded))
 		}
 	})
+}
+
+// The documented --key/-k flag must reach the download when the link has no #k= fragment.
+func TestReceive_UsesKeyFlag(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(200 - i)
+	}
+	plain := []byte("payload decrypted with the key from --key")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/meta", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(server.FileMeta{Name: "test_keyflag.txt", Size: int64(len(plain))})
+	})
+	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+		enc, err := relay.NewEncryptingReader(bytes.NewReader(plain), key)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		io.Copy(w, enc)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	defer os.Remove("received_test_keyflag.txt")
+
+	oldKey := keyFlag
+	defer func() { keyFlag = oldKey }()
+	args, _, _ := parseFlags([]string{"receive", "http://example.com/?backend=" + ts.URL, "--key", base64.URLEncoding.EncodeToString(key)})
+	if len(args) != 2 || args[0] != "receive" {
+		t.Fatalf("unexpected args after parseFlags: %v", args)
+	}
+
+	if err := receive(args[1]); err != nil {
+		t.Fatalf("receive with --key failed: %v", err)
+	}
+	got, err := os.ReadFile("received_test_keyflag.txt")
+	if err != nil {
+		t.Fatalf("read received file: %v", err)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatalf("got %q, want %q", got, plain)
+	}
 }

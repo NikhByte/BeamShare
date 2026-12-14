@@ -133,16 +133,6 @@ type p2pFileStreamController struct {
 	stopped      bool
 }
 
-func (c *p2pFileStreamController) Cancel() {
-	c.mu.Lock()
-	cancel := c.streamCancel
-	c.streamCancel = nil
-	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 func (c *p2pFileStreamController) Stop() {
 	c.mu.Lock()
 	c.stopped = true
@@ -1359,8 +1349,14 @@ func extractKeyFromURL(u *url.URL) string {
 	return ""
 }
 
+// receive downloads code, using the --key/-k value when the link carries no
+// key of its own.
+func receive(code string) error {
+	return downloadFile(code, keyFlag)
+}
+
 func runReceive(code string) {
-	err := downloadFile(code)
+	err := receive(code)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\n  ❌ Download failed: %v\n", err)
 		os.Exit(1)
@@ -1619,37 +1615,4 @@ func downloadFile(code string, keyOverride ...string) error {
 
 	fmt.Printf("\n\n  ✅ Saved to %s\n", outName)
 	return nil
-}
-
-// sanitizeFilename cleans and strips directory path components from a filename, ensuring
-// cross-platform safety across both Unix and Windows path separators.
-func sanitizeFilename(rawFilename string) string {
-	// Normalize Windows backslashes to forward slashes for cross-platform handling
-	normalized := strings.ReplaceAll(rawFilename, "\\", "/")
-	cleanBase := filepath.Base(filepath.Clean(normalized))
-	cleanBase = strings.Trim(cleanBase, "\x00./\\")
-	if cleanBase == "" || cleanBase == "." || cleanBase == ".." {
-		cleanBase = "upload.bin"
-	}
-	return cleanBase
-}
-
-// verifyPathInOutputDir verifies that targetPath resides strictly within outputDir without path traversal.
-func verifyPathInOutputDir(targetPath, outputDir string) bool {
-	absOutput, err := filepath.Abs(outputDir)
-	if err != nil {
-		return false
-	}
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return false
-	}
-	rel, err := filepath.Rel(absOutput, absTarget)
-	if err != nil {
-		return false
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "..\\") || filepath.IsAbs(rel) {
-		return false
-	}
-	return true
 }

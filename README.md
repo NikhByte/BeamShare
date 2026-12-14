@@ -126,8 +126,8 @@ Only security controls verified in the codebase are listed below:
 - **Strict CORS & Private Network Access (PNA) Isolation**: `internal/server/server.go` restricts `Access-Control-Allow-Origin` to exact local/LAN origins and handles PNA preflight headers.
 - **Transport-scoped AES-256-GCM Encryption**: Browser-sender WebRTC and relay HTTP payloads use 32-byte AES-GCM framing. CLI direct WebRTC and local HTTP fallback are currently plaintext; the share key is passed in the URL hash fragment (`#k=...`), which browsers do not send to servers. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
 - **Bounded Frame Allocation**: `DecryptingReader` enforces a 128KB maximum frame size limit before allocating buffers to prevent OOM crashes from malformed frame headers. (`internal/relay/crypto.go`)
-- **Filename & Path Sanitization**: Untrusted upload filenames are stripped using `filepath.Base` and cleaned before writing to disk. (`internal/server/sanitize.go`, `internal/fileutil/fileutil.go`)
-- **Offline Client-Side QR Generation**: QR codes are rendered locally in SVG/Canvas (`internal/assets/web/qrcode.min.js`, `internal/assets/web/app.js`) with no third-party API calls.
+- **Filename & Path Sanitization**: Untrusted upload filenames are stripped using `filepath.Base` and cleaned before writing to disk. (`internal/server/sanitize.go`)
+- **Offline Client-Side QR Generation**: QR codes are rendered locally in SVG/Canvas (`internal/assets/web/app.js`) with no third-party API calls.
 
 ### Known Gaps
 - **Local HTTP Plaintext**: The local `beam` HTTP server uses plain `http://` on the LAN (standard for local ephemeral servers without a trusted TLS cert), so local network sniffing of unencrypted HTTP fallback downloads is possible if WebRTC is bypassed.

@@ -4,7 +4,6 @@ const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
 const pako = require('pako');
-const qrcode = require('./qrcode.min.js');
 
 // Read index.html for DOM fixture
 const htmlPath = path.join(__dirname, 'index.html');
@@ -129,9 +128,6 @@ describe('Gaze Web Receiver Test Suite', () => {
       window.HTMLCanvasElement.prototype.toDataURL = () => 'data:image/png;base64,mock';
     }
 
-    const QRious = require('./qrious.min.js');
-    global.QRious = QRious;
-    window.QRious = QRious;
 
     // Set up global environment for app.js
     const { webcrypto } = require('node:crypto');
@@ -165,8 +161,6 @@ describe('Gaze Web Receiver Test Suite', () => {
     }
     global.pako = pako;
     window.pako = pako;
-    global.qrcode = qrcode;
-    window.qrcode = qrcode;
     window.crypto = webcrypto;
     global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
@@ -177,12 +171,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     });
     window.fetch = global.fetch;
 
-    // Load qrcode.min.js and app.js
-    const qrcodeLib1 = require('./qrcode.min.js');
-    global.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
-    window.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
-    global.qrcode = qrcodeLib1;
-    window.qrcode = qrcodeLib1;
+    // Load app.js
 
     delete require.cache[require.resolve('./app.js')];
     app = require('./app.js');
@@ -1203,9 +1192,6 @@ describe('Gaze Web Sender Test Suite', () => {
     window.btoa = global.btoa;
     window.__BEAM_TEST_ENV__ = true;
 
-    const QRious = require('./qrious.min.js');
-    window.QRious = QRious;
-    global.QRious = QRious;
 
     if (window.HTMLCanvasElement) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
@@ -1260,10 +1246,6 @@ describe('Gaze Web Sender Test Suite', () => {
     global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
 
-    const qrcodeLib2 = require('./qrcode.min.js');
-    global.generateQRCodeSVGDataURL = qrcodeLib2.generateQRCodeSVGDataURL;
-    window.generateQRCodeSVGDataURL = qrcodeLib2.generateQRCodeSVGDataURL;
-    window.qrcode = qrcodeLib2;
 
     delete require.cache[require.resolve('./app.js')];
     app = require('./app.js');

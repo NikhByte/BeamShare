@@ -1,4 +1,4 @@
-function renderQRCode(arg1, arg2, options = {}) {
+function renderQRCode(arg1, arg2) {
   let text = null;
   let targetElement = null;
   if (arguments.length === 1 && typeof arg1 === 'string') {
@@ -1041,7 +1041,6 @@ let startTime        = 0;
 let receivedBytes    = 0;
 let totalBytes       = 0;
 let receivedChunks   = [];
-let isLivePipeMode   = false;
 
 
 
@@ -1336,7 +1335,6 @@ class VirtualLogViewer {
 }
 
 let virtualViewer = null;
-let liveBacklogText  = "";
 
 let initialOffset      = 0;
 let lastSavedOffset    = 0;
@@ -1798,9 +1796,6 @@ class AESGCMFrameParser {
   }
 }
 
-// Keep the old export name for callers that used the WebRTC-specific class.
-const WebRTCStreamDecrypter = AESGCMFrameParser;
-
 // ── IndexedDB Buffering ────────────────────────────────────────────────────────
 const IDB_NAME = 'GazeTransferDB';
 const IDB_STORE = 'chunks';
@@ -1950,7 +1945,6 @@ async function getSWPipe(fileMeta) {
   }
 
   try {
-    let cancelTimeout;
     const swReady = navigator.serviceWorker.ready;
     const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('SW ready timeout')), 10000));
     const reg = await Promise.race([swReady, timeout]);
@@ -2352,8 +2346,6 @@ function resetState() {
   currentFile = null;
   receivedChunks = [];
   receivedBytes = 0;
-  isLivePipeMode = false;
-  liveBacklogText = "";
   diskWritableStream = null;
   diskFileHandle = null;
   webrtcDataChannel = null;
@@ -2486,7 +2478,6 @@ async function fetchMetaAndShowReady() {
 
     if (currentFile.size === -1) {
       // Live Pipe mode
-      isLivePipeMode = true;
       setMode('http', 'Live Log (HTTP SSE)');
       startHTTPSSE();
     } else {
@@ -3163,7 +3154,6 @@ async function startWebRTC() {
 
   if (currentFile.size === -1) {
     // ── Live log stream over WebRTC data channel ─────────────────────────────
-    isLivePipeMode = true;
     setState('livepipe');
     setMode('webrtc', 'WebRTC Live Log');
     if (virtualViewer) virtualViewer.clear();
@@ -4806,7 +4796,6 @@ if (typeof module !== 'undefined' && module.exports) {
     generateClientQRCodeDataURL,
     SequentialChunkQueue,
     AESGCMFrameParser,
-    WebRTCStreamDecrypter,
     decompressOffer,
     setState,
     renderFileCard,

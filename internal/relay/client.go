@@ -226,10 +226,6 @@ func (c *Client) ValidateKey() error {
 	return nil
 }
 
-func (c *Client) validateKey() error {
-	return c.ValidateKey()
-}
-
 // UploadData streams file data starting at the beginning of the file.
 func (c *Client) UploadData(ctx context.Context, filePath string) error {
 	return c.UploadDataAtOffset(ctx, filePath, 0)

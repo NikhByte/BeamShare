@@ -619,10 +619,6 @@ func (s *Server) Stop() {
 	s.wg.Wait()
 }
 
-func (s *Server) purgeFailedAttempts() {
-	s.SweepExpiredFailedAttempts()
-}
-
 func (s *Server) SweepExpiredSessions() {
 	type expiredEntry struct {
 		id   string
@@ -1948,23 +1944,6 @@ func (sr *seekingReader) Read(p []byte) (int, error) {
 
 		return sr.pr.Read(p)
 	}
-}
-
-func writeContext(ctx context.Context, pw *io.PipeWriter, p []byte) (n int, err error) {
-	if ctx == nil {
-		return pw.Write(p)
-	}
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			pw.CloseWithError(ctx.Err())
-		}
-	}()
-	n, err = pw.Write(p)
-	close(done)
-	return n, err
 }
 
 func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
