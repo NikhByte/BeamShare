@@ -58,13 +58,21 @@ function renderQRCode(arg1, arg2, options = {}) {
     }
       return true;
   } else if (tag === 'canvas') {
-    targetElement.width = targetElement.width || 256;
-    targetElement.height = targetElement.height || 256;
     const qrc = (typeof window !== 'undefined' && window.qrcodegen) ? window.qrcodegen : (typeof globalThis !== 'undefined' && globalThis.qrcodegen ? globalThis.qrcodegen : (typeof qrcodegen !== 'undefined' ? qrcodegen : null));
     if (qrc && qrc.QrCode) {
       try {
         const qr = qrc.QrCode.encodeText(text, qrc.QrCode.Ecc.MEDIUM);
-        renderQRToCanvas(qr, targetElement, 4);
+        // Size the bitmap to a whole number of pixels per module so the code
+        // fills the canvas. A fixed 180px bitmap left large QR versions at
+        // 2px per module in one corner, too small to scan.
+        const border = 4;
+        const modules = qr.size + border * 2;
+        const displayPx = Math.max(targetElement.clientWidth || 0, 280);
+        const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+        const cell = Math.max(2, Math.ceil((displayPx * dpr) / modules));
+        targetElement.width = modules * cell;
+        targetElement.height = modules * cell;
+        renderQRToCanvas(qr, targetElement, border);
         return true;
       } catch (e) {
         console.warn('Canvas QR rendering failed; using image fallback.', e);
@@ -976,6 +984,10 @@ function renderQRToCanvas(qr, canvas, border = 4) {
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
+// How long a receiver waits for a direct WebRTC channel before using the relay.
+// A direct path that works opens within a few seconds; waiting longer only
+// delays the fallback.
+const WEBRTC_CONNECT_TIMEOUT_MS = 10000;
 const STUN_SERVERS    = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' }
@@ -2796,6 +2808,7 @@ async function startHTTPDownload() {
 
   setState('downloading');
   updateProgress(initialOffset / totalBytes || 0);
+  if (totalBytes > 0) updateDLStats(initialOffset, totalBytes);
 
   try {
     const headers = {};
@@ -2977,13 +2990,38 @@ function captureIncomingDataChannel(peerConnection) {
   };
 
   return {
-    wait(timeoutMs = 30000) {
+    wait(timeoutMs = WEBRTC_CONNECT_TIMEOUT_MS, pc = null) {
       if (capturedChannel) return Promise.resolve(capturedChannel);
 
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('data channel timeout')), timeoutMs);
-        captured.then((channel) => {
+        let settled = false;
+        const cleanup = () => {
+          settled = true;
           clearTimeout(timer);
+          if (pc && typeof pc.removeEventListener === 'function') {
+            pc.removeEventListener('iceconnectionstatechange', onState);
+            pc.removeEventListener('connectionstatechange', onState);
+          }
+        };
+        const onState = () => {
+          if (settled) return;
+          if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') {
+            cleanup();
+            reject(new Error('WebRTC connection failed'));
+          }
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          cleanup();
+          reject(new Error('data channel timeout'));
+        }, timeoutMs);
+        if (pc && typeof pc.addEventListener === 'function') {
+          pc.addEventListener('iceconnectionstatechange', onState);
+          pc.addEventListener('connectionstatechange', onState);
+        }
+        captured.then((channel) => {
+          if (settled) return;
+          cleanup();
           resolve(channel);
         });
       });
@@ -3061,7 +3099,7 @@ async function startWebRTC() {
   const maxInitialICEWait = Number.isFinite(configuredTimeout) && configuredTimeout > 0
     ? Math.min(configuredTimeout, 1500)
     : 1500;
-  await waitForInitialICECandidate(pc, [], maxInitialICEWait);
+  await waitForInitialICECandidate(pc, [], maxInitialICEWait, { preferPublic: true });
 
   // 4. POST answer to sender.
   setWebRTCSub('Sending answer to sender…');
@@ -3074,19 +3112,36 @@ async function startWebRTC() {
   markStep('step-answer');
 
   // 5. Fetch and add ICE candidates from sender.
+  // The sender keeps publishing candidates after its offer (its STUN address
+  // often arrives later), so keep fetching them until the channel opens.
   setWebRTCSub('Exchanging ICE candidates…');
-  try {
-    const candRes  = await authFetch(apiPath('/api/signal/candidates'));
-    const cands    = await candRes.json();
-    for (const c of cands) {
-      await pc.addIceCandidate(new RTCIceCandidate(c));
+  const seenCandidates = new Set();
+  const addSenderCandidates = async () => {
+    const candRes = await authFetch(apiPath('/api/signal/candidates'));
+    const cands = await candRes.json();
+    for (const c of Array.isArray(cands) ? cands : []) {
+      const key = c && (c.candidate || JSON.stringify(c));
+      if (!key || seenCandidates.has(key)) continue;
+      seenCandidates.add(key);
+      try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (_) { /* skip a bad candidate */ }
     }
-  } catch { /* non-fatal — trickle ICE will handle it */ }
+  };
+  try { await addSenderCandidates(); } catch { /* non-fatal: retried below */ }
   markStep('step-ice');
 
-  // 6. Wait for data channel from sender.
+  // 6. Wait for data channel from sender. Give up early when ICE fails, and
+  // after WEBRTC_CONNECT_TIMEOUT_MS at most, so the relay fallback starts fast.
   setWebRTCSub('Waiting for data channel…');
-  const dc = await incomingDataChannel.wait();
+  const candidatePoll = setInterval(() => { addSenderCandidates().catch(() => {}); }, 1000);
+  let dc;
+  try {
+    dc = await incomingDataChannel.wait(WEBRTC_CONNECT_TIMEOUT_MS, pc);
+  } catch (err) {
+    try { pc.close(); } catch (_) {}
+    throw err;
+  } finally {
+    clearInterval(candidatePoll);
+  }
   markStep('step-open');
   webrtcDataChannel = dc;
 
@@ -3204,6 +3259,7 @@ async function startWebRTC() {
     setState('downloading');
     startTime     = Date.now();
     updateProgress(initialOffset / totalBytes || 0);
+    if (totalBytes > 0) updateDLStats(initialOffset, totalBytes);
 
 
     await new Promise((resolve, reject) => {
@@ -3739,6 +3795,8 @@ let senderShareGeneration = 0;
 let senderCandidatePublishTimer = null;
 let senderAborted = false;
 let senderEncryptionKey = null;
+// Set when the relay accepts the file body in several short requests.
+let senderRelayDataChunks = false;
 
 function senderRelayHeaders(extra = {}, token = senderControlToken) {
   const headers = { ...extra };
@@ -3777,6 +3835,7 @@ async function startSenderSharing() {
     const regData = await regRes.json();
     senderSessionID = regData.session;
     senderControlToken = regData.sender_token || null;
+    senderRelayDataChunks = regData.data_chunks === '1';
     const sessionID = senderSessionID;
     const controlToken = senderControlToken;
 
@@ -3822,7 +3881,8 @@ async function startSenderSharing() {
     await waitForInitialICECandidate(
       senderPeerConnection,
       localCandidates,
-      (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) ? 10 : 750
+      (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) ? 10 : 750,
+      { preferPublic: true }
     );
 
 
@@ -3848,7 +3908,10 @@ async function startSenderSharing() {
     const baseOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
     const shareURL = new URL(baseOrigin);
     shareURL.searchParams.set('s', senderSessionID);
-    shareURL.searchParams.set('backend', backend);
+    // The receiver page derives the default relay from its own origin; only
+    // name the backend when it differs, to keep the QR code less dense.
+    const derivedBackend = baseOrigin.includes('vercel.app') ? 'https://beamshare.onrender.com' : baseOrigin;
+    if (backend !== derivedBackend) shareURL.searchParams.set('backend', backend);
     shareURL.searchParams.set('mode', 'webrtc');
     shareURL.searchParams.set('enc', 'all');
 
@@ -4282,7 +4345,7 @@ async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConn
         if (!isCurrentPoll()) break;
         document.getElementById('send-link-section').classList.add('hidden');
         document.getElementById('send-progress-section').classList.remove('hidden');
-        document.getElementById('send-status-label').textContent = "Streaming via HTTP relay…";
+        document.getElementById('send-status-label').textContent = "Sending via relay…";
         await streamFileToHTTP(backend, pollSessionID, pollToken);
         break;
       } else if (data.action === 'upload') {
@@ -4324,6 +4387,14 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
       }
     };
 
+    if (senderRelayDataChunks && typeof fetch === 'function') {
+      await sendFileToRelayInChunks(backend, sessionID, relayToken, updateUploadUI);
+      if (!senderAborted) document.getElementById('send-status-label').textContent = "Transfer Complete!";
+      return;
+    }
+
+    // Older relays take the whole file in one request. The hosting edge holds
+    // that request until it ends, so the receiver sees nothing until then.
     // ReadableStream support alone does not imply streamed request-body support
     // (notably in Safari and older Firefox/Chromium releases).
     if (supportsStreamingRequestBodies() && typeof fetch === 'function') {
@@ -4371,6 +4442,9 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
         return;
       } catch (err) {
         if (!(err instanceof TypeError)) throw err;
+        // A network error after bytes were sent is a failed transfer, not a
+        // missing feature. Restarting from byte 0 would hide it.
+        if (uploadedBytes > 0) throw err;
         console.warn('Streaming request bodies unavailable; using XHR fallback', err);
         uploadedBytes = 0;
         updateUploadUI(0, totalSize);
@@ -4425,6 +4499,70 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
   } catch (err) {
     showError(`HTTP upload failed: ${err.message}`);
   }
+}
+
+const RELAY_FRAME_BYTES = 64 * 1024;
+const RELAY_CHUNK_MIN_BYTES = 256 * 1024;
+const RELAY_CHUNK_MAX_BYTES = 16 * 1024 * 1024;
+const RELAY_CHUNK_TARGET_MS = 2000;
+
+async function encryptRelayFrame(plainBuf) {
+  if (!senderEncryptionKey) return new Uint8Array(plainBuf);
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, senderEncryptionKey, plainBuf);
+  const frameLen = 12 + cipherBuf.byteLength;
+  const frame = new Uint8Array(4 + frameLen);
+  new DataView(frame.buffer).setUint32(0, frameLen, false);
+  frame.set(nonce, 4);
+  frame.set(new Uint8Array(cipherBuf), 16);
+  return frame;
+}
+
+// nextRelayChunkSize aims for about two seconds per request: long enough to
+// hide the per-request round trip, short enough that progress keeps moving.
+function nextRelayChunkSize(lastBytes, elapsedMs) {
+  const scaled = elapsedMs > 0 ? lastBytes * (RELAY_CHUNK_TARGET_MS / elapsedMs) : RELAY_CHUNK_MAX_BYTES;
+  const clamped = Math.min(RELAY_CHUNK_MAX_BYTES, Math.max(RELAY_CHUNK_MIN_BYTES, scaled));
+  return Math.max(RELAY_FRAME_BYTES, Math.floor(clamped / RELAY_FRAME_BYTES) * RELAY_FRAME_BYTES);
+}
+
+// sendFileToRelayInChunks uploads the file as a series of short requests. The
+// relay answers each one only after it has passed those bytes into the
+// receiver's download, so progress counts what reached the receiver's
+// connection, not what the browser has buffered.
+async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgress) {
+  const total = senderFile.size;
+  let offset = 0;
+  let pipe = null;
+  let chunkBytes = RELAY_CHUNK_MIN_BYTES;
+  do {
+    if (senderAborted) return;
+    const end = Math.min(offset + chunkBytes, total);
+    const frames = [];
+    for (let o = offset; o < end; o += RELAY_FRAME_BYTES) {
+      const plain = await senderFile.slice(o, Math.min(o + RELAY_FRAME_BYTES, end)).arrayBuffer();
+      frames.push(await encryptRelayFrame(plain));
+    }
+    const last = end >= total;
+    const params = new URLSearchParams({ session: sessionID });
+    if (!last) params.set('more', '1');
+    if (pipe) params.set('pipe', pipe);
+    const started = Date.now();
+    const res = await fetch(`${backend}/relay/data?${params}`, {
+      method: 'POST',
+      headers: senderRelayHeaders({ 'Content-Type': 'application/octet-stream' }, relayToken),
+      body: new Blob(frames, { type: 'application/octet-stream' })
+    });
+    if (res.status === 409) throw new Error('The receiver reconnected during the transfer. Start sharing again.');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!pipe) {
+      pipe = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Relay-Pipe') : null;
+      if (!pipe && !last) throw new Error('Relay did not confirm the transfer stream');
+    }
+    chunkBytes = nextRelayChunkSize(end - offset, Date.now() - started);
+    offset = end;
+    onProgress(offset, total);
+  } while (offset < total);
 }
 
 function supportsStreamingRequestBodies() {
@@ -4604,11 +4742,24 @@ function generateQRCodeDataURL(text) {
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(generateQRCodeSVG(text));
 }
 
-function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750) {
+function isPublicICECandidate(candidate) {
+  const text = typeof candidate === 'string' ? candidate : (candidate?.candidate || '');
+  const type = typeof candidate === 'object' && candidate ? candidate.type : '';
+  return type === 'srflx' || type === 'relay' || / typ (?:srflx|relay)(?: |$)/.test(text);
+}
+
+// waitForInitialICECandidate waits until a first candidate exists. With
+// preferPublic it waits for a public (STUN or TURN) candidate instead, because
+// a phone on another network cannot reach a host-only candidate; the timeout
+// still caps the wait.
+function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750, { preferPublic = false } = {}) {
   const localSDP = peerConnection?.localDescription?.sdp || '';
-  const hasCandidateInLocalSDP = /(?:^|\r?\n)a=candidate:/.test(localSDP);
+  const hasCandidateInLocalSDP = preferPublic
+    ? /(?:^|\r?\n)a=candidate:[^\r\n]* typ (?:srflx|relay)/.test(localSDP)
+    : /(?:^|\r?\n)a=candidate:/.test(localSDP);
+  const hasCandidate = preferPublic ? candidates.some(isPublicICECandidate) : candidates.length > 0;
   if (!peerConnection || peerConnection.iceGatheringState === undefined ||
-      peerConnection.iceGatheringState === 'complete' || candidates.length > 0 || hasCandidateInLocalSDP) {
+      peerConnection.iceGatheringState === 'complete' || hasCandidate || hasCandidateInLocalSDP) {
     return Promise.resolve();
   }
 
@@ -4624,7 +4775,8 @@ function waitForInitialICECandidate(peerConnection, candidates, timeoutMs = 750)
       resolve();
     };
     const onCandidate = (event) => {
-      if (event.candidate || peerConnection.iceGatheringState === 'complete') finish();
+      if (peerConnection.iceGatheringState === 'complete') finish();
+      else if (event.candidate && (!preferPublic || isPublicICECandidate(event.candidate))) finish();
     };
     const onStateChange = () => {
       if (peerConnection.iceGatheringState === 'complete') finish();
@@ -4699,6 +4851,7 @@ if (typeof module !== 'undefined' && module.exports) {
     sweepStaleOPFSTempFiles,
     shouldDecryptTransport,
     supportsStreamingRequestBodies,
+    nextRelayChunkSize,
     parseSessionInput,
     getIceServers,
     renderClientQRCode,

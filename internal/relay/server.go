@@ -54,6 +54,9 @@ type Session struct {
 
 	DataPipeR *io.PipeReader
 	DataPipeW *io.PipeWriter
+	// dataPipeGen changes every time a receiver opens a new download pipe, so
+	// a chunked sender can tell that its continuation targets the same pipe.
+	dataPipeGen uint64
 
 	RequestedOffset int64
 	SenderOffset    int64
@@ -450,6 +453,7 @@ func (s *Session) SetPipes(pr *io.PipeReader, pw *io.PipeWriter) {
 	}
 	s.DataPipeR = pr
 	s.DataPipeW = pw
+	s.dataPipeGen++
 }
 
 func (s *Session) SetUploadPipes(pr *io.PipeReader, pw *io.PipeWriter) {
@@ -1141,6 +1145,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		"session":      sess.ID,
 		"session_id":   sess.ID,
 		"sender_token": sess.SenderToken,
+		// Tells browser senders that /relay/data accepts the body in several
+		// requests (more=1, pipe=<id>), see handleData.
+		"data_chunks": "1",
 	})
 }
 
@@ -1369,18 +1376,44 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	}
 	defer sess.activeDataHandlers.Add(-1)
 
+	// A sender may split the body over several requests: every request but the
+	// last sends more=1 so the receiver's stream stays open, and each
+	// continuation names the pipe from the first response (X-Relay-Pipe). The
+	// hosting edge buffers a whole request body before it reaches the relay, so
+	// one long streamed request delivers nothing until it ends; short requests
+	// reach the receiver as they go, and each response means the relay handed
+	// those bytes to the receiver's download.
+	q := r.URL.Query()
+	keepOpen := q.Get("more") == "1"
+	pipeParam := q.Get("pipe")
+	continuation := pipeParam != ""
+
 	sess.mu.Lock()
 	pw := sess.DataPipeW
 	pr := sess.DataPipeR
-	senderOffset := parseSenderOffset(r, 0)
-	sess.SenderOffset = senderOffset
-	reqOffset := sess.RequestedOffset
+	pipeGen := sess.dataPipeGen
+	var senderOffset, reqOffset int64
+	if !continuation {
+		senderOffset = parseSenderOffset(r, 0)
+		sess.SenderOffset = senderOffset
+		reqOffset = sess.RequestedOffset
+	}
 	sess.mu.Unlock()
 
 	if pw == nil || pr == nil {
 		http.Error(w, "not found or pipe not ready", 404)
 		return
 	}
+
+	if continuation && pipeParam != strconv.FormatUint(pipeGen, 10) {
+		if r.Body != nil {
+			r.Body.Close()
+		}
+		http.Error(w, "receiver reconnected; restart from the new download request", http.StatusConflict)
+		return
+	}
+	w.Header().Set("Access-Control-Expose-Headers", "X-Relay-Pipe")
+	w.Header().Set("X-Relay-Pipe", strconv.FormatUint(pipeGen, 10))
 
 	if senderOffset > reqOffset {
 		if r.Body != nil {
@@ -1428,7 +1461,7 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	_, copyErr = io.Copy(sessionActivityWriter{server: s, session: sess, writer: pw}, r.Body)
-	if copyErr == nil {
+	if copyErr == nil && !keepOpen {
 		pw.Close()
 	}
 }
@@ -1729,6 +1762,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		sess.DataPipeR = pr
 		sess.DataPipeW = pw
+		sess.dataPipeGen++
 		sess.RequestedOffset = offset
 		sess.SenderOffset = 0
 		enqueued = sess.enqueueDownloadLocked(DownloadRequest{Offset: offset, Range: rangeHdr})
