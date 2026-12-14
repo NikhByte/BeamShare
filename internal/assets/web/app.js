@@ -3028,10 +3028,12 @@ function startNativeLANDownload() {
   showDone(currentFile.name, currentFile.size, label, 'unchecked');
   const doneTitle = document.getElementById('done-title');
   if (doneTitle) doneTitle.textContent = 'Download started';
+  const doneKicker = document.querySelector('#state-done .kicker');
+  if (doneKicker) doneKicker.textContent = 'In progress';
   const doneMeta = document.getElementById('done-meta');
   if (doneMeta) {
     doneMeta.innerHTML = '';
-    for (const text of [label, 'Your browser is saving the file. Check its downloads.']) {
+    for (const text of [label, 'Your browser is saving the file. Watch its download notification for progress.']) {
       const span = document.createElement('span');
       span.textContent = text;
       doneMeta.appendChild(span);
@@ -4436,6 +4438,8 @@ function showDone(name, size, mode, integrity) {
   clearSavedResumeState();
   const verifyBox = document.getElementById('verify-box');
   if (verifyBox) verifyBox.classList.add('hidden');
+  const kicker = document.querySelector('#state-done .kicker');
+  if (kicker) kicker.textContent = 'Finished';
   if (!isPhotoBundle(currentFile)) {
     document.getElementById('photo-results')?.classList.add('hidden');
   }
