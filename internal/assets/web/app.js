@@ -4821,6 +4821,8 @@ async function startSenderSharing() {
         mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream',
         relay_encrypted: !fast
       };
+      // Chunked relay uploads carry position-bound frames and the file's SHA-256.
+      if (!fast && senderRelayDataChunks) meta.frames = FRAME_FORMAT_BOUND;
       if (senderFile && senderFile.type === PHOTO_BUNDLE_MIME && senderFile.photoCount) {
         meta.kind = PHOTO_BUNDLE_KIND;
         meta.count = senderFile.photoCount;
@@ -5406,7 +5408,7 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
     };
 
     if (senderRelayDataChunks && typeof fetch === 'function') {
-      await sendFileToRelayInChunks(backend, sessionID, relayToken, updateUploadUI, senderRelayPipeline, { fullWindow: senderFastMode, startOffset });
+      await sendFileToRelayInChunks(backend, sessionID, relayToken, updateUploadUI, senderRelayPipeline, { fullWindow: senderFastMode, startOffset, bound: senderRelayDataChunks && !!senderEncryptionKey });
       if (!senderAborted) document.getElementById('send-status-label').textContent = "Transfer Complete!";
       return 'done';
     }
@@ -5533,10 +5535,13 @@ const RELAY_CHUNK_MAX_ATTEMPTS = 5;
 const RELAY_WINDOW_GROW_AFTER = 3;
 const RELAY_WINDOW_MIN_GAIN = 0.10;
 
-async function encryptRelayFrame(plainBuf) {
+// aad (optional) binds the frame to its place in the file (frame format 2).
+async function encryptRelayFrame(plainBuf, aad = null) {
   if (!senderEncryptionKey) return new Uint8Array(plainBuf);
   const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, senderEncryptionKey, plainBuf);
+  const params = { name: "AES-GCM", iv: nonce };
+  if (aad) params.additionalData = aad;
+  const cipherBuf = await crypto.subtle.encrypt(params, senderEncryptionKey, plainBuf);
   const frameLen = 12 + cipherBuf.byteLength;
   const frame = new Uint8Array(4 + frameLen);
   new DataView(frame.buffer).setUint32(0, frameLen, false);
@@ -5638,11 +5643,31 @@ async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgres
   const inFlight = new Map();
   const resend = [];
 
+  // Frame format 2: every frame is tied to its offset and the stream ends with
+  // a frame holding the file's SHA-256, so the receiver can check the file. The
+  // hash is taken in order as chunks are built; a stream that starts part-way
+  // first hashes the part before it.
+  const bound = !!options.bound && !!senderEncryptionKey;
+  const hasher = bound ? new Sha256() : null;
+  let prefixHashed = false;
+  const hashPrefix = async () => {
+    if (prefixHashed) return;
+    prefixHashed = true;
+    for (let o = 0; o < startOffset; o += 4 * 1024 * 1024) {
+      const buf = await senderFile.slice(o, Math.min(o + 4 * 1024 * 1024, startOffset)).arrayBuffer();
+      hasher.update(new Uint8Array(buf));
+    }
+  };
   const buildChunk = async (seq, start, end) => {
     const frames = [];
+    if (hasher) await hashPrefix();
     for (let o = start; o < end; o += RELAY_FRAME_BYTES) {
       const plain = await senderFile.slice(o, Math.min(o + RELAY_FRAME_BYTES, end)).arrayBuffer();
-      frames.push(await encryptRelayFrame(plain));
+      if (hasher) hasher.update(new Uint8Array(plain));
+      frames.push(await encryptRelayFrame(plain, bound ? frameAAD(FRAME_AAD_DATA, o) : null));
+    }
+    if (hasher && end >= total) {
+      frames.push(await encryptRelayFrame(hasher.digest(), frameAAD(FRAME_AAD_END, total)));
     }
     return { seq, plainBytes: end - start, last: end >= total, body: new Blob(frames, { type: 'application/octet-stream' }), attempts: 0 };
   };
@@ -6015,6 +6040,7 @@ if (typeof module !== 'undefined' && module.exports) {
     startSenderPolling,
     stopSenderSharing,
     get_senderEncryptionKey: () => senderEncryptionKey,
+    set_senderEncryptionKey: (k) => { senderEncryptionKey = k; },
     get_currentShareURL: () => currentShareURL,
     OPFSStreamWriter,
     createOPFSWriter,

@@ -2471,7 +2471,8 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
     // Every 64 KiB frame carries 4 + 12 + 16 bytes of framing and tag.
     const frames = Math.ceil(fileBytes.length / (64 * 1024));
-    assert.equal(dataCalls.reduce((n, c) => n + c.size, 0), fileBytes.length + frames * 32);
+    // Plus the closing frame: 4 + 12 + 32-byte digest + 16-byte tag.
+    assert.equal(dataCalls.reduce((n, c) => n + c.size, 0), fileBytes.length + frames * 32 + 64);
   });
 
   function reconnectScenario({ secondPoll }) {
@@ -2524,7 +2525,7 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(fresh[0].params.get('pipe'), null, 'a new stream names no old pipe');
     assert.equal(fresh[0].params.get('offset'), null);
     const frames = Math.ceil(600 * 1024 / (64 * 1024));
-    assert.equal(fresh.reduce((n, c) => n + c.size, 0), 600 * 1024 + frames * 32);
+    assert.equal(fresh.reduce((n, c) => n + c.size, 0), 600 * 1024 + frames * 32 + 64);
     assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
   });
 
@@ -2536,7 +2537,7 @@ describe('Gaze Web Sender Test Suite', () => {
     const fresh = calls.slice(2);
     assert.equal(fresh[0].params.get('offset'), String(256 * 1024));
     const frames = Math.ceil((600 - 256) * 1024 / (64 * 1024));
-    assert.equal(fresh.reduce((n, c) => n + c.size, 0), (600 - 256) * 1024 + frames * 32);
+    assert.equal(fresh.reduce((n, c) => n + c.size, 0), (600 - 256) * 1024 + frames * 32 + 64);
   });
 
   // A mock relay that writes numbered chunks in seq order, like the real one.
@@ -2653,6 +2654,58 @@ describe('Gaze Web Sender Test Suite', () => {
     }
     assert.deepEqual(await relayPlaintext(state.written), fileBytes);
     assert.ok(state.calls.length > 6, 'the failed chunk must have been sent again');
+  });
+
+  async function parseBound(chunks, key, offset) {
+    const all = relayPlaintextJoin(chunks);
+    const parts = [];
+    const parser = new app.AESGCMFrameParser({ key, bound: true, offset, onChunk: (c) => { parts.push(c); } });
+    await parser.push(all);
+    await parser.finish();
+    return { plain: relayPlaintextJoin(parts), digest: parser.digest };
+  }
+
+  async function useFreshSenderKey() {
+    const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+    app.set_senderEncryptionKey(key);
+  }
+
+  test('relay sender with bound frames ends the stream with the file\'s SHA-256', async () => {
+    const nodeCrypto = require('node:crypto');
+    const fileBytes = new Uint8Array(9 * 64 * 1024 + 123).map((_, i) => (i * 11) % 251);
+    await useFreshSenderKey();
+    app.handleSenderFileSelect(new window.File([fileBytes], 'bound.bin'));
+    const { state, fetchMock } = orderedRelayMock();
+    global.fetch = window.fetch = fetchMock;
+    await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 4, { maxChunkBytes: 128 * 1024, bound: true });
+    const got = await parseBound(state.written, app.get_senderEncryptionKey(), 0);
+    assert.deepEqual(got.plain, fileBytes);
+    assert.equal(Buffer.from(got.digest).toString('hex'), nodeCrypto.createHash('sha256').update(fileBytes).digest('hex'));
+  });
+
+  test('bound frames from a resumed stream still carry the digest of the whole file', async () => {
+    const nodeCrypto = require('node:crypto');
+    const fileBytes = new Uint8Array(8 * 64 * 1024).map((_, i) => (i * 5) % 249);
+    await useFreshSenderKey();
+    app.handleSenderFileSelect(new window.File([fileBytes], 'bound-resume.bin'));
+    const { state, fetchMock } = orderedRelayMock();
+    global.fetch = window.fetch = fetchMock;
+    const start = 3 * 64 * 1024;
+    await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 4, { maxChunkBytes: 128 * 1024, bound: true, startOffset: start });
+    const got = await parseBound(state.written, app.get_senderEncryptionKey(), start);
+    assert.deepEqual(got.plain, fileBytes.slice(start));
+    assert.equal(Buffer.from(got.digest).toString('hex'), nodeCrypto.createHash('sha256').update(fileBytes).digest('hex'));
+  });
+
+  test('a bound stream without its last chunk is refused by the receiver parser', async () => {
+    const fileBytes = new Uint8Array(4 * 64 * 1024).map((_, i) => i % 200);
+    await useFreshSenderKey();
+    app.handleSenderFileSelect(new window.File([fileBytes], 'cut.bin'));
+    const { state, fetchMock } = orderedRelayMock();
+    global.fetch = window.fetch = fetchMock;
+    await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 4, { maxChunkBytes: 64 * 1024, bound: true });
+    const withoutLast = state.written.slice(0, -1);
+    await assert.rejects(parseBound(withoutLast, app.get_senderEncryptionKey(), 0), /before its closing frame/);
   });
 
   test('relay sender without numbered chunks does not resend (an older relay would write it twice)', async () => {

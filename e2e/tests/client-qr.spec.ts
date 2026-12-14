@@ -143,6 +143,8 @@ test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
       await waitForServiceWorkerReady(receiverPage);
       await receiverPage.click('#btn-download');
       await expect(receiverPage.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      // The browser sender's relay stream carries the file's SHA-256.
+      await expect(receiverPage.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
 
       const download = await downloadPromise;
       const downloadPath = await download.path();
