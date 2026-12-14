@@ -189,6 +189,16 @@
         <h1 class="headline state-label done-label" id="done-title">Transfer complete</h1>
         <p class="lede" id="done-sub">—</p>
         <div class="done-meta" id="done-meta"></div>
+        <div class="photo-results hidden" id="photo-results">
+          <p class="hint"><span id="photo-count"></span> received. Tap a photo to save it.</p>
+          <div class="photo-grid" id="photo-grid"></div>
+          <div class="actions photo-actions">
+            <button class="btn-download hidden" id="btn-photos-share" type="button"><span class="btn-text">Save all to Photos</span></button>
+            <button class="btn-again hidden" id="btn-photos-folder" type="button">Save all to a folder</button>
+            <button class="btn-again" id="btn-photos-download" type="button">Download all</button>
+          </div>
+          <p class="hint" id="photo-status" role="status"></p>
+        </div>
         <div class="verify-box hidden" id="verify-box">
           <button class="btn-link" id="btn-verify-file" type="button">Check the downloaded file (SHA-256)</button>
           <input type="file" id="verify-file-input" class="hidden" />
@@ -222,10 +232,11 @@
         <div class="drop-zone" id="send-drop-zone">
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg>
           <p class="drop-title">Drag and drop a file here</p>
-          <p class="drop-sub">or click to browse from your device</p>
+          <p class="drop-sub">or click to browse from your device. Several files can be sent at once when they are all photos.</p>
         </div>
         <p class="experimental-note">Experimental: sending from a browser is not part of the supported product yet. For reliable transfers, run <span>beam send &lt;file&gt;</span> on the sending computer.</p>
-        <input type="file" id="sender-file-input" class="hidden" />
+        <p class="error-msg hidden" id="send-pick-error" role="alert"></p>
+        <input type="file" id="sender-file-input" class="hidden" multiple />
       </div>
 
       <!-- Send tab: file chosen -->

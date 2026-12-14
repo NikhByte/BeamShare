@@ -120,6 +120,12 @@ direct WebRTC first, and file bytes go through the relay only when both fail.
 
 Fast mode is for files you would be fine posting publicly. It skips WebRTC (no STUN, offer or answer), sends the file through the relay without end-to-end encryption, starts with 4 relay chunks in flight, and hands the download to the browser's own download manager, which keeps going when a phone screen locks. It keeps HTTPS, the session token and the SHA-256: because the page cannot read a file the browser saved, the done screen has a "Check the downloaded file" button that hashes the file you pick and compares it with the sender's. Encryption is not what limits speed (measured: AES-GCM runs far faster than the relay), so Fast mode is about starting sooner and surviving a locked phone, not about more MB/s. That gain has not been measured on real devices.
 
+## Sending several photos
+
+`beam send a.jpg b.heic c.png` or `beam send ~/Pictures/trip/` sends several photos in one go (jpg, jpeg, png, heic, heif, webp, gif; up to 200 photos, 50 MB each, 2 GB in total). Every file must be a photo, checked by its extension and its first bytes; a folder contributes the files directly inside it. The photos travel as one stream, so LAN, WebRTC, the relay, resume and the SHA-256 check work as for one file. The list of photo names is inside that stream, so over the relay it is end-to-end encrypted; the relay sees only "N photos" and the total size.
+
+The receiver page shows the photos as a grid. Tap one to save it, or use "Save all to Photos" (the phone's share sheet, where the browser offers it), "Save all to a folder" (desktop Chromium) or "Download all". `beam receive` unpacks them into a folder. In the browser sender (experimental), pick several photos at once.
+
 ## Checking the received file
 
 `beam send` hashes the file (SHA-256) while it sends and passes the digest to the receiver on every path:

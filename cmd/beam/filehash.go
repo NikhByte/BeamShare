@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
-	"os"
 )
 
 // fileDigest is a SHA-256 of a file computed in the background, so the
@@ -30,7 +29,7 @@ func hashFileInBackground(ctx context.Context, path string, onDone func(sum []by
 }
 
 func hashFile(ctx context.Context, path string) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openSendFile(path)
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -22,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/beamshare/beam/internal/bundle"
 	"github.com/beamshare/beam/internal/mdns"
 	"github.com/beamshare/beam/internal/relay"
 	"github.com/beamshare/beam/internal/server"
@@ -227,7 +229,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "beam: 'send' requires a file path or piped stdin")
 			os.Exit(1)
 		}
-		runSend(args[1], iceServers, discoveryTimeout)
+		runSendPaths(args[1:], iceServers, discoveryTimeout)
 	case "receive":
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "beam: 'receive' requires a connection code or URL")
@@ -241,7 +243,7 @@ func main() {
 		printHelp()
 	default:
 		if _, err := os.Stat(cmd); err == nil {
-			runSend(cmd, iceServers, discoveryTimeout)
+			runSendPaths(args, iceServers, discoveryTimeout)
 		} else {
 			if isPipe {
 				runSend("", iceServers, discoveryTimeout)
@@ -488,7 +490,7 @@ func streamFileWithDigest(ctx context.Context, dc dataChannelWriter, filePath, f
 	}
 
 	fmt.Println("\n  [P2P] Direct P2P tunnel established! Streaming file...")
-	file, err := os.Open(filePath)
+	file, err := openSendFile(filePath)
 	if err != nil {
 		fmt.Printf("  Error opening file: %v\n", err)
 		return err
@@ -740,7 +742,11 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	var fileSize int64
 	var fileInfo os.FileInfo
 
-	if filePath == "" {
+	if sendSource != nil {
+		fileName = sendSource.Name
+		fileSize = sendSource.Size
+		filePath = sendSource.Key
+	} else if filePath == "" {
 		isLive = true
 		fileName = "stdin.txt"
 		fileSize = -1
@@ -767,7 +773,13 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	ui.PrintFileMeta(fileName, fileSize)
 
 	// ── HTTP server ───────────────────────────────────────────────────────────
-	srv, err := server.New(filePath, liveBufferSize)
+	var srv *server.Server
+	var err error
+	if sendSource != nil {
+		srv, err = server.NewWithSource(sendSource)
+	} else {
+		srv, err = server.New(filePath, liveBufferSize)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "beam: %v\n", err)
 		os.Exit(1)
@@ -1147,6 +1159,8 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				"size":            fileSize,
 				"mime":            "application/octet-stream",
 				"relay_encrypted": len(relClient.Key) == 32,
+				"kind":            sendSourceKind(),
+				"count":           sendSourceCount(),
 				"frames":          relayFrameFormat(relClient),
 			}
 			// A plain (Fast mode) session shows the relay the file anyway, so
@@ -1229,7 +1243,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 						err = uploadFileChunked(mainCtx, relClient, filePath, cmd.Offset)
 					} else {
 						// Older relay: one request for the whole file.
-						err = relClient.UploadDataAtOffset(mainCtx, filePath, cmd.Offset)
+						err = uploadFileSingleRequest(mainCtx, relClient, filePath, cmd.Offset)
 					}
 					if err != nil {
 						if mainCtx.Err() == nil {
@@ -1394,6 +1408,9 @@ func printHelp() {
 
   USAGE:
     beam send <file>     Share a file — prints URL + QR, opens WebRTC tunnel
+    beam send <photos…>  Share several photos, or a folder of photos, at once
+                         (jpg, jpeg, png, heic, heif, webp, gif; up to 200
+                         photos, 50 MB each, 2 GB in total)
     beam <file>          Shorthand for 'beam send <file>'
     beam [piped stdin]   Live terminal piping (experimental)
     beam receive <code>  Download a file from an active Beam sender or relay session
@@ -1769,7 +1786,16 @@ func downloadFile(code string, keyOverride ...string) error {
 		return fmt.Errorf("SHA-256 mismatch: %s differs from the sender's file (got %s, sender has %s)", outName, got, expected)
 	}
 
-	fmt.Printf("\n\n  ✅ Saved to %s\n", outName)
+	if meta.Kind == bundle.Kind {
+		outFile.Close()
+		dir, names, errX := extractPhotoBundle(outName)
+		if errX != nil {
+			return fmt.Errorf("unpack photos: %w", errX)
+		}
+		fmt.Printf("\n\n  ✅ Saved %d photos to %s\n", len(names), dir)
+	} else {
+		fmt.Printf("\n\n  ✅ Saved to %s\n", outName)
+	}
 	if expected != "" {
 		fmt.Printf("  %s\n", greenStr("SHA-256 matches the sender's file"))
 	} else {
@@ -1795,11 +1821,157 @@ func relayFrameFormat(c *relay.Client) int {
 	return 1
 }
 
+// extractPhotoBundle splits a received photo bundle into a folder next to
+// it, one file per photo, and removes the bundle file.
+func extractPhotoBundle(bundlePath string) (string, []string, error) {
+	dir := strings.TrimSuffix(bundlePath, filepath.Ext(bundlePath))
+	if dir == bundlePath {
+		// The folder takes the bundle's name, so move the bundle aside.
+		moved := bundlePath + ".beamphotos"
+		if err := os.Rename(bundlePath, moved); err != nil {
+			return "", nil, err
+		}
+		bundlePath = moved
+	}
+	f, err := os.Open(bundlePath)
+	if err != nil {
+		return "", nil, err
+	}
+	defer f.Close()
+	br := bufio.NewReader(f)
+	manifest, _, err := bundle.ParseHeader(br)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", nil, err
+	}
+	var names []string
+	for _, p := range manifest.Photos {
+		name := server.SanitizeFilename(p.Name, "photo")
+		target := filepath.Join(dir, name)
+		for n := 2; ; n++ {
+			if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			ext := filepath.Ext(name)
+			target = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), n, ext))
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return "", nil, err
+		}
+		_, errCopy := io.CopyN(out, br, p.Size)
+		errClose := out.Close()
+		if errCopy != nil {
+			return "", nil, fmt.Errorf("%s: %w", p.Name, errCopy)
+		}
+		if errClose != nil {
+			return "", nil, errClose
+		}
+		names = append(names, filepath.Base(target))
+	}
+	f.Close()
+	if err := os.Remove(bundlePath); err != nil {
+		return dir, names, err
+	}
+	return dir, names, nil
+}
+
+// runSendPaths sends one file, or several photos (or a folder of photos)
+// joined into one bundle.
+func runSendPaths(paths []string, iceServers []webrtc.ICEServer, discoveryTimeout time.Duration) {
+	single := len(paths) == 1
+	if single {
+		if info, err := os.Stat(paths[0]); err == nil && info.IsDir() {
+			single = false
+		}
+	}
+	if single {
+		runSend(paths[0], iceServers, discoveryTimeout)
+		return
+	}
+	src, err := photoBundleSource(paths)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "beam: %v\n", err)
+		os.Exit(1)
+	}
+	sendSource = src
+	runSend(src.Key, iceServers, discoveryTimeout)
+}
+
+// photoBundleSource checks that paths (files or folders) hold only photos
+// and returns them as one stream.
+func photoBundleSource(paths []string) (*server.Source, error) {
+	files, err := bundle.ExpandPaths(paths)
+	if err != nil {
+		return nil, err
+	}
+	b, err := bundle.New(files)
+	if err != nil {
+		return nil, err
+	}
+	return &server.Source{
+		Key:   "beam-photos:" + b.DisplayName(),
+		Name:  b.DisplayName(),
+		Size:  b.Size(),
+		MIME:  bundle.MIME,
+		Kind:  bundle.Kind,
+		Count: b.Count(),
+		Open: func() (io.ReadSeekCloser, error) {
+			return b.Open()
+		},
+	}, nil
+}
+
+// sendSource, when set, is a photo bundle served in place of one file; its
+// Key stands in for the file path everywhere a path is passed around.
+var sendSource *server.Source
+
+// openSendFile opens what beam send is sending: the bundle stream when path
+// is its key, otherwise the file.
+func openSendFile(path string) (io.ReadSeekCloser, error) {
+	if sendSource != nil && path == sendSource.Key {
+		return sendSource.Open()
+	}
+	return os.Open(path)
+}
+
+func sendSourceKind() string {
+	if sendSource != nil {
+		return sendSource.Kind
+	}
+	return ""
+}
+
+func sendSourceCount() int {
+	if sendSource != nil {
+		return sendSource.Count
+	}
+	return 0
+}
+
+// uploadFileSingleRequest sends the file from offset in one request, for a
+// relay that does not take chunks.
+func uploadFileSingleRequest(ctx context.Context, client *relay.Client, filePath string, offset int64) error {
+	f, err := openSendFile(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return fmt.Errorf("seek file to offset %d: %w", offset, err)
+		}
+	}
+	return client.UploadReaderAtOffset(ctx, f, offset)
+}
+
 // uploadFileChunked sends the file from offset to the relay in numbered
 // chunks, keeping several in flight while the link allows it. The receiver
 // sees the bytes as each chunk is confirmed instead of only at the end.
 func uploadFileChunked(ctx context.Context, client *relay.Client, filePath string, offset int64) error {
-	f, err := os.Open(filePath)
+	f, err := openSendFile(filePath)
 	if err != nil {
 		return err
 	}

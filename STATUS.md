@@ -22,6 +22,8 @@ End-to-end SHA-256 check (v0.2 branch, not released): `beam send` hashes the fil
 
 Fast (not private) mode (v0.2 branch, not released): `beam send --fast` and a switch in the browser sender. No WebRTC, no relay encryption, the receiver gets the file through the browser's own download (`dl=1`), the relay window starts at 4, and the page can hash a picked file against the sender's SHA-256. Tested only in headless Chromium on one machine against a local relay: CLI → browser (900 KB) and browser → browser, SHA-256 matches in both, no WebRTC offer requested. Not tested on a real phone, so whether the download survives a locked screen is not verified. The time saved when connecting was not measured.
 
+Several photos at once (v0.2 branch, not released): `beam send` takes several photos or a folder of photos and the browser sender takes several picked photos; they travel as one stream and the receiver page splits them into a grid. Tested only in headless Chromium on one machine: CLI → browser over LAN, direct WebRTC and a local relay, and browser → browser over WebRTC and the relay, 3 photos each, every photo's SHA-256 matches; `beam receive` unpacks them into a folder (Go test). "Save all to Photos" through the share sheet and "Save all to a folder" were not tested in a real browser; the share sheet's limits on real phones are unknown.
+
 ## Where things stand
 
 - **Released:** v0.1.0 (2026-12-13). The tag workflow built the six archives, and `scripts/install.sh` installed it on one Linux machine (checksum verified, `beam version` printed 0.1.0). Other OS and CPU combinations were built but not run.

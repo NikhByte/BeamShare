@@ -2601,7 +2601,7 @@ function init() {
 
   sendDropZone?.addEventListener('click', () => senderFileInput?.click());
   senderFileInput?.addEventListener('change', (e) => {
-    handleSenderFileSelect(e.target.files[0]);
+    handleSenderFiles(e.target.files);
   });
 
   sendDropZone?.addEventListener('dragover', (e) => {
@@ -2614,7 +2614,7 @@ function init() {
   sendDropZone?.addEventListener('drop', (e) => {
     e.preventDefault();
     sendDropZone.classList.remove('dragover');
-    handleSenderFileSelect(e.dataTransfer.files[0]);
+    handleSenderFiles(e.dataTransfer.files);
   });
 
   // Sender button actions
@@ -2880,7 +2880,7 @@ function isRelayPage() {
 
 function canUseNativeLANDownload() {
   return isInsecureContext() && !isRelayPage() && !shouldDecryptTransport('http') &&
-    !!currentFile && currentFile.size !== -1;
+    !!currentFile && currentFile.size !== -1 && !isPhotoBundle(currentFile);
 }
 
 // A Fast mode link (fast=1, no key) asks for speed over privacy: no WebRTC,
@@ -2892,6 +2892,7 @@ function isFastLink() {
 }
 
 function canUseNativeDownload() {
+  if (isPhotoBundle(currentFile)) return false; // the page splits the photos
   if (canUseNativeLANDownload()) return true;
   return isFastLink() && !shouldDecryptTransport('http') && !!currentFile && currentFile.size !== -1;
 }
@@ -2939,7 +2940,7 @@ function opfsCleanupDelay(size) {
 
 // scheduleOPFSTempCleanup removes the beam_temp_* file after a successful
 // download, once the browser has had time to save it, or when the page goes away.
-function scheduleOPFSTempCleanup(fileName, size) {
+function scheduleOPFSTempCleanup(fileName, size, { onlyWhenLeaving = false } = {}) {
   if (!fileName) return;
   let done = false;
   const remove = () => {
@@ -2949,7 +2950,7 @@ function scheduleOPFSTempCleanup(fileName, size) {
     if (activeOPFSFileName === fileName) activeOPFSFileName = "";
     if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('pagehide', remove);
   };
-  setTimeout(remove, opfsCleanupDelay(size));
+  if (!onlyWhenLeaving) setTimeout(remove, opfsCleanupDelay(size));
   if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('pagehide', remove);
 }
 
@@ -3088,6 +3089,283 @@ async function openOPFSTarget(fileSize) {
   useIndexedDB = false;
 }
 
+// ── Photo bundles ────────────────────────────────────────────────────────────
+// Several photos arrive as one stream (see internal/bundle/bundle.go): the
+// magic "BEAMPHOTOS\0\1", a 4-byte manifest length, the JSON manifest, then
+// the photos one after another. Every transport and resume path treats it as
+// one file; the page splits it once it has been checked.
+const PHOTO_BUNDLE_MAGIC = 'BEAMPHOTOS\u0000\u0001';
+const PHOTO_BUNDLE_KIND = 'photos';
+const PHOTO_BUNDLE_MIME = 'application/x-beam-photos';
+const PHOTO_MAX_COUNT = 200;
+const PHOTO_MAX_BYTES = 50 * 1024 * 1024;
+const PHOTO_MAX_TOTAL = 2 * 1024 * 1024 * 1024;
+const PHOTO_TYPES = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+  webp: 'image/webp', heic: 'image/heic', heif: 'image/heif',
+};
+
+function isPhotoBundle(meta) {
+  return !!meta && meta.kind === PHOTO_BUNDLE_KIND;
+}
+
+function photoBundleHeader(photos) {
+  const manifest = new TextEncoder().encode(JSON.stringify({
+    version: 1,
+    photos: photos.map((p) => ({ name: p.name, size: p.size, mime: p.mime })),
+  }));
+  const header = new Uint8Array(PHOTO_BUNDLE_MAGIC.length + 4 + manifest.length);
+  for (let i = 0; i < PHOTO_BUNDLE_MAGIC.length; i++) header[i] = PHOTO_BUNDLE_MAGIC.charCodeAt(i);
+  new DataView(header.buffer).setUint32(PHOTO_BUNDLE_MAGIC.length, manifest.length, false);
+  header.set(manifest, PHOTO_BUNDLE_MAGIC.length + 4);
+  return header;
+}
+
+// Parses the header at the start of bytes. Returns null while more bytes are
+// needed, or { manifest, headerLength }. Throws on a stream that is not a bundle.
+function parsePhotoBundleHeader(bytes) {
+  const fixed = PHOTO_BUNDLE_MAGIC.length + 4;
+  if (bytes.length < fixed) return null;
+  for (let i = 0; i < PHOTO_BUNDLE_MAGIC.length; i++) {
+    if (bytes[i] !== PHOTO_BUNDLE_MAGIC.charCodeAt(i)) throw new Error('The received data is not a photo bundle');
+  }
+  const len = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(PHOTO_BUNDLE_MAGIC.length, false);
+  if (len === 0 || len > 1024 * 1024) throw new Error('The photo list in the received data is not valid');
+  if (bytes.length < fixed + len) return null;
+  const manifest = JSON.parse(new TextDecoder().decode(bytes.subarray(fixed, fixed + len)));
+  if (!manifest || manifest.version !== 1 || !Array.isArray(manifest.photos) || manifest.photos.length === 0 || manifest.photos.length > PHOTO_MAX_COUNT) {
+    throw new Error('The photo list in the received data is not valid');
+  }
+  for (const p of manifest.photos) {
+    if (typeof p.name !== 'string' || !Number.isSafeInteger(p.size) || p.size < 0 || p.size > PHOTO_MAX_BYTES) {
+      throw new Error('The photo list in the received data is not valid');
+    }
+  }
+  return { manifest, headerLength: fixed + len };
+}
+
+function safePhotoName(name, index) {
+  const clean = sanitizeReverseFilename(name);
+  return clean === 'upload.bin' ? `photo-${index + 1}` : clean;
+}
+
+// Splits a received bundle (a Blob or OPFS File) into one Blob per photo.
+// Slicing does not copy the bytes.
+async function splitPhotoBundle(blob) {
+  const headBytes = new Uint8Array(await blob.slice(0, Math.min(blob.size, PHOTO_BUNDLE_MAGIC.length + 4 + 1024 * 1024)).arrayBuffer());
+  const parsed = parsePhotoBundleHeader(headBytes);
+  if (!parsed) throw new Error('The photo bundle ended before its photo list');
+  let offset = parsed.headerLength;
+  const photos = parsed.manifest.photos.map((p, i) => {
+    const mime = typeof p.mime === 'string' && p.mime.startsWith('image/') ? p.mime : 'application/octet-stream';
+    const photo = { name: safePhotoName(p.name, i), size: p.size, mime, blob: blob.slice(offset, offset + p.size, mime) };
+    offset += p.size;
+    return photo;
+  });
+  if (offset !== blob.size) throw new Error('The photo bundle does not match its photo list');
+  return photos;
+}
+
+// Tracks which photo a download is on, from the stream's first bytes.
+function createPhotoProgress(onPhoto) {
+  let head = new Uint8Array(0);
+  let parsed = null;
+  let failed = false;
+  let lastIndex = -1;
+  return {
+    feed(value, received) {
+      if (failed) return;
+      if (!parsed) {
+        const next = new Uint8Array(head.length + value.length);
+        next.set(head);
+        next.set(value, head.length);
+        head = next;
+        try {
+          parsed = parsePhotoBundleHeader(head);
+        } catch (_) {
+          failed = true;
+          return;
+        }
+        if (!parsed) return;
+        head = null;
+      }
+      let end = parsed.headerLength;
+      let index = parsed.manifest.photos.length - 1;
+      for (let i = 0; i < parsed.manifest.photos.length; i++) {
+        end += parsed.manifest.photos[i].size;
+        if (received < end) { index = i; break; }
+      }
+      if (index !== lastIndex) {
+        lastIndex = index;
+        onPhoto(index, parsed.manifest.photos.length);
+      }
+    },
+  };
+}
+
+let photoObjectURLs = [];
+
+function releasePhotoURLs() {
+  for (const u of photoObjectURLs) {
+    try { URL.revokeObjectURL(u); } catch (_) {}
+  }
+  photoObjectURLs = [];
+}
+
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement('a'), { href: url, download: name, rel: 'noopener' });
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+    if (a.parentNode) a.parentNode.removeChild(a);
+  }, 60000);
+}
+
+function canSharePhotoFiles(files) {
+  try {
+    return typeof navigator !== 'undefined' && typeof navigator.share === 'function' &&
+      typeof navigator.canShare === 'function' && navigator.canShare({ files });
+  } catch (_) {
+    return false;
+  }
+}
+
+// Shows the received photos as a grid with ways to save them: the share
+// sheet ("Save to Photos" on phones), a folder (desktop Chromium), or one
+// download per photo.
+async function showPhotoBundle(blob) {
+  const photos = await splitPhotoBundle(blob);
+  const box = document.getElementById('photo-results');
+  const grid = document.getElementById('photo-grid');
+  if (!box || !grid) return photos;
+  releasePhotoURLs();
+  grid.innerHTML = '';
+  for (const photo of photos) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'photo-item';
+    item.title = `Save ${photo.name}`;
+    const url = URL.createObjectURL(photo.blob);
+    photoObjectURLs.push(url);
+    const img = document.createElement('img');
+    img.alt = photo.name;
+    img.loading = 'lazy';
+    img.src = url;
+    img.addEventListener('error', () => { img.classList.add('hidden'); item.classList.add('no-preview'); });
+    const label = document.createElement('span');
+    label.className = 'photo-name';
+    label.textContent = photo.name;
+    item.append(img, label);
+    item.addEventListener('click', () => downloadBlob(photo.blob, photo.name));
+    grid.appendChild(item);
+  }
+  const count = document.getElementById('photo-count');
+  if (count) count.textContent = photos.length === 1 ? '1 photo' : `${photos.length} photos`;
+
+  const files = typeof File === 'function' ? photos.map((p) => new File([p.blob], p.name, { type: p.mime })) : [];
+  const shareBtn = document.getElementById('btn-photos-share');
+  if (shareBtn) {
+    shareBtn.classList.toggle('hidden', !(files.length && canSharePhotoFiles(files)));
+    shareBtn.onclick = async () => {
+      try {
+        await navigator.share({ files });
+        setPhotoStatus('Shared. Pick "Save" in the share sheet to keep them in your photos.');
+      } catch (err) {
+        if (err && err.name !== 'AbortError') setPhotoStatus(`Could not open the share sheet: ${err.message}. Use "Download all" instead.`);
+      }
+    };
+  }
+  const folderBtn = document.getElementById('btn-photos-folder');
+  if (folderBtn) {
+    folderBtn.classList.toggle('hidden', typeof window.showDirectoryPicker !== 'function');
+    folderBtn.onclick = async () => {
+      try {
+        const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+        let saved = 0;
+        for (const photo of photos) {
+          const handle = await dir.getFileHandle(photo.name, { create: true });
+          const w = await handle.createWritable();
+          await w.write(photo.blob);
+          await w.close();
+          saved++;
+          setPhotoStatus(`Saved ${saved} of ${photos.length}…`);
+        }
+        setPhotoStatus(`Saved ${saved} photos to the folder.`);
+      } catch (err) {
+        if (err && err.name !== 'AbortError') setPhotoStatus(`Could not save to the folder: ${err.message}`);
+      }
+    };
+  }
+  const allBtn = document.getElementById('btn-photos-download');
+  if (allBtn) {
+    allBtn.onclick = async () => {
+      for (const photo of photos) {
+        downloadBlob(photo.blob, photo.name);
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      setPhotoStatus('Your browser may ask once to allow several downloads.');
+    };
+  }
+  setPhotoStatus('');
+  box.classList.remove('hidden');
+  return photos;
+}
+
+function setPhotoStatus(text) {
+  const el = document.getElementById('photo-status');
+  if (el) el.textContent = text;
+}
+
+// Builds one File that carries several photos as a bundle, after checking
+// they are all photos within the limits. Throws with a message for the user.
+async function buildPhotoBundleFile(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length > PHOTO_MAX_COUNT) throw new Error(`${files.length} files is more than the ${PHOTO_MAX_COUNT} photos one send can carry.`);
+  let total = 0;
+  const used = new Map();
+  const photos = [];
+  for (const f of files) {
+    const ext = (String(f.name).split('.').pop() || '').toLowerCase();
+    const mime = PHOTO_TYPES[ext];
+    if (!mime || !(await looksLikePhoto(f))) {
+      throw new Error(`"${f.name}" is not a photo. Several files can be sent at once only when they are all photos (jpg, png, heic, webp, gif).`);
+    }
+    if (f.size > PHOTO_MAX_BYTES) throw new Error(`"${f.name}" is larger than 50 MB, the most for one photo.`);
+    total += f.size;
+    if (total > PHOTO_MAX_TOTAL) throw new Error('The photos add up to more than 2 GB, the most one send can carry.');
+    let name = f.name;
+    const key = name.toLowerCase();
+    const n = (used.get(key) || 0) + 1;
+    used.set(key, n);
+    if (n > 1) {
+      const dot = name.lastIndexOf('.');
+      name = dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+    }
+    photos.push({ name, size: f.size, mime, file: f });
+  }
+  const header = photoBundleHeader(photos);
+  const label = photos.length === 1 ? '1 photo' : `${photos.length} photos`;
+  const parts = [header, ...photos.map((p) => p.file)];
+  const bundleFile = typeof File === 'function'
+    ? new File(parts, label, { type: PHOTO_BUNDLE_MIME })
+    : Object.assign(new Blob(parts, { type: PHOTO_BUNDLE_MIME }), { name: label });
+  bundleFile.photoCount = photos.length;
+  return bundleFile;
+}
+
+async function looksLikePhoto(file) {
+  const b = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  const str = (from, to) => String.fromCharCode(...b.subarray(from, to));
+  if (b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return true;
+  if (b[0] === 0x89 && str(1, 4) === 'PNG') return true;
+  if (str(0, 6) === 'GIF87a' || str(0, 6) === 'GIF89a') return true;
+  if (str(0, 4) === 'RIFF' && str(8, 12) === 'WEBP') return true;
+  if (str(4, 8) === 'ftyp' && ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1', 'avif'].includes(str(8, 12))) return true;
+  return false;
+}
+
 // ── End-to-end SHA-256 check ────────────────────────────────────────────────
 class IntegrityError extends Error {
   constructor(message) {
@@ -3143,8 +3421,14 @@ async function finishReceivedFile({ swPipePort, hasher, senderDigest }) {
     const integrity = compareDigests(senderDigest, await receivedFileDigest(hasher));
     if (useOPFS) {
       const file = await diskFileHandle.getFile();
-      triggerSave(file, currentFile.name);
-      scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size);
+      if (isPhotoBundle(currentFile)) {
+        // The photos are slices of this file: keep it while the page is open.
+        await showPhotoBundle(file);
+        scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size, { onlyWhenLeaving: true });
+      } else {
+        triggerSave(file, currentFile.name);
+        scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size);
+      }
     }
     return integrity;
   }
@@ -3169,7 +3453,11 @@ async function finishReceivedFile({ swPipePort, hasher, senderDigest }) {
     finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
   }
   const integrity = compareDigests(senderDigest, await receivedFileDigest(hasher));
-  triggerSave(finalBlob, currentFile.name);
+  if (isPhotoBundle(currentFile)) {
+    await showPhotoBundle(finalBlob);
+  } else {
+    triggerSave(finalBlob, currentFile.name);
+  }
   return integrity;
 }
 
@@ -3203,9 +3491,9 @@ async function startHTTPDownload() {
   totalBytes    = currentFile.size;
 
   // Try to use FileSystem API for streaming to disk if supported
-  const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
+  const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver) && !isPhotoBundle(currentFile);
   const opfsSupported = !!(navigator.storage && navigator.storage.getDirectory);
-  const swSupported = 'serviceWorker' in navigator;
+  const swSupported = 'serviceWorker' in navigator && !isPhotoBundle(currentFile);
   useIndexedDB = !useDiskStream && !opfsSupported && !swSupported;
 
   if (!useDiskStream && !opfsSupported && !swSupported) {
@@ -3276,10 +3564,14 @@ async function startHTTPDownload() {
     let received = initialOffset;
     // Hash what is written, in order, so the file can be checked at the end.
     const hasher = initialOffset === 0 ? new Sha256() : null;
+    const photoProgress = isPhotoBundle(currentFile) && initialOffset === 0
+      ? createPhotoProgress((i, n) => setDownloadNotice(`Photo ${i + 1} of ${n}`))
+      : null;
     const boundFrames = !!decryptionKey && currentFile && currentFile.frames === FRAME_FORMAT_BOUND;
     let senderDigest = null;
     const writePlain = async (value) => {
       if (hasher) hasher.update(value);
+      if (photoProgress) photoProgress.feed(value, received + value.length);
       if (diskWritableStream) {
         await diskWritableStream.write(value);
       } else if (swPipePort) {
@@ -3672,9 +3964,9 @@ async function startWebRTC() {
     };
   } else {
     // ── Direct-to-Disk File transfer over WebRTC data channel ──────────────────
-    const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver);
+    const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver) && !isPhotoBundle(currentFile);
     const opfsSupported = !!(navigator.storage && navigator.storage.getDirectory);
-    const swSupported = 'serviceWorker' in navigator;
+    const swSupported = 'serviceWorker' in navigator && !isPhotoBundle(currentFile);
     useIndexedDB = !useDiskStream && !opfsSupported && !swSupported;
 
     if (!useDiskStream && !opfsSupported && !swSupported) {
@@ -4107,6 +4399,9 @@ function showDone(name, size, mode, integrity) {
   clearSavedResumeState();
   const verifyBox = document.getElementById('verify-box');
   if (verifyBox) verifyBox.classList.add('hidden');
+  if (!isPhotoBundle(currentFile)) {
+    document.getElementById('photo-results')?.classList.add('hidden');
+  }
   const doneSub = document.getElementById('done-sub');
   if (doneSub) doneSub.textContent = `${name} · ${formatBytes(size)}`;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -4306,9 +4601,35 @@ function senderRelayHeaders(extra = {}, token = senderControlToken) {
   return headers;
 }
 
+// One file is sent as is; several are sent as a photo bundle, so they must
+// all be photos.
+async function handleSenderFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+  if (files.length === 1) {
+    handleSenderFileSelect(files[0]);
+    return;
+  }
+  try {
+    handleSenderFileSelect(await buildPhotoBundleFile(files));
+  } catch (err) {
+    showSenderPickError(err.message);
+  }
+}
+
+function showSenderPickError(text) {
+  const el = document.getElementById('send-pick-error');
+  if (el) {
+    el.textContent = text;
+    el.classList.remove('hidden');
+  }
+  setState('send-home');
+}
+
 function handleSenderFileSelect(file) {
   if (!file) return;
   senderFile = file;
+  document.getElementById('send-pick-error')?.classList.add('hidden');
   const nameEl = document.getElementById('sender-file-name');
   if (nameEl) nameEl.textContent = file.name;
   const sizeEl = document.getElementById('sender-file-size');
@@ -4350,6 +4671,10 @@ async function startSenderSharing() {
         mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream',
         relay_encrypted: !fast
       };
+      if (senderFile && senderFile.type === PHOTO_BUNDLE_MIME && senderFile.photoCount) {
+        meta.kind = PHOTO_BUNDLE_KIND;
+        meta.count = senderFile.photoCount;
+      }
       // A plain session shows the relay the file anyway, so the digest can
       // be listed for the receiver to check a browser-managed download.
       if (fast && senderFileDigest) meta.sha256 = senderFileDigest;
@@ -5535,6 +5860,14 @@ if (typeof module !== 'undefined' && module.exports) {
     isInsecureContext,
     canUseNativeLANDownload,
     canUseNativeDownload,
+    isPhotoBundle,
+    photoBundleHeader,
+    parsePhotoBundleHeader,
+    splitPhotoBundle,
+    createPhotoProgress,
+    showPhotoBundle,
+    buildPhotoBundleFile,
+    handleSenderFiles,
     isFastLink,
     nativeDownloadURL,
     verifyPickedFile,

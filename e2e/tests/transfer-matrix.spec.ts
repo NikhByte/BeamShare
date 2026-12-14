@@ -862,6 +862,107 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
+  function makePhotos(prefix: string): Array<{ name: string; path: string; body: Buffer }> {
+    const specs: Array<[string, Buffer, number]> = [
+      [`${prefix}-a.jpg`, Buffer.from([0xff, 0xd8, 0xff, 0xe0]), 300 * 1024],
+      [`${prefix}-b.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 70 * 1024],
+      [`${prefix}-c.jpg`, Buffer.from([0xff, 0xd8, 0xff, 0xe1]), 150 * 1024],
+    ];
+    return specs.map(([name, head, size], k) => {
+      const body = Buffer.alloc(size);
+      head.copy(body);
+      for (let i = head.length; i < size; i++) body[i] = (i * (k + 7)) % 251;
+      return { name, path: createTestFile(name, body), body };
+    });
+  }
+
+  async function saveAllPhotos(page: Page, photos: Array<{ name: string; body: Buffer }>) {
+    await expect(page.locator('#photo-results')).toBeVisible();
+    await expect(page.locator('#photo-grid .photo-item')).toHaveCount(photos.length);
+    const saved = new Map<string, string>();
+    const listener = async (d: any) => { saved.set(d.suggestedFilename(), (await d.path()) ?? ''); };
+    page.on('download', listener);
+    await page.click('#btn-photos-download');
+    await expect.poll(() => saved.size, { timeout: 20000 }).toBe(photos.length);
+    page.off('download', listener);
+    for (const p of photos) {
+      const got = saved.get(p.name);
+      expect(got, p.name).toBeTruthy();
+      await expect.poll(() => fs.existsSync(got!) && computeHash(fs.readFileSync(got!))).toBe(computeHash(p.body));
+    }
+  }
+
+  test('Several photos from beam send arrive over the LAN as separate photos with matching hashes', async ({ page }) => {
+    let beamInstance: BeamSenderInstance | null = null;
+    const photos = makePhotos('lan');
+    try {
+      beamInstance = startBeamSender({ filePath: photos[0].path, extraArgs: [photos[1].path, photos[2].path] });
+      const parsed = await beamInstance.parsedPromise;
+      await page.goto(parsed.localURL);
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await expect(page.locator('#file-name')).toHaveText('3 photos');
+      await page.click('#btn-download');
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
+      await saveAllPhotos(page, photos);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
+  test('Several photos from beam send arrive over direct WebRTC with matching hashes', async ({ page }) => {
+    let beamInstance: BeamSenderInstance | null = null;
+    const photos = makePhotos('webrtc');
+    try {
+      beamInstance = startBeamSender({ filePath: photos[0].path, extraArgs: [photos[1].path, photos[2].path] });
+      const parsed = await beamInstance.parsedPromise;
+      const url = new URL(parsed.webrtcURL);
+      url.searchParams.set('no_stun', '1');
+      await page.goto(url.toString());
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-meta')).toContainText('Direct WebRTC');
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
+      await saveAllPhotos(page, photos);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+    }
+  });
+
+  test('Several photos from beam send arrive over the relay, names hidden from the relay', async ({ page }) => {
+    let relayInstance: RelayServerInstance | null = null;
+    let beamInstance: BeamSenderInstance | null = null;
+    const photos = makePhotos('relay');
+    try {
+      relayInstance = await startRelayServer();
+      beamInstance = startBeamSender({ filePath: photos[0].path, relayURL: relayInstance.url, extraArgs: [photos[1].path, photos[2].path] });
+      const parsed = await beamInstance.parsedPromise;
+      const relayURL = new URL(parsed.relayDisplayURL!);
+      relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+      await page.addInitScript(() => {
+        (window as any).RTCPeerConnection = class { constructor() { throw new Error('relay only in this test'); } };
+      });
+
+      const metaBodies: string[] = [];
+      page.on('response', async (res) => {
+        if (res.url().includes('/api/meta')) metaBodies.push(await res.text().catch(() => ''));
+      });
+      await page.goto(relayURL.toString());
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await page.click('#btn-download');
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
+      await saveAllPhotos(page, photos);
+      // The relay metadata names only the count, never a photo.
+      expect(metaBodies.length).toBeGreaterThan(0);
+      for (const body of metaBodies) {
+        for (const p of photos) expect(body).not.toContain(p.name);
+      }
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+      if (relayInstance) await relayInstance.stop();
+    }
+  });
+
   test('Mode 4: Seamless Automatic Fallback on WebRTC Failure', async ({ page }) => {
     let beamInstance: BeamSenderInstance | null = null;
     try {
