@@ -226,3 +226,40 @@ func TestHandleData_ResentLastChunkAfterEndIsDuplicate(t *testing.T) {
 }
 
 func itoa(i int) string { return string(rune('0' + i)) }
+
+// A sender that gives up halfway through a chunk's body, after it got its
+// turn, must leave the stream intact so the chunk can be sent again.
+func TestHandleData_ChunkAbandonedMidBodyKeepsStream(t *testing.T) {
+	ts, client, resp := startChunkedDownload(t, NewServer())
+	chunks := randomChunks(3, 4096)
+	got := readAllAsync(resp.Body)
+
+	first := postDataChunk(t, ts.URL, client.SessionID, client.SenderToken, "&more=1&seq=0", chunks[0])
+	pipe := first.Header.Get("X-Relay-Pipe")
+
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/relay/data?session="+client.SessionID+"&more=1&seq=1&pipe="+pipe, pr)
+	req.Header.Set("X-Relay-Sender-Token", client.SenderToken)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := http.DefaultClient.Do(req)
+		errc <- err
+	}()
+	_, _ = pw.Write(chunks[1][:1000]) // half a chunk, then the sender gives up
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	pw.CloseWithError(context.Canceled)
+	require.Error(t, <-errc)
+	time.Sleep(100 * time.Millisecond)
+
+	require.Equal(t, http.StatusOK, postDataChunk(t, ts.URL, client.SessionID, client.SenderToken, "&more=1&seq=1&pipe="+pipe, chunks[1]).StatusCode)
+	require.Equal(t, http.StatusOK, postDataChunk(t, ts.URL, client.SessionID, client.SenderToken, "&seq=2&pipe="+pipe, chunks[2]).StatusCode)
+
+	select {
+	case b := <-got:
+		assert.Equal(t, bytes.Join(chunks, nil), b)
+	case <-time.After(5 * time.Second):
+		t.Fatal("receiver did not get the whole stream")
+	}
+}
