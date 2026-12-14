@@ -2474,7 +2474,7 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(dataCalls.reduce((n, c) => n + c.size, 0), fileBytes.length + frames * 32);
   });
 
-  test('relay sender reports a receiver reconnect instead of restarting silently', async () => {
+  function reconnectScenario({ secondPoll }) {
     app.handleSenderFileSelect(new window.File([new Uint8Array(600 * 1024)], 'r.bin'));
     class MockPC {
       constructor() { this.iceGatheringState = 'complete'; }
@@ -2484,26 +2484,59 @@ describe('Gaze Web Sender Test Suite', () => {
       async setRemoteDescription() {}
     }
     global.RTCPeerConnection = window.RTCPeerConnection = MockPC;
-    let dataCount = 0;
+    const calls = [];
     let pollCount = 0;
-    global.fetch = window.fetch = async (url) => {
+    let stale = true;
+    global.fetch = window.fetch = async (url, opts = {}) => {
       const u = url.toString();
       if (u.includes('/relay/register')) return { ok: true, status: 200, json: async () => ({ session: 's', sender_token: 't', data_chunks: '1' }) };
       if (u.includes('/relay/poll')) {
         pollCount++;
-        return pollCount === 1 ? { ok: true, status: 200, json: async () => ({ action: 'download' }) } : { ok: false, status: 404 };
+        if (pollCount === 1) return { ok: true, status: 200, json: async () => ({ action: 'download' }) };
+        if (pollCount === 2) return { ok: true, status: 200, json: async () => secondPoll };
+        return { ok: false, status: 404 };
       }
       if (u.includes('/relay/data')) {
-        dataCount++;
-        if (dataCount === 1) return { ok: true, status: 200, headers: { get: () => '1' } };
-        return { ok: false, status: 409, headers: { get: () => null } };
+        const body = new Uint8Array(await opts.body.arrayBuffer());
+        const params = new URL(u).searchParams;
+        calls.push({ params, size: body.byteLength });
+        // The first stream dies on its second request: the receiver came back.
+        if (stale) {
+          if (calls.length === 1) return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '1' : null) } };
+          stale = false;
+          return { ok: false, status: 409, headers: { get: () => null } };
+        }
+        return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '2' : null) } };
       }
       return { ok: true, status: 200, json: async () => ({}) };
     };
+    return calls;
+  }
+
+  test('relay sender waits for the receiver\'s new request after a 409 and starts over', async () => {
+    const calls = reconnectScenario({ secondPoll: { action: 'download' } });
     await app.startSenderSharing();
     await app.startSenderPolling('http://localhost:8080');
-    assert.equal(dataCount, 2);
-    assert.match(document.getElementById('error-msg').textContent, /receiver reconnected/);
+    assert.doesNotMatch(document.getElementById('error-msg').textContent, /upload failed|reconnect/i);
+    // Calls 0 and 1 are the old stream; the rest is a fresh stream from byte 0.
+    const fresh = calls.slice(2);
+    assert.ok(fresh.length >= 1);
+    assert.equal(fresh[0].params.get('pipe'), null, 'a new stream names no old pipe');
+    assert.equal(fresh[0].params.get('offset'), null);
+    const frames = Math.ceil(600 * 1024 / (64 * 1024));
+    assert.equal(fresh.reduce((n, c) => n + c.size, 0), 600 * 1024 + frames * 32);
+    assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
+  });
+
+  test('relay sender resumes from the offset the returning receiver asked for', async () => {
+    const calls = reconnectScenario({ secondPoll: { action: 'download', offset: 256 * 1024 } });
+    await app.startSenderSharing();
+    await app.startSenderPolling('http://localhost:8080');
+    assert.doesNotMatch(document.getElementById('error-msg').textContent, /upload failed|reconnect/i);
+    const fresh = calls.slice(2);
+    assert.equal(fresh[0].params.get('offset'), String(256 * 1024));
+    const frames = Math.ceil((600 - 256) * 1024 / (64 * 1024));
+    assert.equal(fresh.reduce((n, c) => n + c.size, 0), (600 - 256) * 1024 + frames * 32);
   });
 
   // A mock relay that writes numbered chunks in seq order, like the real one.
