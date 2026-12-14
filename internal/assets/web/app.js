@@ -2117,6 +2117,12 @@ class DownloadInterruptedError extends Error {}
 // WebRTCFailoverError: the direct channel died or stalled after the transfer
 // had started; the caller carries on over HTTP/relay from the bytes saved.
 class WebRTCFailoverError extends Error {}
+
+// RelayReceiverReconnectedError: the relay answered 409 because the receiver
+// asked for the file again. The sender polls for that request and starts over
+// from the offset it names.
+class RelayReceiverReconnectedError extends Error {}
+const SENDER_MAX_RESTARTS = 10;
 // No data on an open channel for this long (page visible) means it is stuck.
 const WEBRTC_STALL_MS = 8000;
 
@@ -5296,6 +5302,7 @@ async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConn
     }
   });
   isSenderPolling = true;
+  let senderRestarts = 0;
 
   try {
     while (isCurrentPoll()) {
@@ -5351,7 +5358,13 @@ async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConn
         document.getElementById('send-link-section').classList.add('hidden');
         document.getElementById('send-progress-section').classList.remove('hidden');
         document.getElementById('send-status-label').textContent = "Sending via relay…";
-        await streamFileToHTTP(backend, pollSessionID, pollToken);
+        const outcome = await streamFileToHTTP(backend, pollSessionID, pollToken, Number(data.offset) > 0 ? Number(data.offset) : 0);
+        if (outcome === 'restart' && ++senderRestarts <= SENDER_MAX_RESTARTS) continue;
+        if (outcome === 'restart') { showError('HTTP upload failed: the receiver kept reconnecting.'); break; }
+        // Everything the relay confirmed may still be on its way: a receiver
+        // that lost the connection asks again, so keep answering until the
+        // session ends or sharing is stopped.
+        if (outcome === 'done') { await waitForPollDelay(500); continue; }
         break;
       } else if (data.action === 'upload') {
         if (!isCurrentPoll()) break;
@@ -5370,7 +5383,7 @@ async function startSenderPolling(backend = getBackendURL(), pc = senderPeerConn
   }
 }
 
-async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken = senderControlToken) {
+async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken = senderControlToken, startOffset = 0) {
   const progressCircle = document.getElementById('send-progress-circle');
   const progressPct = document.getElementById('send-progress-pct');
   const statsEl = document.getElementById('send-stats');
@@ -5393,9 +5406,9 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
     };
 
     if (senderRelayDataChunks && typeof fetch === 'function') {
-      await sendFileToRelayInChunks(backend, sessionID, relayToken, updateUploadUI, senderRelayPipeline, { fullWindow: senderFastMode });
+      await sendFileToRelayInChunks(backend, sessionID, relayToken, updateUploadUI, senderRelayPipeline, { fullWindow: senderFastMode, startOffset });
       if (!senderAborted) document.getElementById('send-status-label').textContent = "Transfer Complete!";
-      return;
+      return 'done';
     }
 
     // Older relays take the whole file in one request. The hosting edge holds
@@ -5502,6 +5515,11 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
     await uploadPromise;
 
   } catch (err) {
+    if (err instanceof RelayReceiverReconnectedError && !senderAborted) {
+      const label = document.getElementById('send-status-label');
+      if (label) label.textContent = 'Receiver reconnected. Resuming…';
+      return 'restart';
+    }
     showError(`HTTP upload failed: ${err.message}`);
   }
 }
@@ -5608,11 +5626,14 @@ async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgres
   const numbered = maxWindow > 0;
   const win = new RelayWindow(numbered ? maxWindow : 1, Date.now());
   if (options.fullWindow) win.startFull();
-  let nextOffset = 0;
+  // A receiver that came back asks for the file from where it stopped; the
+  // stream then starts there and the relay is told so (offset=).
+  const startOffset = Math.max(0, Math.min(options.startOffset || 0, total));
+  let nextOffset = startOffset;
   let nextSeq = 0;
   let chunkBytes = RELAY_CHUNK_MIN_BYTES;
   let pipe = null;
-  let confirmed = 0;
+  let confirmed = startOffset;
   let prepared = null;
   const inFlight = new Map();
   const resend = [];
@@ -5640,6 +5661,7 @@ async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgres
     if (numbered) params.set('seq', String(ch.seq));
     if (!ch.last) params.set('more', '1');
     if (pipeID) params.set('pipe', pipeID);
+    else if (startOffset > 0) params.set('offset', String(startOffset));
     const started = Date.now();
     try {
       const res = await fetch(`${backend}/relay/data?${params}`, {
@@ -5700,7 +5722,7 @@ async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgres
       continue;
     }
 
-    if (res.status === 409) throw new Error('The receiver reconnected during the transfer. Start sharing again.');
+    if (res.status === 409) throw new RelayReceiverReconnectedError('The receiver reconnected during the transfer.');
     const retryable = numbered && (res.status === 0 || isRetryableRelayStatus(res.status));
     if (!retryable) {
       if (res.error) throw res.error;
@@ -6039,6 +6061,7 @@ if (typeof module !== 'undefined' && module.exports) {
     captureIncomingDataChannel,
     raceWebRTCAgainstHTTP,
     WebRTCFailoverError,
+    RelayReceiverReconnectedError,
     releaseStorageForFailover,
     sanitizeReverseFilename
   };

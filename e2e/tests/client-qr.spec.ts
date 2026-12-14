@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as crypto from 'crypto';
 import {
   startBeamSender,
   startRelayServer,
@@ -154,6 +155,78 @@ test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
       if (relayServer) await relayServer.stop();
     }
   });
+  test('Web Sender keeps serving a receiver that reconnects after its connection was cut, and the file matches', async ({ page, browser }) => {
+    relayServer = await startRelayServer();
+    const big = crypto.randomBytes(14 * 1024 * 1024);
+    const bigPath = createTestFile('sender-repoll.bin', big);
+    const expectedHash = computeHash(big);
+    const receiverPage = await browser.newPage();
+
+    try {
+      await page.goto(`${relayServer.url}/`);
+      await page.evaluate(() => {
+        document.getElementById('tab-header')?.classList.remove('hidden');
+        document.getElementById('tab-send')?.click();
+      });
+      await page.locator('#sender-file-input').setInputFiles(bigPath);
+      await page.waitForSelector('#btn-start-share:not([disabled])');
+      await page.click('#btn-start-share');
+      await expect(page.locator('#send-url-input')).toHaveValue(/enc=all/);
+      const shareURL = await page.inputValue('#send-url-input');
+
+      // WebRTC off; the first relay download is cut after ~3 MB, as if the
+      // phone lost its connection, so the receiver asks for the rest again.
+      await receiverPage.addInitScript(() => {
+        (window as any).RTCPeerConnection = class {
+          constructor() { throw new Error('forced WebRTC failure'); }
+        };
+        const realFetch = window.fetch.bind(window);
+        let cut = false;
+        (window as any).__cutDone = false;
+        window.fetch = async (input: any, init?: any) => {
+          const res = await realFetch(input, init);
+          const u = String(typeof input === 'string' ? input : input.url);
+          if (cut || !u.includes('/api/download') || !res.body) return res;
+          cut = true;
+          const reader = res.body.getReader();
+          let seen = 0;
+          const body = new ReadableStream({
+            async pull(controller) {
+              const { done, value } = await reader.read();
+              if (done) { controller.close(); return; }
+              seen += value.length;
+              controller.enqueue(value);
+              if (seen > 3 * 1024 * 1024) {
+                (window as any).__cutDone = true;
+                reader.cancel().catch(() => {});
+                controller.error(new TypeError('network error (simulated)'));
+              }
+            },
+          });
+          return new Response(body, { status: res.status, headers: res.headers });
+        };
+      });
+      const downloadPromise = receiverPage.waitForEvent('download', { timeout: 90000 });
+      await receiverPage.goto(shareURL);
+      await expect(receiverPage.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await waitForServiceWorkerReady(receiverPage);
+      await receiverPage.click('#btn-download');
+      await expect(receiverPage.locator('#state-done')).toBeVisible({ timeout: 90000 });
+      expect(await receiverPage.evaluate(() => (window as any).__cutDone)).toBe(true);
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
+      }
+      await expect(page.locator('#send-status-label')).toHaveText('Transfer Complete!', { timeout: 30000 });
+    } finally {
+      await receiverPage.close();
+      if (relayServer) await relayServer.stop();
+    }
+  });
+
   test('Web Sender in Fast mode sends a plain relay stream the receiver downloads natively', async ({ page, browser }) => {
     relayServer = await startRelayServer();
     const expectedHash = computeHash(fs.readFileSync(testFilePath));
