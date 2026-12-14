@@ -988,6 +988,9 @@ function renderQRToCanvas(qr, canvas, border = 4) {
 // A direct path that works opens within a few seconds; waiting longer only
 // delays the fallback.
 const WEBRTC_CONNECT_TIMEOUT_MS = 10000;
+// Once the plain HTTP/relay path is known to work, WebRTC gets only this long
+// (counted from that moment) before the transfer starts over HTTP instead.
+const WEBRTC_RACE_BUDGET_MS = 3000;
 const STUN_SERVERS    = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' }
@@ -3838,6 +3841,24 @@ function captureIncomingDataChannel(peerConnection) {
 }
 
 // ── WebRTC P2P mode ───────────────────────────────────────────────────────────
+// Race WebRTC against the HTTP path: once /api/meta has answered, the file can
+// already be fetched over HTTP, so WebRTC only gets a short budget from then on.
+async function raceWebRTCAgainstHTTP(channelPromise, httpReadyPromise, budgetMs = WEBRTC_RACE_BUDGET_MS) {
+  let timer = null;
+  const gaveUp = new Promise((_, reject) => {
+    httpReadyPromise.then(() => {
+      timer = setTimeout(() => reject(new Error('WebRTC slower than the HTTP path')), budgetMs);
+    }, () => {});
+  });
+  gaveUp.catch(() => {});
+  channelPromise.catch(() => {});
+  try {
+    return await Promise.race([channelPromise, gaveUp]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function startWebRTC() {
   setState('webrtc');
   setMode('webrtc', transportLabel('webrtc'));
@@ -3943,7 +3964,7 @@ async function startWebRTC() {
   const candidatePoll = setInterval(() => { addSenderCandidates().catch(() => {}); }, 1000);
   let dc;
   try {
-    dc = await incomingDataChannel.wait(WEBRTC_CONNECT_TIMEOUT_MS, pc);
+    dc = await raceWebRTCAgainstHTTP(incomingDataChannel.wait(WEBRTC_CONNECT_TIMEOUT_MS, pc), metaPromise);
   } catch (err) {
     try { pc.close(); } catch (_) {}
     throw err;
@@ -5934,6 +5955,7 @@ if (typeof module !== 'undefined' && module.exports) {
     getIceServers,
     renderClientQRCode,
     captureIncomingDataChannel,
+    raceWebRTCAgainstHTTP,
     sanitizeReverseFilename
   };
 }
