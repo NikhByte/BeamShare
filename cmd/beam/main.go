@@ -1069,7 +1069,10 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 						r := srv.NewLiveStreamReader(mainCtx, cmd.Offset)
 						err = relClient.UploadReaderAtOffset(mainCtx, r, cmd.Offset)
 						r.Close()
+					} else if relClient.DataPipeline > 0 {
+						err = uploadFileChunked(mainCtx, relClient, filePath, cmd.Offset)
 					} else {
+						// Older relay: one request for the whole file.
 						err = relClient.UploadDataAtOffset(mainCtx, filePath, cmd.Offset)
 					}
 					if err != nil {
@@ -1615,4 +1618,25 @@ func downloadFile(code string, keyOverride ...string) error {
 
 	fmt.Printf("\n\n  ✅ Saved to %s\n", outName)
 	return nil
+}
+
+// uploadFileChunked sends the file from offset to the relay in numbered
+// chunks, keeping several in flight while the link allows it. The receiver
+// sees the bytes as each chunk is confirmed instead of only at the end.
+func uploadFileChunked(ctx context.Context, client *relay.Client, filePath string, offset int64) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return fmt.Errorf("seek file to offset %d: %w", offset, err)
+		}
+	}
+	stats, err := client.UploadChunkedAtOffset(ctx, f, offset, nil)
+	if err == nil && stats.Resends > 0 {
+		fmt.Printf("  %s\n", dimStr(fmt.Sprintf("(relay: %d chunks, %d resent)", stats.Chunks, stats.Resends)))
+	}
+	return err
 }

@@ -57,6 +57,13 @@ type Session struct {
 	// dataPipeGen changes every time a receiver opens a new download pipe, so
 	// a chunked sender can tell that its continuation targets the same pipe.
 	dataPipeGen uint64
+	// Pipelined chunks (seq=<n>) are written to the pipe in seq order.
+	// dataNextSeq is the next seq to write, dataSeqBusy is set while that
+	// chunk is being copied, and dataSeqChanged is closed (and replaced)
+	// whenever either changes or the pipe is replaced.
+	dataNextSeq    int64
+	dataSeqBusy    bool
+	dataSeqChanged chan struct{}
 
 	RequestedOffset int64
 	SenderOffset    int64
@@ -453,7 +460,23 @@ func (s *Session) SetPipes(pr *io.PipeReader, pw *io.PipeWriter) {
 	}
 	s.DataPipeR = pr
 	s.DataPipeW = pw
+	s.bumpDataPipeGenLocked()
+}
+
+// bumpDataPipeGenLocked marks a new download pipe: chunk numbering starts
+// again at 0 and chunks waiting for the old pipe are woken so they can fail.
+func (s *Session) bumpDataPipeGenLocked() {
 	s.dataPipeGen++
+	s.dataNextSeq = 0
+	s.dataSeqBusy = false
+	s.notifyDataSeqLocked()
+}
+
+func (s *Session) notifyDataSeqLocked() {
+	if s.dataSeqChanged != nil {
+		close(s.dataSeqChanged)
+	}
+	s.dataSeqChanged = make(chan struct{})
 }
 
 func (s *Session) SetUploadPipes(pr *io.PipeReader, pw *io.PipeWriter) {
@@ -485,6 +508,10 @@ type failedAttempt struct {
 
 const maxFailedAttemptsEntries = 10000
 
+// DefaultMaxPipelinedChunks is the number of numbered chunks a sender may
+// have in flight per session. It is advertised at registration.
+const DefaultMaxPipelinedChunks = 4
+
 type Server struct {
 	sessions                  map[string]*Session
 	expiredSessions           map[string]time.Time
@@ -508,6 +535,11 @@ type Server struct {
 	MaxPollersPerSession      int
 	MaxDataHandlersPerSession int
 	MaxPullersPerSession      int
+	// MaxPipelinedChunks is how many numbered chunks (seq=<n>) of one
+	// session may be in flight at once. ChunkWaitTimeout bounds how long a
+	// chunk waits for the chunks before it.
+	MaxPipelinedChunks int
+	ChunkWaitTimeout   time.Duration
 }
 
 func NewServer() *Server {
@@ -532,6 +564,8 @@ func NewServerWithConfig(ttl, cleanupInterval time.Duration) *Server {
 		MaxPollersPerSession:      32,
 		MaxDataHandlersPerSession: 1,
 		MaxPullersPerSession:      1,
+		MaxPipelinedChunks:        DefaultMaxPipelinedChunks,
+		ChunkWaitTimeout:          60 * time.Second,
 		stopChan:                  make(chan struct{}),
 	}
 	s.startSweeper()
@@ -1141,9 +1175,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		"session":      sess.ID,
 		"session_id":   sess.ID,
 		"sender_token": sess.SenderToken,
-		// Tells browser senders that /relay/data accepts the body in several
+		// Tells senders that /relay/data accepts the body in several
 		// requests (more=1, pipe=<id>), see handleData.
 		"data_chunks": "1",
+		// How many numbered chunks (seq=<n>) may be in flight at once.
+		"data_pipeline": strconv.Itoa(s.maxPipelinedChunks()),
 	})
 }
 
@@ -1361,9 +1397,18 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		return
 	}
+	q := r.URL.Query()
+	seq, hasSeq, seqErr := parseChunkSeq(q.Get("seq"))
+	if seqErr != nil {
+		http.Error(w, seqErr.Error(), http.StatusBadRequest)
+		return
+	}
 	maxHandlers := s.MaxDataHandlersPerSession
 	if maxHandlers <= 0 {
 		maxHandlers = 1
+	}
+	if hasSeq && s.maxPipelinedChunks() > maxHandlers {
+		maxHandlers = s.maxPipelinedChunks()
 	}
 	if !sess.tryAcquireDataHandler(maxHandlers) {
 		w.Header().Set("Retry-After", "1")
@@ -1379,7 +1424,13 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	// one long streamed request delivers nothing until it ends; short requests
 	// reach the receiver as they go, and each response means the relay handed
 	// those bytes to the receiver's download.
-	q := r.URL.Query()
+	//
+	// Chunks may also carry seq=<n> (0 for the first). Then up to
+	// MaxPipelinedChunks requests may be in flight, and each is written to the
+	// pipe only after chunk n-1, so a sender can upload the next chunk while
+	// the relay still delivers the previous one. A chunk whose seq was already
+	// written is answered 200 with X-Relay-Duplicate: 1 and dropped, so a
+	// sender can safely resend a chunk whose answer it never got.
 	keepOpen := q.Get("more") == "1"
 	pipeParam := q.Get("pipe")
 	continuation := pipeParam != ""
@@ -1388,6 +1439,7 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	pw := sess.DataPipeW
 	pr := sess.DataPipeR
 	pipeGen := sess.dataPipeGen
+	alreadyWritten := hasSeq && continuation && pipeParam == strconv.FormatUint(pipeGen, 10) && seq < sess.dataNextSeq
 	var senderOffset, reqOffset int64
 	if !continuation {
 		senderOffset = parseSenderOffset(r, 0)
@@ -1395,6 +1447,19 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 		reqOffset = sess.RequestedOffset
 	}
 	sess.mu.Unlock()
+
+	if alreadyWritten {
+		// A resend of a chunk the relay already wrote, possibly the last one
+		// of a stream that has since ended.
+		if r.Body != nil {
+			io.Copy(io.Discard, r.Body)
+		}
+		w.Header().Set("Access-Control-Expose-Headers", "X-Relay-Pipe, X-Relay-Duplicate")
+		w.Header().Set("X-Relay-Pipe", pipeParam)
+		w.Header().Set("X-Relay-Duplicate", "1")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 
 	if pw == nil || pr == nil {
 		http.Error(w, "not found or pipe not ready", 404)
@@ -1408,8 +1473,13 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "receiver reconnected; restart from the new download request", http.StatusConflict)
 		return
 	}
-	w.Header().Set("Access-Control-Expose-Headers", "X-Relay-Pipe")
+	w.Header().Set("Access-Control-Expose-Headers", "X-Relay-Pipe, X-Relay-Duplicate")
 	w.Header().Set("X-Relay-Pipe", strconv.FormatUint(pipeGen, 10))
+
+	if hasSeq && seq > 0 && !continuation {
+		http.Error(w, "a chunk after the first must name its pipe", http.StatusBadRequest)
+		return
+	}
 
 	if senderOffset > reqOffset {
 		if r.Body != nil {
@@ -1419,6 +1489,26 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 		sess.ClosePipes(err)
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
+	}
+
+	if hasSeq {
+		status, msg := s.waitForChunkTurn(r.Context(), sess, pipeGen, seq)
+		switch status {
+		case http.StatusOK:
+		case chunkDuplicate:
+			if r.Body != nil {
+				io.Copy(io.Discard, r.Body)
+			}
+			w.Header().Set("X-Relay-Duplicate", "1")
+			w.WriteHeader(http.StatusOK)
+			return
+		default:
+			if status != 0 {
+				http.Error(w, msg, status)
+			}
+			return
+		}
+		defer sess.finishChunk(pipeGen, seq)
 	}
 
 	stopLease := s.startSessionLease(sess)
@@ -1459,6 +1549,105 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	_, copyErr = io.Copy(sessionActivityWriter{server: s, session: sess, writer: pw}, r.Body)
 	if copyErr == nil && !keepOpen {
 		pw.Close()
+	}
+	if copyErr == nil && hasSeq {
+		sess.markChunkWritten(pipeGen, seq)
+	}
+}
+
+// chunkDuplicate is returned by waitForChunkTurn for a chunk that was already
+// written to the pipe.
+const chunkDuplicate = -1
+
+func (s *Server) maxPipelinedChunks() int {
+	if s.MaxPipelinedChunks <= 0 {
+		return 1
+	}
+	return s.MaxPipelinedChunks
+}
+
+func parseChunkSeq(v string) (int64, bool, error) {
+	if v == "" {
+		return 0, false, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false, fmt.Errorf("invalid seq %q", v)
+	}
+	return n, true, nil
+}
+
+// waitForChunkTurn blocks until chunk seq is the next one to write to the pipe
+// of generation gen and claims it. It does not read the request body, so a
+// waiting chunk costs the relay no memory (the hosting edge already holds the
+// body). It returns http.StatusOK when the caller may write, chunkDuplicate
+// for a chunk that was already written, 0 when the sender went away (nothing
+// to answer), or an error status with a message.
+func (s *Server) waitForChunkTurn(ctx context.Context, sess *Session, gen uint64, seq int64) (int, string) {
+	timeout := s.ChunkWaitTimeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	sessDone := sess.contextDone()
+	for {
+		sess.mu.Lock()
+		switch {
+		case sess.closed:
+			sess.mu.Unlock()
+			return http.StatusGone, "session closed"
+		case sess.dataPipeGen != gen:
+			sess.mu.Unlock()
+			return http.StatusConflict, "receiver reconnected; restart from the new download request"
+		case seq < sess.dataNextSeq:
+			sess.mu.Unlock()
+			return chunkDuplicate, ""
+		case seq == sess.dataNextSeq && !sess.dataSeqBusy:
+			sess.dataSeqBusy = true
+			sess.mu.Unlock()
+			return http.StatusOK, ""
+		}
+		if seq >= sess.dataNextSeq+int64(s.maxPipelinedChunks()) {
+			sess.mu.Unlock()
+			return http.StatusBadRequest, fmt.Sprintf("chunk %d is too far ahead of chunk %d", seq, sess.dataNextSeq)
+		}
+		if sess.dataSeqChanged == nil {
+			sess.dataSeqChanged = make(chan struct{})
+		}
+		changed := sess.dataSeqChanged
+		sess.mu.Unlock()
+
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return 0, ""
+		case <-sessDone:
+			return http.StatusGone, "session closed"
+		case <-timer.C:
+			return http.StatusGatewayTimeout, fmt.Sprintf("chunk %d waited too long for the chunks before it", seq)
+		}
+	}
+}
+
+// markChunkWritten records that chunk seq reached the pipe.
+func (s *Session) markChunkWritten(gen uint64, seq int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dataPipeGen == gen && s.dataNextSeq == seq {
+		s.dataNextSeq = seq + 1
+	}
+}
+
+// finishChunk releases the claim on chunk seq, whether or not it was written,
+// and wakes the chunks waiting behind it. A chunk that failed is not marked
+// written, so the sender can send it again.
+func (s *Session) finishChunk(gen uint64, seq int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dataPipeGen == gen {
+		s.dataSeqBusy = false
+		s.notifyDataSeqLocked()
 	}
 }
 
@@ -1758,7 +1947,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		sess.DataPipeR = pr
 		sess.DataPipeW = pw
-		sess.dataPipeGen++
+		sess.bumpDataPipeGenLocked()
 		sess.RequestedOffset = offset
 		sess.SenderOffset = 0
 		enqueued = sess.enqueueDownloadLocked(DownloadRequest{Offset: offset, Range: rangeHdr})

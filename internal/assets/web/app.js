@@ -3787,6 +3787,9 @@ let senderAborted = false;
 let senderEncryptionKey = null;
 // Set when the relay accepts the file body in several short requests.
 let senderRelayDataChunks = false;
+// How many numbered chunks the relay lets the sender keep in flight (0: the
+// relay does not number chunks, send one at a time).
+let senderRelayPipeline = 0;
 
 function senderRelayHeaders(extra = {}, token = senderControlToken) {
   const headers = { ...extra };
@@ -3826,6 +3829,7 @@ async function startSenderSharing() {
     senderSessionID = regData.session;
     senderControlToken = regData.sender_token || null;
     senderRelayDataChunks = regData.data_chunks === '1';
+    senderRelayPipeline = Math.max(0, parseInt(regData.data_pipeline, 10) || 0);
     const sessionID = senderSessionID;
     const controlToken = senderControlToken;
 
@@ -4494,7 +4498,11 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
 const RELAY_FRAME_BYTES = 64 * 1024;
 const RELAY_CHUNK_MIN_BYTES = 256 * 1024;
 const RELAY_CHUNK_MAX_BYTES = 16 * 1024 * 1024;
+const RELAY_CHUNK_MAX_PIPELINED_BYTES = 4 * 1024 * 1024;
 const RELAY_CHUNK_TARGET_MS = 2000;
+const RELAY_CHUNK_MAX_ATTEMPTS = 5;
+const RELAY_WINDOW_GROW_AFTER = 3;
+const RELAY_WINDOW_MIN_GAIN = 0.10;
 
 async function encryptRelayFrame(plainBuf) {
   if (!senderEncryptionKey) return new Uint8Array(plainBuf);
@@ -4510,49 +4518,185 @@ async function encryptRelayFrame(plainBuf) {
 
 // nextRelayChunkSize aims for about two seconds per request: long enough to
 // hide the per-request round trip, short enough that progress keeps moving.
-function nextRelayChunkSize(lastBytes, elapsedMs) {
-  const scaled = elapsedMs > 0 ? lastBytes * (RELAY_CHUNK_TARGET_MS / elapsedMs) : RELAY_CHUNK_MAX_BYTES;
-  const clamped = Math.min(RELAY_CHUNK_MAX_BYTES, Math.max(RELAY_CHUNK_MIN_BYTES, scaled));
+// While more than one chunk is in flight the size is capped lower, so the
+// chunks kept for a resend stay small.
+function nextRelayChunkSize(lastBytes, elapsedMs, windowSize = 1) {
+  const limit = windowSize > 1 ? RELAY_CHUNK_MAX_PIPELINED_BYTES : RELAY_CHUNK_MAX_BYTES;
+  const scaled = elapsedMs > 0 ? lastBytes * (RELAY_CHUNK_TARGET_MS / elapsedMs) : limit;
+  const clamped = Math.min(limit, Math.max(RELAY_CHUNK_MIN_BYTES, scaled));
   return Math.max(RELAY_FRAME_BYTES, Math.floor(clamped / RELAY_FRAME_BYTES) * RELAY_FRAME_BYTES);
+}
+
+// RelayWindow decides how many chunks may be in flight (the same rules as
+// relay.Window in Go). It starts at 1, plain stop-and-wait. After three chunks
+// in a row succeed it allows one more, but only while each step raises the
+// measured throughput by at least 10 %; a step that does not help is undone
+// and growth stops. Any failure drops it back to 1.
+class RelayWindow {
+  constructor(max, now) {
+    this.max = Math.max(1, max | 0);
+    this.size = 1;
+    this.frozen = false;
+    this.prevRate = 0;
+    this.reset(now);
+  }
+  reset(now) {
+    this.streak = 0;
+    this.levelAt = now;
+    this.levelBytes = 0;
+  }
+  success(bytes, now) {
+    this.streak++;
+    this.levelBytes += bytes;
+    if (this.frozen || this.streak < RELAY_WINDOW_GROW_AFTER) return;
+    const secs = (now - this.levelAt) / 1000;
+    const rate = secs > 0 ? this.levelBytes / secs : 0;
+    if (this.prevRate > 0 && rate < this.prevRate * (1 + RELAY_WINDOW_MIN_GAIN)) {
+      this.size--;
+      this.frozen = true;
+      this.reset(now);
+      return;
+    }
+    if (this.size >= this.max) {
+      this.frozen = true;
+      return;
+    }
+    this.prevRate = rate;
+    this.size++;
+    this.reset(now);
+  }
+  failure(now) {
+    this.size = 1;
+    this.frozen = false;
+    this.prevRate = 0;
+    this.reset(now);
+  }
+}
+
+function isRetryableRelayStatus(status) {
+  return [408, 429, 500, 502, 503, 504].includes(status);
 }
 
 // sendFileToRelayInChunks uploads the file as a series of short requests. The
 // relay answers each one only after it has passed those bytes into the
 // receiver's download, so progress counts what reached the receiver's
 // connection, not what the browser has buffered.
-async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgress) {
+//
+// When the relay numbers chunks (maxWindow > 0), up to maxWindow requests may
+// be in flight as RelayWindow allows, the next chunk is encrypted while the
+// previous ones are on their way, and a chunk that fails is sent again (the
+// relay drops a resend of a chunk it already wrote).
+async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgress, maxWindow = senderRelayPipeline, options = {}) {
   const total = senderFile.size;
-  let offset = 0;
-  let pipe = null;
+  const numbered = maxWindow > 0;
+  const win = new RelayWindow(numbered ? maxWindow : 1, Date.now());
+  let nextOffset = 0;
+  let nextSeq = 0;
   let chunkBytes = RELAY_CHUNK_MIN_BYTES;
-  do {
-    if (senderAborted) return;
-    const end = Math.min(offset + chunkBytes, total);
+  let pipe = null;
+  let confirmed = 0;
+  let prepared = null;
+  const inFlight = new Map();
+  const resend = [];
+
+  const buildChunk = async (seq, start, end) => {
     const frames = [];
-    for (let o = offset; o < end; o += RELAY_FRAME_BYTES) {
+    for (let o = start; o < end; o += RELAY_FRAME_BYTES) {
       const plain = await senderFile.slice(o, Math.min(o + RELAY_FRAME_BYTES, end)).arrayBuffer();
       frames.push(await encryptRelayFrame(plain));
     }
-    const last = end >= total;
+    return { seq, plainBytes: end - start, last: end >= total, body: new Blob(frames, { type: 'application/octet-stream' }), attempts: 0 };
+  };
+  const prepareNext = () => {
+    if (nextSeq > 0 && nextOffset >= total) return null;
+    let size = chunkBytes;
+    if (win.size > 1) size = Math.min(size, RELAY_CHUNK_MAX_PIPELINED_BYTES);
+    if (options.maxChunkBytes) size = Math.min(size, options.maxChunkBytes);
+    const start = nextOffset;
+    const end = Math.min(start + size, total);
+    nextOffset = end;
+    return buildChunk(nextSeq++, start, end);
+  };
+  const send = async (ch, pipeID) => {
     const params = new URLSearchParams({ session: sessionID });
-    if (!last) params.set('more', '1');
-    if (pipe) params.set('pipe', pipe);
+    if (numbered) params.set('seq', String(ch.seq));
+    if (!ch.last) params.set('more', '1');
+    if (pipeID) params.set('pipe', pipeID);
     const started = Date.now();
-    const res = await fetch(`${backend}/relay/data?${params}`, {
-      method: 'POST',
-      headers: senderRelayHeaders({ 'Content-Type': 'application/octet-stream' }, relayToken),
-      body: new Blob(frames, { type: 'application/octet-stream' })
-    });
-    if (res.status === 409) throw new Error('The receiver reconnected during the transfer. Start sharing again.');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    if (!pipe) {
-      pipe = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Relay-Pipe') : null;
-      if (!pipe && !last) throw new Error('Relay did not confirm the transfer stream');
+    try {
+      const res = await fetch(`${backend}/relay/data?${params}`, {
+        method: 'POST',
+        headers: senderRelayHeaders({ 'Content-Type': 'application/octet-stream' }, relayToken),
+        body: ch.body
+      });
+      const headerPipe = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Relay-Pipe') : null;
+      return { ch, ok: res.ok, status: res.status, pipe: headerPipe, elapsed: Date.now() - started };
+    } catch (err) {
+      return { ch, ok: false, status: 0, error: err, elapsed: Date.now() - started };
     }
-    chunkBytes = nextRelayChunkSize(end - offset, Date.now() - started);
-    offset = end;
-    onProgress(offset, total);
-  } while (offset < total);
+  };
+  const lowestInFlight = () => (inFlight.size ? Math.min(...inFlight.keys()) : Infinity);
+
+  while (true) {
+    if (senderAborted) return;
+    // A resend of an earlier chunk goes out even when the window is full: the
+    // chunks after it are waiting at the relay for it.
+    while (inFlight.size < win.size || (resend.length > 0 && resend[0].seq < lowestInFlight())) {
+      let ch;
+      if (resend.length > 0) {
+        if (resend[0].seq > 0 && !pipe) break;
+        ch = resend.shift();
+      } else {
+        if (!prepared) prepared = prepareNext();
+        if (!prepared) break;
+        if (nextSeq - 1 > 0 && !pipe && inFlight.size > 0) break; // later chunks name the pipe from the first answer
+        ch = await prepared;
+        prepared = null;
+      }
+      inFlight.set(ch.seq, send(ch, pipe));
+    }
+    // Encrypt the next chunk while the current ones are on their way.
+    if (!prepared && inFlight.size > 0) prepared = prepareNext();
+
+    if (inFlight.size === 0) {
+      if (!prepared && resend.length === 0) return;
+      if (resend.length > 0 && !pipe) throw new Error('Relay did not confirm the transfer stream');
+      continue;
+    }
+
+    const res = await Promise.race(inFlight.values());
+    inFlight.delete(res.ch.seq);
+    if (senderAborted) return;
+    const now = Date.now();
+
+    if (res.ok) {
+      if (!pipe) {
+        pipe = res.pipe;
+        if (!pipe && !res.ch.last) throw new Error('Relay did not confirm the transfer stream');
+      }
+      confirmed += res.ch.plainBytes;
+      res.ch.body = null;
+      win.success(res.ch.plainBytes, now);
+      chunkBytes = nextRelayChunkSize(res.ch.plainBytes, res.elapsed, win.size);
+      onProgress(confirmed, total);
+      continue;
+    }
+
+    if (res.status === 409) throw new Error('The receiver reconnected during the transfer. Start sharing again.');
+    const retryable = numbered && (res.status === 0 || isRetryableRelayStatus(res.status));
+    if (!retryable) {
+      if (res.error) throw res.error;
+      throw new Error(`HTTP ${res.status}`);
+    }
+    res.ch.attempts++;
+    if (res.ch.attempts >= RELAY_CHUNK_MAX_ATTEMPTS) {
+      throw new Error(`Relay upload failed after ${res.ch.attempts} attempts (${res.error ? res.error.message : 'HTTP ' + res.status})`);
+    }
+    win.failure(now);
+    resend.push(res.ch);
+    resend.sort((a, b) => a.seq - b.seq);
+    await new Promise((r) => setTimeout(r, Math.min(8000, 1000 * 2 ** (res.ch.attempts - 1))));
+  }
 }
 
 function supportsStreamingRequestBodies() {
@@ -4841,6 +4985,8 @@ if (typeof module !== 'undefined' && module.exports) {
     shouldDecryptTransport,
     supportsStreamingRequestBodies,
     nextRelayChunkSize,
+    RelayWindow,
+    sendFileToRelayInChunks,
     parseSessionInput,
     getIceServers,
     renderClientQRCode,

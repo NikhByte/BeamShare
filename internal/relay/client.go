@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -65,6 +66,12 @@ type Client struct {
 	SessionID   string
 	SenderToken string
 	HTTP        HTTPClient
+
+	// DataChunks is set when the relay accepts a body split over several
+	// /relay/data requests; DataPipeline is how many numbered chunks it lets
+	// a sender keep in flight (0 when it does not number chunks).
+	DataChunks   bool
+	DataPipeline int
 }
 
 func NewClient(url string) *Client {
@@ -112,6 +119,11 @@ func (c *Client) Register(ctx context.Context) (string, error) {
 	}
 	c.SessionID = result["session"]
 	c.SenderToken = result["sender_token"]
+	c.DataChunks = result["data_chunks"] == "1"
+	c.DataPipeline = 0
+	if n, err := strconv.Atoi(result["data_pipeline"]); err == nil && n > 0 {
+		c.DataPipeline = n
+	}
 	return c.SessionID, nil
 }
 

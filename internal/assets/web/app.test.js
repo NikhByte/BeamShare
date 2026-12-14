@@ -2461,6 +2461,136 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.match(document.getElementById('error-msg').textContent, /receiver reconnected/);
   });
 
+  // A mock relay that writes numbered chunks in seq order, like the real one.
+  // Each request first spends uploadMs "uploading" (this part can overlap),
+  // then waits for its turn and is written.
+  function orderedRelayMock({ uploadMs = 15, failStatusOn = new Map() } = {}) {
+    const state = { written: [], next: 0, inFlight: 0, maxInFlight: 0, calls: [] };
+    const fetchMock = async (url, opts = {}) => {
+      const u = new URL(url.toString());
+      if (!u.pathname.endsWith('/relay/data')) return { ok: true, status: 200, json: async () => ({}) };
+      const callNo = state.calls.length + 1;
+      const params = u.searchParams;
+      state.calls.push({ seq: params.get('seq'), more: params.get('more'), pipe: params.get('pipe') });
+      state.inFlight++;
+      state.maxInFlight = Math.max(state.maxInFlight, state.inFlight);
+      try {
+        if (failStatusOn.has(callNo)) {
+          return { ok: false, status: failStatusOn.get(callNo), headers: { get: () => null } };
+        }
+        const body = new Uint8Array(await opts.body.arrayBuffer());
+        await new Promise((r) => setTimeout(r, uploadMs));
+        const seq = Number(params.get('seq'));
+        while (seq > state.next) await new Promise((r) => setTimeout(r, 1));
+        if (seq < state.next) return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '3' : (h === 'X-Relay-Duplicate' ? '1' : null)) } };
+        state.written.push(body);
+        state.next++;
+        return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '3' : null) } };
+      } finally {
+        state.inFlight--;
+      }
+    };
+    return { state, fetchMock };
+  }
+
+  async function relayPlaintext(chunks) {
+    const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    let o = 0;
+    for (const c of chunks) { all.set(c, o); o += c.length; }
+    const key = app.get_senderEncryptionKey();
+    if (!key) return all;
+    const out = [];
+    for (let p = 0; p < all.length;) {
+      const len = new DataView(all.buffer, p, 4).getUint32(0, false);
+      const nonce = all.slice(p + 4, p + 16);
+      const ct = all.slice(p + 16, p + 4 + len);
+      out.push(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, ct)));
+      p += 4 + len;
+    }
+    return relayPlaintextJoin(out);
+  }
+  function relayPlaintextJoin(parts) {
+    const all = new Uint8Array(parts.reduce((n, c) => n + c.length, 0));
+    let o = 0;
+    for (const c of parts) { all.set(c, o); o += c.length; }
+    return all;
+  }
+
+  test('RelayWindow grows while throughput rises, undoes a step that does not help, and drops to 1 on failure', () => {
+    let now = 0;
+    const rising = new app.RelayWindow(4, now);
+    for (let level = 1; level <= 4; level++) {
+      assert.equal(rising.size, level);
+      for (let i = 0; i < 3; i++) { now += 1000; rising.success(level * 1000, now); }
+    }
+    assert.equal(rising.size, 4);
+
+    now = 0;
+    const flat = new app.RelayWindow(4, now);
+    for (let i = 0; i < 20; i++) { now += 1000; flat.success(1000, now); }
+    assert.equal(flat.size, 1);
+
+    now = 0;
+    const failing = new app.RelayWindow(4, now);
+    for (let level = 1; level <= 2; level++) {
+      for (let i = 0; i < 3; i++) { now += 1000; failing.success(level * 1000, now); }
+    }
+    assert.equal(failing.size, 3);
+    failing.failure(now);
+    assert.equal(failing.size, 1);
+  });
+
+  test('pipelined relay sender keeps several numbered chunks in flight and the relay gets them in order', async () => {
+    const fileBytes = new Uint8Array(40 * 64 * 1024).map((_, i) => (i * 7) % 253);
+    app.handleSenderFileSelect(new window.File([fileBytes], 'pipe.bin'));
+    const { state, fetchMock } = orderedRelayMock();
+    global.fetch = window.fetch = fetchMock;
+    const progress = [];
+    await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', (done, total) => progress.push([done, total]), 4, { maxChunkBytes: 64 * 1024 });
+
+    assert.ok(state.maxInFlight > 1, `expected chunks in flight at once, max was ${state.maxInFlight}`);
+    assert.ok(state.maxInFlight <= 4);
+    state.calls.forEach((c, i) => {
+      assert.equal(c.seq, String(i));
+      assert.equal(c.pipe, i === 0 ? null : '3');
+      assert.equal(c.more, i === state.calls.length - 1 ? null : '1');
+    });
+    assert.deepEqual(await relayPlaintext(state.written), fileBytes);
+    assert.deepEqual(progress[progress.length - 1], [fileBytes.length, fileBytes.length]);
+    for (let i = 1; i < progress.length; i++) assert.ok(progress[i][0] >= progress[i - 1][0]);
+  });
+
+  test('pipelined relay sender resends a chunk that failed and the file still arrives intact', async () => {
+    const fileBytes = new Uint8Array(6 * 64 * 1024).map((_, i) => (i * 3) % 241);
+    app.handleSenderFileSelect(new window.File([fileBytes], 'retry.bin'));
+    const { state, fetchMock } = orderedRelayMock({ failStatusOn: new Map([[3, 502]]) });
+    global.fetch = window.fetch = fetchMock;
+    const realSetTimeout = global.setTimeout;
+    // Skip the resend backoff.
+    global.setTimeout = window.setTimeout = (fn, ms) => realSetTimeout(fn, ms >= 1000 ? 0 : ms);
+    try {
+      await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 4, { maxChunkBytes: 64 * 1024 });
+    } finally {
+      global.setTimeout = window.setTimeout = realSetTimeout;
+    }
+    assert.deepEqual(await relayPlaintext(state.written), fileBytes);
+    assert.ok(state.calls.length > 6, 'the failed chunk must have been sent again');
+  });
+
+  test('relay sender without numbered chunks does not resend (an older relay would write it twice)', async () => {
+    app.handleSenderFileSelect(new window.File([new Uint8Array(3 * 64 * 1024)], 'old.bin'));
+    const { fetchMock } = orderedRelayMock({ failStatusOn: new Map([[2, 502]]) });
+    global.fetch = window.fetch = async (url, opts) => {
+      const u = new URL(url.toString());
+      u.searchParams.set('seq', String(Number(u.searchParams.get('seq') || 0)));
+      return fetchMock(u.toString(), opts);
+    };
+    await assert.rejects(
+      app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 0, { maxChunkBytes: 64 * 1024 }),
+      /HTTP 502/
+    );
+  });
+
   test('relay chunk size grows on fast links and shrinks on slow ones within bounds', () => {
     const KB = 1024;
     const MB = 1024 * KB;
@@ -2469,6 +2599,7 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(app.nextRelayChunkSize(4 * MB, 60000), 256 * KB);
     assert.equal(app.nextRelayChunkSize(1 * MB, 0), 16 * MB);
     assert.equal(app.nextRelayChunkSize(1 * MB, 3000) % (64 * KB), 0);
+    assert.equal(app.nextRelayChunkSize(16 * MB, 10, 2), 4 * MB);
   });
 
   test('sharing QR fills its canvas with whole pixels per module and a short link', async () => {
