@@ -1509,6 +1509,30 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer sess.finishChunk(pipeGen, seq)
+
+		// Read the whole numbered chunk before writing any of it, so a sender
+		// that gives up halfway leaves the stream untouched and can send the
+		// chunk again. Only the chunk whose turn it is is held in memory.
+		body, errRead := io.ReadAll(io.LimitReader(r.Body, maxNumberedChunkBytes+1))
+		if errRead != nil {
+			return // the sender went away; the chunk is not marked written
+		}
+		if int64(len(body)) > maxNumberedChunkBytes {
+			http.Error(w, "chunk too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		stopLease := s.startSessionLease(sess)
+		defer stopLease()
+		if _, errWrite := (sessionActivityWriter{server: s, session: sess, writer: pw}).Write(body); errWrite != nil {
+			sess.ClosePipesIfMatch(pr, pw, errWrite)
+			http.Error(w, "receiver is gone", http.StatusGone)
+			return
+		}
+		if !keepOpen {
+			pw.Close()
+		}
+		sess.markChunkWritten(pipeGen, seq)
+		return
 	}
 
 	stopLease := s.startSessionLease(sess)
@@ -1550,10 +1574,11 @@ func (s *Server) handleData(w http.ResponseWriter, r *http.Request) {
 	if copyErr == nil && !keepOpen {
 		pw.Close()
 	}
-	if copyErr == nil && hasSeq {
-		sess.markChunkWritten(pipeGen, seq)
-	}
 }
+
+// maxNumberedChunkBytes bounds one numbered chunk: the largest chunk a
+// sender makes (16 MB) plus its encryption framing, with room to spare.
+const maxNumberedChunkBytes = 17 << 20
 
 // chunkDuplicate is returned by waitForChunkTurn for a chunk that was already
 // written to the pipe.
