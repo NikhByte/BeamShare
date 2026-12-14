@@ -200,6 +200,26 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.equal(await capture.wait(10), earlyChannel);
   });
 
+  test('WebRTC gives way to the HTTP path after the short budget', async () => {
+    const never = new Promise(() => {});
+    const started = Date.now();
+    await assert.rejects(app.raceWebRTCAgainstHTTP(never, Promise.resolve({}), 50), /slower than the HTTP path/);
+    assert.ok(Date.now() - started < 1000);
+  });
+
+  test('WebRTC wins the race when it opens within the budget', async () => {
+    const channel = { label: 'beam-file' };
+    const opens = new Promise(r => setTimeout(() => r(channel), 20));
+    assert.equal(await app.raceWebRTCAgainstHTTP(opens, Promise.resolve({}), 500), channel);
+  });
+
+  test('WebRTC keeps its full timeout while the HTTP path is not confirmed', async () => {
+    const channel = { label: 'beam-file' };
+    const opens = new Promise(r => setTimeout(() => r(channel), 120));
+    const httpFails = Promise.reject(new Error('meta failed'));
+    assert.equal(await app.raceWebRTCAgainstHTTP(opens, httpFails, 20), channel);
+  });
+
   test('WebRTC receiver stops waiting as soon as ICE fails', async () => {
     const listeners = {};
     const pc = {
