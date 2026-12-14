@@ -731,67 +731,75 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
-  test('A relay stream altered in transit is refused and nothing is saved', async ({ page }) => {
-    let relayInstance: RelayServerInstance | null = null;
-    let beamInstance: BeamSenderInstance | null = null;
-    let downloads = 0;
-    try {
-      relayInstance = await startRelayServer();
-      beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
-      const parsed = await beamInstance.parsedPromise;
-      const relayURL = new URL(parsed.relayDisplayURL!);
-      relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+  // These tests rewrite the relay's response with page.route. WebKit does not
+  // route requests that a service worker handles, so the page's own service
+  // worker is blocked for them; the download then takes the same relay path
+  // without it.
+  test.describe('tampered relay streams', () => {
+    test.use({ serviceWorkers: 'block' });
 
-      await page.route('**/api/download**', async route => {
-        const response = await route.fetch();
-        const body = Buffer.from(await response.body());
-        body[100] ^= 0x01; // one bit inside the first encrypted frame
-        await route.fulfill({ status: 200, headers: { 'content-type': 'application/octet-stream' }, body });
-      });
-      page.on('download', () => { downloads++; });
+    test('A relay stream altered in transit is refused and nothing is saved', async ({ page }) => {
+      let relayInstance: RelayServerInstance | null = null;
+      let beamInstance: BeamSenderInstance | null = null;
+      let downloads = 0;
+      try {
+        relayInstance = await startRelayServer();
+        beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
+        const parsed = await beamInstance.parsedPromise;
+        const relayURL = new URL(parsed.relayDisplayURL!);
+        relayURL.searchParams.set('local', 'http://127.0.0.1:0');
 
-      await page.goto(relayURL.toString());
-      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
-      await page.click('#btn-download');
-      await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
-      await expect(page.locator('#error-msg')).toContainText(/Download failed/i);
-      expect(downloads).toBe(0);
-    } finally {
-      if (beamInstance) await beamInstance.stop();
-      if (relayInstance) await relayInstance.stop();
-    }
-  });
+        await page.route('**/api/download**', async route => {
+          const response = await route.fetch();
+          const body = Buffer.from(await response.body());
+          body[100] ^= 0x01; // one bit inside the first encrypted frame
+          await route.fulfill({ status: 200, headers: { 'content-type': 'application/octet-stream' }, body });
+        });
+        page.on('download', () => { downloads++; });
 
-  test('A relay stream missing its closing frame is refused', async ({ page }) => {
-    let relayInstance: RelayServerInstance | null = null;
-    let beamInstance: BeamSenderInstance | null = null;
-    let downloads = 0;
-    try {
-      relayInstance = await startRelayServer();
-      beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
-      const parsed = await beamInstance.parsedPromise;
-      const relayURL = new URL(parsed.relayDisplayURL!);
-      relayURL.searchParams.set('local', 'http://127.0.0.1:0');
+        await page.goto(relayURL.toString());
+        await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+        await page.click('#btn-download');
+        await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
+        await expect(page.locator('#error-msg')).toContainText(/Download failed/i);
+        expect(downloads).toBe(0);
+      } finally {
+        if (beamInstance) await beamInstance.stop();
+        if (relayInstance) await relayInstance.stop();
+      }
+    });
 
-      await page.route('**/api/download**', async route => {
-        const response = await route.fetch();
-        const body = Buffer.from(await response.body());
-        // The closing frame is 4 + 12 + 32 + 16 = 64 bytes: every data byte
-        // arrives, only the proof that the stream is complete is missing.
-        await route.fulfill({ status: 200, headers: { 'content-type': 'application/octet-stream' }, body: body.subarray(0, body.length - 64) });
-      });
-      page.on('download', () => { downloads++; });
+    test('A relay stream missing its closing frame is refused', async ({ page }) => {
+      let relayInstance: RelayServerInstance | null = null;
+      let beamInstance: BeamSenderInstance | null = null;
+      let downloads = 0;
+      try {
+        relayInstance = await startRelayServer();
+        beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
+        const parsed = await beamInstance.parsedPromise;
+        const relayURL = new URL(parsed.relayDisplayURL!);
+        relayURL.searchParams.set('local', 'http://127.0.0.1:0');
 
-      await page.goto(relayURL.toString());
-      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
-      await page.click('#btn-download');
-      await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
-      await expect(page.locator('#error-msg')).toContainText(/closing frame/i);
-      expect(downloads).toBe(0);
-    } finally {
-      if (beamInstance) await beamInstance.stop();
-      if (relayInstance) await relayInstance.stop();
-    }
+        await page.route('**/api/download**', async route => {
+          const response = await route.fetch();
+          const body = Buffer.from(await response.body());
+          // The closing frame is 4 + 12 + 32 + 16 = 64 bytes: every data byte
+          // arrives, only the proof that the stream is complete is missing.
+          await route.fulfill({ status: 200, headers: { 'content-type': 'application/octet-stream' }, body: body.subarray(0, body.length - 64) });
+        });
+        page.on('download', () => { downloads++; });
+
+        await page.goto(relayURL.toString());
+        await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+        await page.click('#btn-download');
+        await expect(page.locator('#state-error')).toBeVisible({ timeout: 30000 });
+        await expect(page.locator('#error-msg')).toContainText(/closing frame/i);
+        expect(downloads).toBe(0);
+      } finally {
+        if (beamInstance) await beamInstance.stop();
+        if (relayInstance) await relayInstance.stop();
+      }
+    });
   });
 
   test('A LAN download whose SHA-256 differs from the sender\'s is reported as damaged', async ({ page }) => {
