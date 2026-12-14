@@ -500,6 +500,31 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.deepEqual(sentMessages, ['PAUSE', 'RESUME'], 'RESUME signal must be sent when queue drops below LWM');
   });
 
+  test('SequentialChunkQueue abandon drops queued chunks and waits for the write in flight', async () => {
+    const written = [];
+    let release;
+    const gate = new Promise(r => { release = r; });
+    const queue = new app.SequentialChunkQueue({
+      highWatermark: 1 << 20,
+      lowWatermark: 1 << 10,
+      dataChannel: null,
+      onError: () => {},
+      writeHandler: async (chunk) => { await gate; written.push(chunk.length); },
+    });
+    queue.enqueue(new Uint8Array(10));
+    queue.enqueue(new Uint8Array(20));
+    queue.enqueue(new Uint8Array(30));
+    let done = false;
+    const abandoning = queue.abandon().then(() => { done = true; });
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(done, false, 'abandon waits for the chunk being written');
+    release();
+    await abandoning;
+    assert.deepEqual(written, [10], 'only the chunk in flight is written');
+    queue.enqueue(new Uint8Array(5));
+    assert.equal(queue.queue.length, 0, 'nothing is accepted afterwards');
+  });
+
   test('SequentialChunkQueue — Error Propagation in Write Handler', async () => {
     let capturedError = null;
     const queue = new app.SequentialChunkQueue({
