@@ -211,6 +211,41 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.equal(await capture.wait(10), earlyChannel);
   });
 
+  test('WebRTC receiver stops waiting as soon as ICE fails', async () => {
+    const listeners = {};
+    const pc = {
+      iceConnectionState: 'checking',
+      addEventListener: (type, fn) => { listeners[type] = fn; },
+      removeEventListener: (type) => { delete listeners[type]; }
+    };
+    const capture = app.captureIncomingDataChannel(pc);
+    const started = Date.now();
+    const waiting = capture.wait(5000, pc);
+    pc.iceConnectionState = 'failed';
+    listeners.iceconnectionstatechange();
+    await assert.rejects(waiting, /WebRTC connection failed/);
+    assert.ok(Date.now() - started < 1000);
+    assert.equal(listeners.iceconnectionstatechange, undefined, 'listeners are removed');
+  });
+
+  test('waitForInitialICECandidate with preferPublic waits past host candidates for a STUN one', async () => {
+    const listeners = {};
+    const pc = {
+      iceGatheringState: 'gathering',
+      localDescription: { sdp: 'v=0' },
+      addEventListener: (type, fn) => { listeners[type] = fn; },
+      removeEventListener: () => {}
+    };
+    let done = false;
+    const waiting = app.waitForInitialICECandidate(pc, [], 2000, { preferPublic: true }).then(() => { done = true; });
+    listeners.icecandidate({ candidate: { candidate: 'candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host', type: 'host' } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(done, false, 'a host candidate alone does not end the wait');
+    listeners.icecandidate({ candidate: { candidate: 'candidate:2 1 udp 1686052607 203.0.113.9 50000 typ srflx raddr 192.168.1.5 rport 50000', type: 'srflx' } });
+    await waiting;
+    assert.equal(done, true);
+  });
+
   test('UI State Transitions', () => {
     app.setState('loading');
     assert.equal(document.getElementById('state-loading').classList.contains('hidden'), false);
@@ -2355,6 +2390,132 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(app.sanitizeReverseFilename('../folder\\report:name?.txt'), 'report_name_.txt');
     assert.equal(app.sanitizeReverseFilename('..'), 'upload.bin');
   });
+
+  test('relay sender uploads in short requests and counts progress only after each one is answered', async () => {
+    const fileBytes = new Uint8Array(700 * 1024).map((_, i) => i % 251);
+    app.handleSenderFileSelect(new window.File([fileBytes], 'chunks.bin', { type: 'application/octet-stream' }));
+
+    class MockPC {
+      constructor() { this.iceGatheringState = 'complete'; }
+      createDataChannel() { return {}; }
+      async createOffer() { return { sdp: 'v=0' }; }
+      async setLocalDescription(d) { this.localDescription = d; }
+      async setRemoteDescription() {}
+    }
+    global.RTCPeerConnection = window.RTCPeerConnection = MockPC;
+
+    const dataCalls = [];
+    const statsAtCall = [];
+    let pollCount = 0;
+    global.fetch = window.fetch = async (url, opts = {}) => {
+      const u = url.toString();
+      if (u.includes('/relay/register')) {
+        return { ok: true, status: 200, json: async () => ({ session: 'chunk-sess', sender_token: 'tok', data_chunks: '1' }) };
+      }
+      if (u.includes('/relay/state')) return { ok: true, status: 200, json: async () => ({}) };
+      if (u.includes('/relay/poll')) {
+        pollCount++;
+        return pollCount === 1
+          ? { ok: true, status: 200, json: async () => ({ action: 'download' }) }
+          : { ok: false, status: 404 };
+      }
+      if (u.includes('/relay/data')) {
+        statsAtCall.push(document.getElementById('send-stats').textContent);
+        const body = new Uint8Array(await opts.body.arrayBuffer());
+        dataCalls.push({ params: new URL(u).searchParams, size: body.byteLength, token: opts.headers['X-Relay-Sender-Token'] });
+        return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '7' : null) } };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    await app.startSenderSharing();
+    await app.startSenderPolling('http://localhost:8080');
+
+    assert.ok(dataCalls.length >= 2, `expected several requests, got ${dataCalls.length}`);
+    dataCalls.forEach((call, i) => {
+      const last = i === dataCalls.length - 1;
+      assert.equal(call.token, 'tok');
+      assert.equal(call.params.get('more'), last ? null : '1');
+      assert.equal(call.params.get('pipe'), i === 0 ? null : '7');
+    });
+    // Nothing is reported as sent before the relay answered the first request.
+    assert.equal(statsAtCall[0], '— / —');
+    assert.equal(document.getElementById('send-stats').textContent, `${app.formatBytes(fileBytes.length)} / ${app.formatBytes(fileBytes.length)}`);
+    assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
+    // Every 64 KiB frame carries 4 + 12 + 16 bytes of framing and tag.
+    const frames = Math.ceil(fileBytes.length / (64 * 1024));
+    assert.equal(dataCalls.reduce((n, c) => n + c.size, 0), fileBytes.length + frames * 32);
+  });
+
+  test('relay sender reports a receiver reconnect instead of restarting silently', async () => {
+    app.handleSenderFileSelect(new window.File([new Uint8Array(600 * 1024)], 'r.bin'));
+    class MockPC {
+      constructor() { this.iceGatheringState = 'complete'; }
+      createDataChannel() { return {}; }
+      async createOffer() { return { sdp: 'v=0' }; }
+      async setLocalDescription(d) { this.localDescription = d; }
+      async setRemoteDescription() {}
+    }
+    global.RTCPeerConnection = window.RTCPeerConnection = MockPC;
+    let dataCount = 0;
+    let pollCount = 0;
+    global.fetch = window.fetch = async (url) => {
+      const u = url.toString();
+      if (u.includes('/relay/register')) return { ok: true, status: 200, json: async () => ({ session: 's', sender_token: 't', data_chunks: '1' }) };
+      if (u.includes('/relay/poll')) {
+        pollCount++;
+        return pollCount === 1 ? { ok: true, status: 200, json: async () => ({ action: 'download' }) } : { ok: false, status: 404 };
+      }
+      if (u.includes('/relay/data')) {
+        dataCount++;
+        if (dataCount === 1) return { ok: true, status: 200, headers: { get: () => '1' } };
+        return { ok: false, status: 409, headers: { get: () => null } };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    await app.startSenderSharing();
+    await app.startSenderPolling('http://localhost:8080');
+    assert.equal(dataCount, 2);
+    assert.match(document.getElementById('error-msg').textContent, /receiver reconnected/);
+  });
+
+  test('relay chunk size grows on fast links and shrinks on slow ones within bounds', () => {
+    const KB = 1024;
+    const MB = 1024 * KB;
+    assert.equal(app.nextRelayChunkSize(256 * KB, 100), 5 * MB);
+    assert.equal(app.nextRelayChunkSize(16 * MB, 10), 16 * MB);
+    assert.equal(app.nextRelayChunkSize(4 * MB, 60000), 256 * KB);
+    assert.equal(app.nextRelayChunkSize(1 * MB, 0), 16 * MB);
+    assert.equal(app.nextRelayChunkSize(1 * MB, 3000) % (64 * KB), 0);
+  });
+
+  test('sharing QR fills its canvas with whole pixels per module and a short link', async () => {
+    app.handleSenderFileSelect(new window.File([new Uint8Array(10)], 'qr.bin'));
+    class MockPC {
+      constructor() { this.iceGatheringState = 'complete'; }
+      createDataChannel() { return {}; }
+      async createOffer() { return { sdp: 'v=0' }; }
+      async setLocalDescription(d) { this.localDescription = d; }
+    }
+    global.RTCPeerConnection = window.RTCPeerConnection = MockPC;
+    global.fetch = window.fetch = async (url) => {
+      const u = url.toString();
+      if (u.includes('/relay/register')) return { ok: true, status: 200, json: async () => ({ session: 'a'.repeat(32), sender_token: 't' }) };
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    await app.startSenderSharing();
+
+    const shareURL = new URL(document.getElementById('send-url-input').value);
+    // The page's own origin is the default backend, so the link does not repeat it.
+    assert.equal(shareURL.searchParams.get('backend'), null);
+    const canvas = document.getElementById('send-qr-canvas');
+    const qr = window.qrcodegen.QrCode.encodeText(shareURL.href, window.qrcodegen.QrCode.Ecc.MEDIUM);
+    const modules = qr.size + 8;
+    assert.equal(canvas.width % modules, 0, 'bitmap is a whole number of pixels per module');
+    assert.ok(canvas.width >= 240, `bitmap ${canvas.width}px is large enough to scan`);
+    assert.equal(canvas.width, canvas.height);
+  });
+
 });
 
 describe('WebRTC Buffer Backpressure Suite', () => {
