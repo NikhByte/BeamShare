@@ -1627,17 +1627,17 @@ describe('Gaze Web Sender Test Suite', () => {
   test('status line names the transport: Direct, LAN or Via relay', () => {
     window.history.replaceState({}, '', '/?token=abc&mode=webrtc');
     window.GAZE_BACKEND_URL = undefined;
-    assert.equal(app.transportLabel('webrtc'), 'Direct');
-    assert.equal(app.transportLabel('http'), 'LAN');
+    assert.equal(app.transportLabel('webrtc'), 'Direct · encrypted');
+    assert.equal(app.transportLabel('http'), 'Same Wi-Fi · not encrypted');
     assert.equal(app.httpModeDesc('OPFS'), 'LAN HTTP (OPFS)');
 
     const local = 'http://192.168.1.20:8080/?token=abc';
     window.history.replaceState({}, '', `/?s=relay-session&local=${encodeURIComponent(local)}&enc=relay`);
-    assert.equal(app.transportLabel('http'), 'Via relay');
+    assert.equal(app.transportLabel('http'), 'Via relay · end-to-end encrypted');
     assert.equal(app.httpModeDesc('SW Pipe'), 'Via relay (SW Pipe)');
 
     window.GAZE_BACKEND_URL = local;
-    assert.equal(app.transportLabel('http'), 'LAN', 'relay page that reached the LAN server directly');
+    assert.equal(app.transportLabel('http'), 'Same Wi-Fi · not encrypted', 'relay page that reached the LAN server directly');
     window.GAZE_BACKEND_URL = undefined;
   });
 

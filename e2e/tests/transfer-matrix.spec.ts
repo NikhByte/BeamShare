@@ -223,7 +223,7 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       // WebRTC is skipped here: the HTTP link is already direct and only a
       // native browser download can stream to disk on this page.
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
-      await expect(page.locator('#mode-label')).toHaveText('LAN');
+      await expect(page.locator('#mode-label')).toHaveText('Same Wi-Fi · not encrypted');
 
       const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
       await page.click('#btn-download');
@@ -257,12 +257,17 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       const parsed = await beamInstance.parsedPromise;
       const relayURL = new URL(parsed.relayDisplayURL!);
       expect(relayURL.searchParams.get('enc')).toBe('relay');
+      // Short link: the LAN address and its token stay with the relay session.
+      expect(relayURL.searchParams.get('local')).toBeNull();
+      expect(relayURL.searchParams.get('token')).toBeNull();
+      expect(parsed.relayDisplayURL!.length).toBeLessThan(130);
 
       await page.goto(relayURL.toString());
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
       const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
       await page.click('#btn-download');
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-meta')).toContainText('LAN HTTP');
 
       const download = await downloadPromise;
       const downloadPath = await download.path();

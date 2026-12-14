@@ -1093,7 +1093,9 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		if fastMode {
 			linkMode = "fast=1"
 		}
-		display = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&%s", baseHost, sessionID, token, url.QueryEscape(localURLWithToken), linkMode)
+		// The LAN address and its token are stored with the relay session
+		// (meta "local"), so the link carries only the session and the key.
+		display = fmt.Sprintf("%s/?s=%s&%s", baseHost, sessionID, linkMode)
 		if receiverURL != "" {
 			display += "&backend=" + url.QueryEscape(relayURL)
 		}
@@ -1101,7 +1103,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			display += "#k=" + relKeyStr
 		}
 
-		qr = fmt.Sprintf("%s/?s=%s&token=%s&local=%s&%s", baseHost, sessionID, token, url.QueryEscape(localURLWithToken), linkMode)
+		qr = fmt.Sprintf("%s/?s=%s&%s", baseHost, sessionID, linkMode)
 		if receiverURL != "" {
 			qr += "&backend=" + url.QueryEscape(relayURL)
 		}
@@ -1160,6 +1162,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				"mime":            "application/octet-stream",
 				"relay_encrypted": len(relClient.Key) == 32,
 				"kind":            sendSourceKind(),
+				"local":           localURLWithToken,
 				"count":           sendSourceCount(),
 				"frames":          relayFrameFormat(relClient),
 			}

@@ -103,3 +103,29 @@ describe('Fast (not private) mode', () => {
     assert.equal(w.size, 1);
   });
 });
+
+describe('Short relay links', () => {
+  test('the page takes the LAN address from the relay session and keeps the key', async () => {
+    const { app, window } = loadApp('https://beam.example/?s=sess1&enc=relay#k=KEY');
+    const local = 'http://192.168.1.5:8080/?token=lan-token';
+    global.fetch = window.fetch = async (url) => {
+      if (String(url).includes('/api/meta')) return { ok: true, status: 200, json: async () => ({ name: 'f', size: 1, local }) };
+      return { ok: false, status: 404 };
+    };
+    assert.equal(await app.adoptLocalURLFromRelay(), local);
+    const u = new URL(window.location.href);
+    assert.equal(u.searchParams.get('local'), local);
+    assert.equal(u.searchParams.get('s'), 'sess1');
+    assert.equal(u.hash, '#k=KEY');
+  });
+
+  test('a relay without a LAN address, or a bad one, changes nothing', async () => {
+    const { app, window } = loadApp('https://beam.example/?s=sess1&enc=relay#k=KEY');
+    let local = 'javascript:alert(1)';
+    global.fetch = window.fetch = async () => ({ ok: true, status: 200, json: async () => ({ local }) });
+    assert.equal(await app.adoptLocalURLFromRelay(), null);
+    local = undefined;
+    assert.equal(await app.adoptLocalURLFromRelay(), null);
+    assert.equal(new URL(window.location.href).searchParams.get('local'), null);
+  });
+});

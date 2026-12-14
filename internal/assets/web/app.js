@@ -2708,6 +2708,12 @@ async function bootstrap() {
     return;
   }
 
+  // Short relay links leave the sender's LAN address out; the relay keeps it
+  // with the session.
+  if (!localURL && params.get('s')) {
+    localURL = await adoptLocalURLFromRelay();
+  }
+
   if (localURL) {
     try {
       setLoadingSub('Attempting direct local connection…');
@@ -2746,6 +2752,29 @@ async function bootstrap() {
   // Fallback: regular HTTP mode
   setLoadingSub('Fetching file metadata…');
   await fetchMetaAndShowReady();
+}
+
+// Reads the sender's LAN address from the relay session and puts it in the
+// page URL as local=, where the rest of the page looks for it.
+async function adoptLocalURLFromRelay() {
+  try {
+    setLoadingSub('Asking the relay for the sender…');
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+    const res = await authFetch(apiPath('/api/meta'), controller ? { signal: controller.signal } : {});
+    if (timer) clearTimeout(timer);
+    if (!res.ok) return null;
+    const meta = await res.json();
+    const local = meta && typeof meta.local === 'string' ? meta.local : '';
+    if (!/^https?:\/\//i.test(local)) return null;
+    const u = new URL(window.location.href);
+    u.searchParams.set('local', local);
+    window.history.replaceState(window.history.state, '', u.toString());
+    return local;
+  } catch (err) {
+    console.warn('Could not read the sender address from the relay:', err);
+    return null;
+  }
 }
 
 // ── HTTP mode ─────────────────────────────────────────────────────────────────
@@ -2910,14 +2939,22 @@ function nativeDownloadURL() {
 }
 
 // transportLabel names the path a transfer uses, for the status line.
+// The labels say plainly what protects the bytes on that path.
 function transportLabel(transport) {
-  if (transport === 'webrtc') return 'Direct';
-  return (isRelayPage() && !isDirectLocalBackendActive()) ? 'Via relay' : 'LAN';
+  if (transport === 'webrtc') return 'Direct · encrypted';
+  if (isRelayPage() && !isDirectLocalBackendActive()) {
+    return shouldDecryptTransport('http') ? 'Via relay · end-to-end encrypted' : 'Via relay · not private';
+  }
+  return 'Same Wi-Fi · not encrypted';
+}
+
+function isRelayTransport() {
+  return isRelayPage() && !isDirectLocalBackendActive();
 }
 
 // httpModeDesc describes a finished HTTP transfer and its storage target.
 function httpModeDesc(storage) {
-  return transportLabel('http') === 'Via relay' ? `Via relay (${storage})` : `LAN HTTP (${storage})`;
+  return isRelayTransport() ? `Via relay (${storage})` : `LAN HTTP (${storage})`;
 }
 
 function showStorageWarning(text) {
@@ -2987,7 +3024,7 @@ function startNativeLANDownload() {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { if (a.parentNode) a.parentNode.removeChild(a); }, 5000);
-  setMode('http', viaRelay ? 'Via relay' : 'LAN');
+  setMode('http', transportLabel('http'));
   showDone(currentFile.name, currentFile.size, label, 'unchecked');
   const doneTitle = document.getElementById('done-title');
   if (doneTitle) doneTitle.textContent = 'Download started';
@@ -3801,7 +3838,7 @@ function captureIncomingDataChannel(peerConnection) {
 // ── WebRTC P2P mode ───────────────────────────────────────────────────────────
 async function startWebRTC() {
   setState('webrtc');
-  setMode('webrtc', 'Direct (WebRTC)');
+  setMode('webrtc', transportLabel('webrtc'));
 
   let decryptionKey = null;
   try {
@@ -5872,6 +5909,7 @@ if (typeof module !== 'undefined' && module.exports) {
     nativeDownloadURL,
     verifyPickedFile,
     transportLabel,
+    adoptLocalURLFromRelay,
     httpModeDesc,
     opfsCleanupDelay,
     sweepStaleOPFSTempFiles,
