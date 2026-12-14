@@ -117,6 +117,7 @@
           <span class="file-size" id="file-size">—</span>
           <span class="file-badge" id="file-mime">—</span>
         </div>
+        <p class="fast-warning hidden" id="fast-warning" role="note"><strong>Fast · not private.</strong> The relay service can see this file. The sender chose this for a file they are fine sharing publicly.</p>
         <p class="lede">Nothing is stored on a server. Keep this tab open until it finishes.</p>
         <div class="actions actions-end">
           <button class="btn-download" id="btn-download" aria-label="Download file">
@@ -157,6 +158,8 @@
         <p class="dl-stats" id="dl-stats">— / —</p>
         <p class="dl-speed" id="dl-speed">—</p>
         <p class="hint hidden" id="storage-warning" role="status"></p>
+        <p class="hint hidden" id="download-notice" role="status"></p>
+        <p class="hint" id="keep-screen-hint">Keep this screen on until the download finishes.</p>
       </div>
 
       <!-- Live terminal stream (experimental) -->
@@ -186,6 +189,21 @@
         <h1 class="headline state-label done-label" id="done-title">Transfer complete</h1>
         <p class="lede" id="done-sub">—</p>
         <div class="done-meta" id="done-meta"></div>
+        <div class="photo-results hidden" id="photo-results">
+          <p class="hint"><span id="photo-count"></span> received. Tap a photo to save it.</p>
+          <div class="photo-grid" id="photo-grid"></div>
+          <div class="actions photo-actions">
+            <button class="btn-download hidden" id="btn-photos-share" type="button"><span class="btn-text">Save all to Photos</span></button>
+            <button class="btn-again hidden" id="btn-photos-folder" type="button">Save all to a folder</button>
+            <button class="btn-again" id="btn-photos-download" type="button">Download all</button>
+          </div>
+          <p class="hint" id="photo-status" role="status"></p>
+        </div>
+        <div class="verify-box hidden" id="verify-box">
+          <button class="btn-link" id="btn-verify-file" type="button">Check the downloaded file (SHA-256)</button>
+          <input type="file" id="verify-file-input" class="hidden" />
+          <p class="hint" id="verify-result" role="status"></p>
+        </div>
 
         <div id="done-share-container" class="share-box hidden">
           <p class="hint">Other devices can scan this QR to receive your file:</p>
@@ -214,10 +232,11 @@
         <div class="drop-zone" id="send-drop-zone">
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg>
           <p class="drop-title">Drag and drop a file here</p>
-          <p class="drop-sub">or click to browse from your device</p>
+          <p class="drop-sub">or click to browse from your device. Several files can be sent at once when they are all photos.</p>
         </div>
         <p class="experimental-note">Experimental: sending from a browser is not part of the supported product yet. For reliable transfers, run <span>beam send &lt;file&gt;</span> on the sending computer.</p>
-        <input type="file" id="sender-file-input" class="hidden" />
+        <p class="error-msg hidden" id="send-pick-error" role="alert"></p>
+        <input type="file" id="sender-file-input" class="hidden" multiple />
       </div>
 
       <!-- Send tab: file chosen -->
@@ -228,6 +247,10 @@
           <div class="file-icon-wrap" id="sender-file-icon-wrap" aria-hidden="true"></div>
           <span class="file-size" id="sender-file-size">—</span>
         </div>
+        <label class="fast-toggle" for="sender-fast-mode">
+          <input type="checkbox" id="sender-fast-mode" />
+          <span><strong>Fast · not private.</strong> Skip encryption and the direct connection; the file goes through the relay as is, and the relay service can see it. Use it only for files you would be fine posting publicly.</span>
+        </label>
         <div class="actions actions-end">
           <button class="btn-download" id="btn-start-share"><span class="btn-text">Start P2P sharing</span></button>
           <button class="btn-again" id="btn-cancel-share">Cancel</button>
@@ -236,6 +259,7 @@
 
       <!-- Send tab: link and progress -->
       <div id="state-send-sharing" class="state hidden" aria-live="polite">
+        <p class="fast-warning hidden" id="send-fast-warning" role="note"><strong>Fast · not private.</strong> The relay service can see this file.</p>
         <div id="send-link-section" class="share-box">
           <div class="qr-tile">
             <canvas id="send-qr-canvas" width="180" height="180"></canvas>
@@ -324,7 +348,6 @@
     </div>
   </div>
 
-  <script src="/static/qrcode.min.js"></script>
   <script src="/static/pako.min.js"></script>
   <script src="/static/app.js"></script>
   <script>

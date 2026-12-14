@@ -4,7 +4,6 @@ const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
 const pako = require('pako');
-const qrcode = require('./qrcode.min.js');
 
 // Read index.html for DOM fixture
 const htmlPath = path.join(__dirname, 'index.html');
@@ -129,9 +128,6 @@ describe('Gaze Web Receiver Test Suite', () => {
       window.HTMLCanvasElement.prototype.toDataURL = () => 'data:image/png;base64,mock';
     }
 
-    const QRious = require('./qrious.min.js');
-    global.QRious = QRious;
-    window.QRious = QRious;
 
     // Set up global environment for app.js
     const { webcrypto } = require('node:crypto');
@@ -165,8 +161,6 @@ describe('Gaze Web Receiver Test Suite', () => {
     }
     global.pako = pako;
     window.pako = pako;
-    global.qrcode = qrcode;
-    window.qrcode = qrcode;
     window.crypto = webcrypto;
     global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
@@ -177,12 +171,7 @@ describe('Gaze Web Receiver Test Suite', () => {
     });
     window.fetch = global.fetch;
 
-    // Load qrcode.min.js and app.js
-    const qrcodeLib1 = require('./qrcode.min.js');
-    global.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
-    window.generateQRCodeSVGDataURL = qrcodeLib1.generateQRCodeSVGDataURL;
-    global.qrcode = qrcodeLib1;
-    window.qrcode = qrcodeLib1;
+    // Load app.js
 
     delete require.cache[require.resolve('./app.js')];
     app = require('./app.js');
@@ -1203,9 +1192,6 @@ describe('Gaze Web Sender Test Suite', () => {
     window.btoa = global.btoa;
     window.__BEAM_TEST_ENV__ = true;
 
-    const QRious = require('./qrious.min.js');
-    window.QRious = QRious;
-    global.QRious = QRious;
 
     if (window.HTMLCanvasElement) {
       window.HTMLCanvasElement.prototype.getContext = () => ({
@@ -1260,10 +1246,6 @@ describe('Gaze Web Sender Test Suite', () => {
     global.crypto = webcrypto;
     window.__BEAM_TEST_ENV__ = true;
 
-    const qrcodeLib2 = require('./qrcode.min.js');
-    global.generateQRCodeSVGDataURL = qrcodeLib2.generateQRCodeSVGDataURL;
-    window.generateQRCodeSVGDataURL = qrcodeLib2.generateQRCodeSVGDataURL;
-    window.qrcode = qrcodeLib2;
 
     delete require.cache[require.resolve('./app.js')];
     app = require('./app.js');
@@ -1645,17 +1627,17 @@ describe('Gaze Web Sender Test Suite', () => {
   test('status line names the transport: Direct, LAN or Via relay', () => {
     window.history.replaceState({}, '', '/?token=abc&mode=webrtc');
     window.GAZE_BACKEND_URL = undefined;
-    assert.equal(app.transportLabel('webrtc'), 'Direct');
-    assert.equal(app.transportLabel('http'), 'LAN');
+    assert.equal(app.transportLabel('webrtc'), 'Direct · encrypted');
+    assert.equal(app.transportLabel('http'), 'Same Wi-Fi · not encrypted');
     assert.equal(app.httpModeDesc('OPFS'), 'LAN HTTP (OPFS)');
 
     const local = 'http://192.168.1.20:8080/?token=abc';
     window.history.replaceState({}, '', `/?s=relay-session&local=${encodeURIComponent(local)}&enc=relay`);
-    assert.equal(app.transportLabel('http'), 'Via relay');
+    assert.equal(app.transportLabel('http'), 'Via relay · end-to-end encrypted');
     assert.equal(app.httpModeDesc('SW Pipe'), 'Via relay (SW Pipe)');
 
     window.GAZE_BACKEND_URL = local;
-    assert.equal(app.transportLabel('http'), 'LAN', 'relay page that reached the LAN server directly');
+    assert.equal(app.transportLabel('http'), 'Same Wi-Fi · not encrypted', 'relay page that reached the LAN server directly');
     window.GAZE_BACKEND_URL = undefined;
   });
 
@@ -2479,6 +2461,181 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.match(document.getElementById('error-msg').textContent, /receiver reconnected/);
   });
 
+  // A mock relay that writes numbered chunks in seq order, like the real one.
+  // Each request first spends uploadMs "uploading" (this part can overlap),
+  // then waits for its turn and is written.
+  function orderedRelayMock({ uploadMs = 15, failStatusOn = new Map() } = {}) {
+    const state = { written: [], next: 0, inFlight: 0, maxInFlight: 0, calls: [] };
+    const fetchMock = async (url, opts = {}) => {
+      const u = new URL(url.toString());
+      if (!u.pathname.endsWith('/relay/data')) return { ok: true, status: 200, json: async () => ({}) };
+      const callNo = state.calls.length + 1;
+      const params = u.searchParams;
+      state.calls.push({ seq: params.get('seq'), more: params.get('more'), pipe: params.get('pipe') });
+      state.inFlight++;
+      state.maxInFlight = Math.max(state.maxInFlight, state.inFlight);
+      try {
+        if (failStatusOn.has(callNo)) {
+          return { ok: false, status: failStatusOn.get(callNo), headers: { get: () => null } };
+        }
+        const body = new Uint8Array(await opts.body.arrayBuffer());
+        await new Promise((r) => setTimeout(r, uploadMs));
+        const seq = Number(params.get('seq'));
+        while (seq > state.next) await new Promise((r) => setTimeout(r, 1));
+        if (seq < state.next) return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '3' : (h === 'X-Relay-Duplicate' ? '1' : null)) } };
+        state.written.push(body);
+        state.next++;
+        return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '3' : null) } };
+      } finally {
+        state.inFlight--;
+      }
+    };
+    return { state, fetchMock };
+  }
+
+  async function relayPlaintext(chunks) {
+    const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    let o = 0;
+    for (const c of chunks) { all.set(c, o); o += c.length; }
+    const key = app.get_senderEncryptionKey();
+    if (!key) return all;
+    const out = [];
+    for (let p = 0; p < all.length;) {
+      const len = new DataView(all.buffer, p, 4).getUint32(0, false);
+      const nonce = all.slice(p + 4, p + 16);
+      const ct = all.slice(p + 16, p + 4 + len);
+      out.push(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, ct)));
+      p += 4 + len;
+    }
+    return relayPlaintextJoin(out);
+  }
+  function relayPlaintextJoin(parts) {
+    const all = new Uint8Array(parts.reduce((n, c) => n + c.length, 0));
+    let o = 0;
+    for (const c of parts) { all.set(c, o); o += c.length; }
+    return all;
+  }
+
+  test('RelayWindow grows while throughput rises, undoes a step that does not help, and drops to 1 on failure', () => {
+    let now = 0;
+    const rising = new app.RelayWindow(4, now);
+    for (let level = 1; level <= 4; level++) {
+      assert.equal(rising.size, level);
+      for (let i = 0; i < 3; i++) { now += 1000; rising.success(level * 1000, now); }
+    }
+    assert.equal(rising.size, 4);
+
+    now = 0;
+    const flat = new app.RelayWindow(4, now);
+    for (let i = 0; i < 20; i++) { now += 1000; flat.success(1000, now); }
+    assert.equal(flat.size, 1);
+
+    now = 0;
+    const failing = new app.RelayWindow(4, now);
+    for (let level = 1; level <= 2; level++) {
+      for (let i = 0; i < 3; i++) { now += 1000; failing.success(level * 1000, now); }
+    }
+    assert.equal(failing.size, 3);
+    failing.failure(now);
+    assert.equal(failing.size, 1);
+  });
+
+  test('pipelined relay sender keeps several numbered chunks in flight and the relay gets them in order', async () => {
+    const fileBytes = new Uint8Array(40 * 64 * 1024).map((_, i) => (i * 7) % 253);
+    app.handleSenderFileSelect(new window.File([fileBytes], 'pipe.bin'));
+    const { state, fetchMock } = orderedRelayMock();
+    global.fetch = window.fetch = fetchMock;
+    const progress = [];
+    await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', (done, total) => progress.push([done, total]), 4, { maxChunkBytes: 64 * 1024 });
+
+    assert.ok(state.maxInFlight > 1, `expected chunks in flight at once, max was ${state.maxInFlight}`);
+    assert.ok(state.maxInFlight <= 4);
+    state.calls.forEach((c, i) => {
+      assert.equal(c.seq, String(i));
+      assert.equal(c.pipe, i === 0 ? null : '3');
+      assert.equal(c.more, i === state.calls.length - 1 ? null : '1');
+    });
+    assert.deepEqual(await relayPlaintext(state.written), fileBytes);
+    assert.deepEqual(progress[progress.length - 1], [fileBytes.length, fileBytes.length]);
+    for (let i = 1; i < progress.length; i++) assert.ok(progress[i][0] >= progress[i - 1][0]);
+  });
+
+  test('pipelined relay sender resends a chunk that failed and the file still arrives intact', async () => {
+    const fileBytes = new Uint8Array(6 * 64 * 1024).map((_, i) => (i * 3) % 241);
+    app.handleSenderFileSelect(new window.File([fileBytes], 'retry.bin'));
+    const { state, fetchMock } = orderedRelayMock({ failStatusOn: new Map([[3, 502]]) });
+    global.fetch = window.fetch = fetchMock;
+    const realSetTimeout = global.setTimeout;
+    // Skip the resend backoff.
+    global.setTimeout = window.setTimeout = (fn, ms) => realSetTimeout(fn, ms >= 1000 ? 0 : ms);
+    try {
+      await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 4, { maxChunkBytes: 64 * 1024 });
+    } finally {
+      global.setTimeout = window.setTimeout = realSetTimeout;
+    }
+    assert.deepEqual(await relayPlaintext(state.written), fileBytes);
+    assert.ok(state.calls.length > 6, 'the failed chunk must have been sent again');
+  });
+
+  test('relay sender without numbered chunks does not resend (an older relay would write it twice)', async () => {
+    app.handleSenderFileSelect(new window.File([new Uint8Array(3 * 64 * 1024)], 'old.bin'));
+    const { fetchMock } = orderedRelayMock({ failStatusOn: new Map([[2, 502]]) });
+    global.fetch = window.fetch = async (url, opts) => {
+      const u = new URL(url.toString());
+      u.searchParams.set('seq', String(Number(u.searchParams.get('seq') || 0)));
+      return fetchMock(u.toString(), opts);
+    };
+    await assert.rejects(
+      app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 0, { maxChunkBytes: 64 * 1024 }),
+      /HTTP 502/
+    );
+  });
+
+  test('dropped connections are resumable, refusals and storage errors are not', () => {
+    assert.equal(app.isResumableDownloadError(new TypeError('Failed to fetch')), true);
+    assert.equal(app.isResumableDownloadError(new app.DownloadInterruptedError('cut')), true);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('aborted'), { name: 'AbortError' })), true);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('HTTP 503'), { httpStatus: 503 })), true);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('HTTP 404'), { httpStatus: 404 })), false);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('HTTP 403'), { httpStatus: 403 })), false);
+    assert.equal(app.isResumableDownloadError(Object.assign(new Error('quota'), { name: 'QuotaExceededError' })), false);
+    assert.equal(app.isResumableDownloadError(new Error('Decryption failed')), false);
+  });
+
+  test('a resumed response must start where the download stopped', () => {
+    const res = (status, start) => ({ status, headers: { get: (h) => (h === 'X-Beam-Range-Start' ? start : null) } });
+    assert.equal(app.responseContinuesAt(res(206, null), 100), true);
+    assert.equal(app.responseContinuesAt(res(200, '100'), 100), true);
+    assert.equal(app.responseContinuesAt(res(200, '99'), 100), false);
+    assert.equal(app.responseContinuesAt(res(200, null), 100), false);
+  });
+
+  test('a waiting retry is woken early when the page comes back or the network returns', async () => {
+    const started = Date.now();
+    const waiting = app.waitBeforeRetry(60000);
+    setTimeout(() => app.wakeRetryWaiters(), 10);
+    await waiting;
+    assert.ok(Date.now() - started < 5000);
+  });
+
+  test('the screen wake lock is held only while downloading', async () => {
+    const events = [];
+    const lock = { release: async () => { events.push('release'); }, addEventListener: () => {} };
+    const wakeLock = { request: async (type) => { events.push(`request:${type}`); return lock; } };
+    // app.js sees Node's global navigator; give both the API.
+    const navs = [...new Set([window.navigator, globalThis.navigator])];
+    navs.forEach((n) => Object.defineProperty(n, 'wakeLock', { configurable: true, value: wakeLock }));
+    try {
+      await app.acquireTransferWakeLock();
+      assert.deepEqual(events, ['request:screen']);
+      app.releaseTransferWakeLock();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, ['request:screen', 'release']);
+    } finally {
+      navs.forEach((n) => delete n.wakeLock);
+    }
+  });
+
   test('relay chunk size grows on fast links and shrinks on slow ones within bounds', () => {
     const KB = 1024;
     const MB = 1024 * KB;
@@ -2487,6 +2644,7 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(app.nextRelayChunkSize(4 * MB, 60000), 256 * KB);
     assert.equal(app.nextRelayChunkSize(1 * MB, 0), 16 * MB);
     assert.equal(app.nextRelayChunkSize(1 * MB, 3000) % (64 * KB), 0);
+    assert.equal(app.nextRelayChunkSize(16 * MB, 10, 2), 4 * MB);
   });
 
   test('sharing QR fills its canvas with whole pixels per module and a short link', async () => {
@@ -3327,7 +3485,7 @@ describe('Unified TransferStorageSink & Verified Resume Checkpoints Suite', () =
         return {
           ok: true,
           status: 200,
-          body: makeChunkStream(sourcePayload, 0, ONE_MIB + 128 * 1024, new Error('Network connection reset'))
+          body: makeChunkStream(sourcePayload, 0, ONE_MIB + 128 * 1024, new Error('Stream interrupted'))
         };
       }
       return {
@@ -3517,25 +3675,25 @@ describe('Unified TransferStorageSink & Verified Resume Checkpoints Suite', () =
     assert.equal(postedWorkerMessages[0].fileName, 'beam_temp_custom_worker');
     await workerWriter.close();
 
-    // Part 3: Declined resume deletes referenced OPFS file
-    await opfsRoot.getFileHandle('beam_temp_declined', { create: true });
+    // Part 3: Mismatched/stale resume record deletes referenced OPFS file
+    await opfsRoot.getFileHandle('beam_temp_stale', { create: true });
     ls.setItem('beam_resume', JSON.stringify({
-      name: 'declined.bin',
+      name: 'stale-other.bin',
       size: TWO_MIB,
       offset: ONE_MIB,
       backend: 'opfs',
-      opfsFileName: 'beam_temp_declined'
+      opfsFileName: 'beam_temp_stale'
     }));
-    const hDecline = setupHarness({ localStorage: ls, opfsRoot, confirmResult: false });
+    const hDecline = setupHarness({ localStorage: ls, opfsRoot });
     global.fetch = hDecline.window.fetch = async () => ({
       ok: true,
       status: 200,
-      json: async () => ({ name: 'declined.bin', size: TWO_MIB, mime: 'application/octet-stream' })
+      json: async () => ({ name: 'different-file.bin', size: TWO_MIB, mime: 'application/octet-stream' })
     });
     await hDecline.app.fetchMetaAndShowReady();
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(ls.getItem('beam_resume'), null);
-    assert.equal(opfsRoot.files.has('beam_temp_declined'), false, 'Declined resume must delete OPFS temp file');
+    assert.equal(opfsRoot.files.has('beam_temp_stale'), false, 'Stale resume record must delete OPFS temp file');
 
     // Part 4: showError, resetState, and pagehide without beam_resume delete unreferenced OPFS temp files
     await opfsRoot.getFileHandle('beam_temp_unreferenced_err', { create: true });

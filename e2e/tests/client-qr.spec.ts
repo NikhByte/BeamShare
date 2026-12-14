@@ -154,4 +154,110 @@ test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
       if (relayServer) await relayServer.stop();
     }
   });
+  test('Web Sender in Fast mode sends a plain relay stream the receiver downloads natively', async ({ page, browser }) => {
+    relayServer = await startRelayServer();
+    const expectedHash = computeHash(fs.readFileSync(testFilePath));
+    const receiverPage = await browser.newPage();
+    let senderPeerConnections = 0;
+
+    try {
+      await page.exposeFunction('countPeerConnection', () => { senderPeerConnections++; });
+      await page.addInitScript(() => {
+        const Original = (window as any).RTCPeerConnection;
+        (window as any).RTCPeerConnection = function (...args: any[]) {
+          (window as any).countPeerConnection();
+          return new Original(...args);
+        };
+      });
+      await page.goto(`${relayServer.url}/`);
+      await page.evaluate(() => {
+        document.getElementById('tab-header')?.classList.remove('hidden');
+        document.getElementById('tab-send')?.click();
+      });
+      await page.locator('#sender-file-input').setInputFiles(testFilePath);
+      await page.waitForSelector('#btn-start-share:not([disabled])');
+      await page.check('#sender-fast-mode');
+      await page.click('#btn-start-share');
+      await expect(page.locator('#send-url-input')).toHaveValue(/fast=1/);
+      await expect(page.locator('#send-fast-warning')).toBeVisible();
+
+      const shareURL = new URL(await page.inputValue('#send-url-input'));
+      expect(shareURL.hash).toBe('');
+      expect(shareURL.searchParams.get('enc')).toBeNull();
+      expect(senderPeerConnections).toBe(0);
+
+      const downloadPromise = receiverPage.waitForEvent('download', { timeout: 45000 });
+      await receiverPage.goto(shareURL.toString());
+      await expect(receiverPage.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      await expect(receiverPage.locator('#fast-warning')).toBeVisible();
+      await receiverPage.click('#btn-download');
+      await expect(receiverPage.locator('#done-title')).toHaveText('Download started', { timeout: 15000 });
+
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      expect(computeHash(fs.readFileSync(downloadPath!))).toBe(expectedHash);
+
+      // The sender publishes the digest for a plain session; the receiver can check the file.
+      await receiverPage.setInputFiles('#verify-file-input', downloadPath!);
+      await expect(receiverPage.locator('#verify-result')).toHaveAttribute('data-result', 'match', { timeout: 15000 });
+    } finally {
+      await receiverPage.close();
+      if (relayServer) await relayServer.stop();
+    }
+  });
+  for (const route of ['direct WebRTC', 'the encrypted relay'] as const) {
+    test(`Web Sender sends several photos browser to browser over ${route} and every photo hash matches`, async ({ page, browser }) => {
+      relayServer = await startRelayServer();
+      const receiverPage = await browser.newPage();
+      const photos = [
+        ['b2b-a.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xe0]), 260 * 1024],
+        ['b2b-b.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), 90 * 1024],
+        ['b2b-c.webp', Buffer.from('RIFF\x00\x00\x00\x00WEBPVP8 ', 'latin1'), 40 * 1024],
+      ].map(([name, head, size], k) => {
+        const body = Buffer.alloc(size as number);
+        (head as Buffer).copy(body);
+        for (let i = (head as Buffer).length; i < body.length; i++) body[i] = (i * (k + 3)) % 249;
+        return { name: name as string, path: createTestFile(name as string, body), body };
+      });
+      try {
+        await page.goto(`${relayServer.url}/`);
+        await page.evaluate(() => {
+          document.getElementById('tab-header')?.classList.remove('hidden');
+          document.getElementById('tab-send')?.click();
+        });
+        await page.locator('#sender-file-input').setInputFiles(photos.map((p) => p.path));
+        await expect(page.locator('#sender-file-name')).toHaveText('3 photos');
+        await page.click('#btn-start-share');
+        await expect(page.locator('#send-url-input')).toHaveValue(/enc=all/);
+        const shareURL = await page.inputValue('#send-url-input');
+
+        if (route === 'the encrypted relay') {
+          await receiverPage.addInitScript(() => {
+            (window as any).RTCPeerConnection = class { constructor() { throw new Error('relay only in this test'); } };
+          });
+        }
+        await receiverPage.goto(shareURL);
+        if (route === 'the encrypted relay') {
+          await expect(receiverPage.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+          await receiverPage.click('#btn-download');
+        }
+        await expect(receiverPage.locator('#state-done')).toBeVisible({ timeout: 45000 });
+        await expect(receiverPage.locator('#photo-grid .photo-item')).toHaveCount(3);
+
+        const saved = new Map<string, string>();
+        receiverPage.on('download', async (d) => { saved.set(d.suggestedFilename(), (await d.path()) ?? ''); });
+        await receiverPage.click('#btn-photos-download');
+        await expect.poll(() => saved.size, { timeout: 20000 }).toBe(3);
+        for (const p of photos) {
+          const got = saved.get(p.name);
+          expect(got, p.name).toBeTruthy();
+          await expect.poll(() => fs.existsSync(got!) && computeHash(fs.readFileSync(got!))).toBe(computeHash(p.body));
+        }
+      } finally {
+        await receiverPage.close();
+        if (relayServer) await relayServer.stop();
+      }
+    });
+  }
 });

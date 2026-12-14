@@ -1,4 +1,4 @@
-function renderQRCode(arg1, arg2, options = {}) {
+function renderQRCode(arg1, arg2) {
   let text = null;
   let targetElement = null;
   if (arguments.length === 1 && typeof arg1 === 'string') {
@@ -1041,7 +1041,6 @@ let startTime        = 0;
 let receivedBytes    = 0;
 let totalBytes       = 0;
 let receivedChunks   = [];
-let isLivePipeMode   = false;
 
 
 
@@ -1336,7 +1335,6 @@ class VirtualLogViewer {
 }
 
 let virtualViewer = null;
-let liveBacklogText  = "";
 
 let initialOffset    = 0;
 let lastSavedOffset  = 0;
@@ -1368,7 +1366,9 @@ function clearResumeCheckpoint() {
 
 function hasValidResumeForBackend(backend, expectedOpfsFileName = null) {
   const data = readResumeRecord();
-  if (!data || data.backend !== backend) return false;
+  if (!data) return false;
+  const effectiveBackend = data.backend || (data.opfsFileName ? 'opfs' : null);
+  if (effectiveBackend !== backend) return false;
   if (typeof data.offset !== 'number' || !(data.offset > 0)) return false;
   if (typeof data.size === 'number' && data.size > 0 && data.offset >= data.size) return false;
   if (backend === 'opfs') {
@@ -1389,9 +1389,10 @@ function hasValidResumeCheckpoint() {
 
 function getPreservedOpfsFileName() {
   const data = readResumeRecord();
+  const effectiveBackend = data ? (data.backend || (data.opfsFileName ? 'opfs' : null)) : null;
   if (
     data &&
-    data.backend === 'opfs' &&
+    effectiveBackend === 'opfs' &&
     typeof data.offset === 'number' &&
     data.offset > 0 &&
     (typeof data.size !== 'number' || data.size <= 0 || data.offset < data.size) &&
@@ -1514,35 +1515,35 @@ async function cleanupOPFSFiles(explicitFileName = null, excludeFileName = null)
 function checkResumeState() {
   const prevRecord = readResumeRecord();
   try {
+    const effectiveBackend = prevRecord
+      ? (prevRecord.backend || (prevRecord.opfsFileName ? 'opfs' : null))
+      : null;
+    // A partial download of the same file continues where it stopped, without
+    // asking (a blocking dialog on a phone is easy to miss or dismiss).
     if (
       prevRecord &&
       currentFile &&
       prevRecord.name === currentFile.name &&
       prevRecord.size === currentFile.size &&
-      prevRecord.backend !== 'sw' &&
+      effectiveBackend !== 'sw' &&
       typeof prevRecord.offset === 'number' &&
       prevRecord.offset > 0 &&
       (currentFile.size <= 0 || prevRecord.offset < currentFile.size)
     ) {
-      const confirmFn = (typeof window !== 'undefined' && typeof window.confirm === 'function')
-        ? window.confirm.bind(window)
-        : (typeof confirm === 'function' ? confirm : null);
-      if (confirmFn && confirmFn(`Resume partial download of ${currentFile.name} from ${formatBytes(prevRecord.offset)}?`)) {
-        initialOffset = prevRecord.offset;
-        receivedBytes = initialOffset;
-        lastSavedOffset = initialOffset;
-        resumeMetadata = {
-          name: prevRecord.name,
-          size: prevRecord.size,
-          offset: prevRecord.offset,
-          backend: prevRecord.backend || null,
-          opfsFileName: prevRecord.opfsFileName || null
-        };
-        if (prevRecord.backend === 'opfs' && prevRecord.opfsFileName) {
-          activeOpfsFileName = prevRecord.opfsFileName;
-        }
-        return;
+      initialOffset = prevRecord.offset;
+      receivedBytes = initialOffset;
+      lastSavedOffset = initialOffset;
+      resumeMetadata = {
+        name: prevRecord.name,
+        size: prevRecord.size,
+        offset: prevRecord.offset,
+        backend: effectiveBackend,
+        opfsFileName: prevRecord.opfsFileName || null
+      };
+      if (effectiveBackend === 'opfs' && prevRecord.opfsFileName) {
+        activeOpfsFileName = prevRecord.opfsFileName;
       }
+      return;
     }
   } catch (_) {}
 
@@ -1591,6 +1592,10 @@ function writeResumeCheckpoint(offset, backendOverride = null, opfsNameOverride 
       lastSavedOffset = offset;
     } catch (_) {}
   }
+}
+
+function saveProgressNow() {
+  maybeSaveProgress(true);
 }
 
 function maybeSaveProgress(force = false) {
@@ -1934,18 +1939,164 @@ class SequentialChunkQueue {
 // ── AES-GCM frame parser ───────────────────────────────────────────────────────
 // Both HTTP and WebRTC encrypted transfers use the same length-prefixed frame
 // format: [4-byte big-endian payload length][12-byte nonce][ciphertext+tag].
+// ── SHA-256 (incremental) ────────────────────────────────────────────────────
+// WebCrypto can only hash a whole buffer at once; a download is hashed as it
+// is written, so this keeps a running state instead.
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+class Sha256 {
+  constructor() {
+    this.h = new Uint32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    this.w = new Uint32Array(64);
+    this.block = new Uint8Array(64);
+    this.blockLen = 0;
+    this.length = 0; // bytes hashed so far
+    this.finished = false;
+  }
+
+  _compress(buf, off) {
+    const w = this.w;
+    const h = this.h;
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 4;
+      w[i] = (buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const a = w[i - 15];
+      const b = w[i - 2];
+      const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
+      const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (k + S1 + ch + SHA256_K[i] + w[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      k = g; g = f; f = e; e = (d + t1) | 0;
+      d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h[0] = (h[0] + a) | 0; h[1] = (h[1] + b) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0;
+    h[4] = (h[4] + e) | 0; h[5] = (h[5] + f) | 0; h[6] = (h[6] + g) | 0; h[7] = (h[7] + k) | 0;
+  }
+
+  update(data) {
+    if (this.finished) throw new Error('Sha256: update after digest');
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data.buffer ? data.buffer : data, data.byteOffset || 0, data.byteLength);
+    let i = 0;
+    this.length += bytes.length;
+    if (this.blockLen > 0) {
+      const take = Math.min(64 - this.blockLen, bytes.length);
+      this.block.set(bytes.subarray(0, take), this.blockLen);
+      this.blockLen += take;
+      i = take;
+      if (this.blockLen < 64) return this;
+      this._compress(this.block, 0);
+      this.blockLen = 0;
+    }
+    for (; i + 64 <= bytes.length; i += 64) this._compress(bytes, i);
+    if (i < bytes.length) {
+      this.block.set(bytes.subarray(i), 0);
+      this.blockLen = bytes.length - i;
+    }
+    return this;
+  }
+
+  digest() {
+    if (!this.finished) {
+      this.finished = true;
+      const bitsHi = Math.floor(this.length / 0x20000000);
+      const bitsLo = (this.length * 8) >>> 0;
+      this.block[this.blockLen++] = 0x80;
+      if (this.blockLen > 56) {
+        this.block.fill(0, this.blockLen);
+        this._compress(this.block, 0);
+        this.blockLen = 0;
+      }
+      this.block.fill(0, this.blockLen);
+      const dv = new DataView(this.block.buffer);
+      dv.setUint32(56, bitsHi, false);
+      dv.setUint32(60, bitsLo, false);
+      this._compress(this.block, 0);
+      const out = new Uint8Array(32);
+      const odv = new DataView(out.buffer);
+      for (let j = 0; j < 8; j++) odv.setUint32(j * 4, this.h[j], false);
+      this.result = out;
+    }
+    return this.result;
+  }
+
+  hexDigest() {
+    return bytesToHex(this.digest());
+  }
+}
+
+function bytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+// Hashes a Blob or File (a finished OPFS file, say) in slices.
+async function sha256OfBlob(blob, sliceBytes = 4 * 1024 * 1024) {
+  const hasher = new Sha256();
+  for (let off = 0; off < blob.size; off += sliceBytes) {
+    const buf = await blob.slice(off, off + sliceBytes).arrayBuffer();
+    hasher.update(new Uint8Array(buf));
+  }
+  return hasher.hexDigest();
+}
+
+// Additional data of a position-bound frame (frame format 2, see the relay's
+// crypto.go): a label and the 8-byte big-endian plaintext offset.
+const FRAME_FORMAT_BOUND = 2;
+const FRAME_AAD_DATA = 'beam-v2';
+const FRAME_AAD_END = 'beam-v2-end';
+
+function frameAAD(label, offset) {
+  const out = new Uint8Array(label.length + 8);
+  for (let i = 0; i < label.length; i++) out[i] = label.charCodeAt(i);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(label.length, Math.floor(offset / 0x100000000), false);
+  dv.setUint32(label.length + 4, offset >>> 0, false);
+  return out;
+}
+
 class AESGCMFrameParser {
   constructor(keyOrOptions, onChunk, onError) {
     if (keyOrOptions && typeof keyOrOptions === 'object' && !('algorithm' in keyOrOptions)) {
       this.key = keyOrOptions.key || null;
       this.onChunk = keyOrOptions.onChunk || null;
       this.onError = keyOrOptions.onError || null;
+      // Position-bound frames: each frame is tied to its plaintext offset and
+      // the stream ends with a frame holding the file's SHA-256.
+      this.bound = !!keyOrOptions.bound;
+      this.position = keyOrOptions.offset || 0;
     } else {
       this.key = keyOrOptions || null;
       this.onChunk = onChunk || null;
       this.onError = onError || null;
     }
 
+    if (this.bound === undefined) {
+      this.bound = false;
+      this.position = 0;
+    }
+    this.digest = null; // the sender's SHA-256, from the closing frame
     this.buffer = new Uint8Array(0);
     this.isProcessing = false;
     this.hasError = false;
@@ -1993,6 +2144,9 @@ class AESGCMFrameParser {
     if (this.buffer.length > 0) {
       throw this._fail(new Error('Incomplete encrypted frame remaining at EOF'));
     }
+    if (this.key && this.bound && !this.digest) {
+      throw this._fail(new Error('The encrypted stream ended before its closing frame'));
+    }
   }
 
   _startProcessing() {
@@ -2026,21 +2180,41 @@ class AESGCMFrameParser {
       const frame = this.buffer.subarray(4, 4 + frameLen);
       this.buffer = this.buffer.slice(4 + frameLen);
 
+      if (this.bound && this.digest) {
+        throw this._fail(new Error('Encrypted data after the closing frame'));
+      }
+
       const nonce = new Uint8Array(frame.subarray(0, 12));
       const ciphertext = new Uint8Array(frame.subarray(12));
 
       let decryptedBuffer;
       try {
-        decryptedBuffer = await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: nonce },
-          this.key,
-          ciphertext
-        );
+        const params = { name: "AES-GCM", iv: nonce };
+        if (this.bound) params.additionalData = frameAAD(FRAME_AAD_DATA, this.position);
+        decryptedBuffer = await crypto.subtle.decrypt(params, this.key, ciphertext);
       } catch (err) {
-        throw this._fail(err);
+        if (!this.bound) throw this._fail(err);
+        // Not a data frame at this position: it may be the closing frame.
+        let sum = null;
+        try {
+          sum = new Uint8Array(await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: nonce, additionalData: frameAAD(FRAME_AAD_END, this.position) },
+            this.key,
+            ciphertext
+          ));
+        } catch (_) {
+          sum = null;
+        }
+        if (!sum || sum.length !== 32) throw this._fail(err);
+        this.digest = sum;
+        continue;
       }
 
       const plaintext = new Uint8Array(decryptedBuffer);
+      if (this.bound) {
+        if (plaintext.length === 0) throw this._fail(new Error('Empty encrypted frame'));
+        this.position += plaintext.length;
+      }
       if (this.onChunk) {
         try {
           await this.onChunk(plaintext);
@@ -2473,6 +2647,7 @@ class TransferStorageSink {
   }
 
   async _tryInitFSA(requestedOffset, preferStoredHandle) {
+    if (isPhotoBundle(this.fileMeta)) return false;
     let handle = null;
     let fromStored = false;
 
@@ -2649,6 +2824,7 @@ class TransferStorageSink {
   }
 
   async _tryInitSW() {
+    if (isPhotoBundle(this.fileMeta)) return false;
     const nav = getNav();
     const swSupported = !!(nav && ('serviceWorker' in nav) && nav.serviceWorker);
     if (!swSupported) return false;
@@ -2747,7 +2923,7 @@ class TransferStorageSink {
       resumeRec.name === this.fileMeta.name &&
       resumeRec.size === this.fileMeta.size
     );
-    const resumeBackend = matchesCurrentFile ? (resumeRec.backend || null) : null;
+    const resumeBackend = matchesCurrentFile ? (resumeRec.backend || (resumeRec.opfsFileName ? 'opfs' : null)) : null;
     const resumeOpfsName = matchesCurrentFile ? (resumeRec.opfsFileName || null) : null;
     let requestedOffset = initialOffset > 0 ? initialOffset : 0;
 
@@ -2898,9 +3074,28 @@ class TransferStorageSink {
     this._resetOffsetState();
   }
 
-  async complete() {
-    this.completed = true;
-    clearResumeCheckpoint();
+  async _computeDigest(hasher, fallbackBlob = null) {
+    if (hasher) return hasher.hexDigest();
+    if (fallbackBlob) {
+      try {
+        return await sha256OfBlob(fallbackBlob);
+      } catch (err) {
+        console.warn('Could not hash the finished file to check it:', err);
+        return null;
+      }
+    }
+    if ((this.backend === 'opfs' || this.backend === 'fsa') && this.diskFileHandle && typeof this.diskFileHandle.getFile === 'function') {
+      try {
+        return await sha256OfBlob(await this.diskFileHandle.getFile());
+      } catch (err) {
+        console.warn('Could not re-read the finished file to check it:', err);
+      }
+    }
+    return null;
+  }
+
+  async complete({ hasher = null, senderDigest = null } = {}) {
+    let integrity = 'unchecked';
 
     if (this.backend === 'fsa') {
       if (this.diskWritableStream) {
@@ -2908,6 +3103,9 @@ class TransferStorageSink {
         this.diskWritableStream = null;
         diskWritableStream = null;
       }
+      integrity = compareDigests(senderDigest, await this._computeDigest(hasher));
+      this.completed = true;
+      clearResumeCheckpoint();
       await clearFSAHandleIDB();
       this.diskFileHandle = null;
       diskFileHandle = null;
@@ -2919,22 +3117,45 @@ class TransferStorageSink {
       }
       const targetName = this.opfsFileName || (this.diskFileHandle && this.diskFileHandle.name);
       const file = await this.diskFileHandle.getFile();
-      triggerSave(file, this.fileMeta.name);
-      this.diskFileHandle = null;
-      diskFileHandle = null;
-      this.opfsFileName = null;
-      useOPFS = false;
-
-      if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) {
-        await cleanupOPFSFiles(targetName);
-      } else {
-        // Keep activeOpfsFileName tracked until scheduled post-save cleanup runs (or pagehide/resetState cleans it)
+      integrity = compareDigests(senderDigest, await this._computeDigest(hasher, file));
+      this.completed = true;
+      clearResumeCheckpoint();
+      if (isPhotoBundle(this.fileMeta)) {
+        // The photos are slices of this file: keep it while the page is open.
+        await showPhotoBundle(file);
+        this.diskFileHandle = null;
+        diskFileHandle = null;
+        this.opfsFileName = null;
+        useOPFS = false;
         activeOpfsFileName = targetName;
-        // Clean any other orphaned beam_temp* entries immediately without deleting targetName mid-download
         await cleanupOPFSFiles(null, targetName);
-        scheduleOPFSTempCleanup(targetName, this.fileMeta.size);
+        scheduleOPFSTempCleanup(targetName, this.fileMeta.size, { onlyWhenLeaving: true });
+      } else {
+        triggerSave(file, this.fileMeta.name);
+        this.diskFileHandle = null;
+        diskFileHandle = null;
+        this.opfsFileName = null;
+        useOPFS = false;
+
+        if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) {
+          await cleanupOPFSFiles(targetName);
+        } else {
+          // Keep activeOpfsFileName tracked until scheduled post-save cleanup runs (or pagehide/resetState cleans it)
+          activeOpfsFileName = targetName;
+          // Clean any other orphaned beam_temp* entries immediately without deleting targetName mid-download
+          await cleanupOPFSFiles(null, targetName);
+          scheduleOPFSTempCleanup(targetName, this.fileMeta.size);
+        }
       }
     } else if (this.backend === 'sw') {
+      try {
+        integrity = compareDigests(senderDigest, await this._computeDigest(hasher));
+      } catch (err) {
+        this.abort(err.message);
+        throw err;
+      }
+      this.completed = true;
+      clearResumeCheckpoint();
       this._detachSWCancelListener();
       if (this.swPipePort) {
         this.swPipePort.postMessage('EOF');
@@ -2945,11 +3166,25 @@ class TransferStorageSink {
     } else if (this.backend === 'idb') {
       const finalBlob = await getAllChunksIDB(this.fileMeta.mime);
       await clearIDB();
-      triggerSave(finalBlob, this.fileMeta.name);
+      integrity = compareDigests(senderDigest, await this._computeDigest(hasher, finalBlob));
+      this.completed = true;
+      clearResumeCheckpoint();
+      if (isPhotoBundle(this.fileMeta)) {
+        await showPhotoBundle(finalBlob);
+      } else {
+        triggerSave(finalBlob, this.fileMeta.name);
+      }
     } else {
       const finalBlob = new Blob(receivedChunks, { type: this.fileMeta.mime });
       receivedChunks = [];
-      triggerSave(finalBlob, this.fileMeta.name);
+      integrity = compareDigests(senderDigest, await this._computeDigest(hasher, finalBlob));
+      this.completed = true;
+      clearResumeCheckpoint();
+      if (isPhotoBundle(this.fileMeta)) {
+        await showPhotoBundle(finalBlob);
+      } else {
+        triggerSave(finalBlob, this.fileMeta.name);
+      }
     }
 
     initialOffset = 0;
@@ -2957,11 +3192,15 @@ class TransferStorageSink {
     if (activeStorageSink === this) {
       activeStorageSink = null;
     }
+    return integrity;
   }
 
   async handleError(err) {
     const reason = (err && err.message) ? err.message : String(err || 'Transfer failed');
-    const unrecoverable = isQuotaError(err) || this.cancelled;
+    const isClientRefusal = !!(err && typeof err.httpStatus === 'number' && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 408 && err.httpStatus !== 429);
+    const isDecryptionOrIntegrity = (typeof IntegrityError === 'function' && err instanceof IntegrityError) ||
+      (err && (err.name === 'OperationError' || /decrypt/i.test(reason)));
+    const unrecoverable = isQuotaError(err) || this.cancelled || isClientRefusal || isDecryptionOrIntegrity;
 
     if (this.backend === 'sw') {
       if (this.cancelled) {
@@ -3040,6 +3279,11 @@ class TransferStorageSink {
 const STATES = ['receive-home', 'loading', 'ready', 'webrtc', 'downloading', 'livepipe', 'done', 'error', 'send-home', 'send-ready', 'send-sharing'];
 
 function setState(name) {
+  if (name === 'downloading') {
+    acquireTransferWakeLock();
+  } else {
+    releaseTransferWakeLock();
+  }
   STATES.forEach((s) => {
     const el = document.getElementById(`state-${s}`);
     if (el) el.classList.toggle('hidden', s !== name);
@@ -3047,6 +3291,113 @@ function setState(name) {
   // Re-trigger entry animation
   const el = document.getElementById(`state-${name}`);
   if (el) { el.style.animation = 'none'; void el.offsetWidth; el.style.animation = ''; }
+}
+
+// ── Keeping a transfer alive on phones ─────────────────────────────────────
+// A phone that locks its screen pauses the page, and with it any download the
+// page runs itself. While a transfer runs, ask the browser to keep the screen
+// on (released when the transfer ends), and when the page comes back to the
+// front, retry a dropped connection at once instead of waiting out the backoff.
+const DOWNLOAD_MAX_ATTEMPTS = 6;
+const DOWNLOAD_STALL_MS = 20000;
+let transferWakeLock = null;
+let wakeLockWanted = false;
+let retryWaiters = [];
+
+class DownloadInterruptedError extends Error {}
+
+// responseContinuesAt tells whether a response to a ranged request starts at
+// offset: 206 for a plain range, or 200 with X-Beam-Range-Start for an
+// encrypted relay stream (whose frames are longer than the plaintext range).
+function responseContinuesAt(res, offset) {
+  if (res.status === 206) return true;
+  const start = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Beam-Range-Start') : null;
+  return res.status === 200 && start !== null && Number(start) === offset;
+}
+
+function downloadHTTPError(status) {
+  const err = new Error(`HTTP ${status}`);
+  err.httpStatus = status;
+  return err;
+}
+
+// isResumableDownloadError tells a dropped or stalled connection, which a
+// ranged request can continue, from errors that a retry cannot fix.
+function isResumableDownloadError(err) {
+  if (!err) return false;
+  if (err instanceof DownloadInterruptedError) return true;
+  if (err.httpStatus) return [408, 429, 500, 502, 503, 504].includes(err.httpStatus);
+  if (err.name === 'AbortError') return true;
+  if (err.name === 'TypeError') return true; // fetch network failure
+  const msg = String(err.message || '');
+  return /network|Failed to fetch|Load failed|ERR_|connection/i.test(msg) && !/Quota|disk is full|decrypt/i.test(msg);
+}
+
+async function acquireTransferWakeLock() {
+  wakeLockWanted = true;
+  if (transferWakeLock || typeof navigator === 'undefined' || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (!wakeLockWanted) {
+      lock.release().catch(() => {});
+      return;
+    }
+    transferWakeLock = lock;
+    if (typeof lock.addEventListener === 'function') {
+      lock.addEventListener('release', () => {
+        if (transferWakeLock === lock) transferWakeLock = null;
+      });
+    }
+  } catch (_) {
+    // Not allowed here (battery saver, no user gesture yet): the hint on screen still applies.
+  }
+}
+
+function releaseTransferWakeLock() {
+  wakeLockWanted = false;
+  const lock = transferWakeLock;
+  transferWakeLock = null;
+  if (lock) Promise.resolve(lock.release()).catch(() => {});
+}
+
+function wakeRetryWaiters() {
+  const waiters = retryWaiters;
+  retryWaiters = [];
+  waiters.forEach((resolve) => resolve());
+}
+
+function waitBeforeRetry(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      retryWaiters = retryWaiters.filter((r) => r !== done);
+      resolve();
+    }, ms);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    retryWaiters.push(done);
+  });
+}
+
+function setDownloadNotice(text) {
+  const el = typeof document !== 'undefined' ? document.getElementById('download-notice') : null;
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('hidden', !text);
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      if (wakeLockWanted) acquireTransferWakeLock();
+      wakeRetryWaiters();
+    }
+  });
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('online', wakeRetryWaiters);
 }
 
 function setLoadingSub(text) {
@@ -3095,7 +3446,6 @@ async function getSWPipe(fileMeta) {
   }
 
   try {
-    let cancelTimeout;
     const swReady = nav.serviceWorker.ready;
     const timeout = new Promise((_, reject) => {
       const t = setTimeout(() => reject(new Error('SW ready timeout')), 10000);
@@ -3400,6 +3750,14 @@ function init() {
   setMode('connecting', 'Connecting…');
 
   document.getElementById('btn-download')?.addEventListener('click', startHTTPDownload);
+  document.getElementById('btn-verify-file')?.addEventListener('click', () => {
+    document.getElementById('verify-file-input')?.click();
+  });
+  document.getElementById('verify-file-input')?.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) verifyPickedFile(file);
+    e.target.value = '';
+  });
   document.getElementById('btn-upload-trigger')?.addEventListener('click', () => {
     document.getElementById('file-upload-input')?.click();
   });
@@ -3475,7 +3833,7 @@ function init() {
 
   sendDropZone?.addEventListener('click', () => senderFileInput?.click());
   senderFileInput?.addEventListener('change', (e) => {
-    handleSenderFileSelect(e.target.files[0]);
+    handleSenderFiles(e.target.files);
   });
 
   sendDropZone?.addEventListener('dragover', (e) => {
@@ -3488,7 +3846,7 @@ function init() {
   sendDropZone?.addEventListener('drop', (e) => {
     e.preventDefault();
     sendDropZone.classList.remove('dragover');
-    handleSenderFileSelect(e.dataTransfer.files[0]);
+    handleSenderFiles(e.dataTransfer.files);
   });
 
   // Sender button actions
@@ -3533,8 +3891,6 @@ function resetState() {
     receivedChunks = [];
   }
   receivedBytes = 0;
-  isLivePipeMode = false;
-  liveBacklogText = "";
   diskWritableStream = null;
   diskFileHandle = null;
   webrtcDataChannel = null;
@@ -3598,11 +3954,18 @@ async function bootstrap() {
     return;
   }
 
+  // Short relay links leave the sender's LAN address out; the relay keeps it
+  // with the session.
+  if (!localURL && params.get('s')) {
+    localURL = await adoptLocalURLFromRelay();
+  }
+
   if (localURL) {
     try {
       setLoadingSub('Attempting direct local connection…');
       const controller = new AbortController();
-      const timeoutMs = (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) ? 10 : 1500;
+      // Fast mode does not wait long for the LAN before going to the relay.
+      const timeoutMs = (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) ? 10 : (isFastLink() ? 800 : 1500);
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
       
       const res = await authFetch(apiPath('/api/meta', localURL), { signal: controller.signal }, localURL);
@@ -3620,7 +3983,8 @@ async function bootstrap() {
 
   // On a plain-HTTP LAN page the sender's HTTP download is already direct, and
   // only a native browser download can stream it to disk there.
-  const skipWebRTC = isInsecureContext() && !isRelayPage();
+  // Fast mode skips WebRTC altogether.
+  const skipWebRTC = (isInsecureContext() && !isRelayPage()) || isFastLink();
   if (isWebRTCMode && typeof RTCPeerConnection !== 'undefined' && !skipWebRTC) {
     setLoadingSub('Connecting WebRTC signaling tunnel…');
     try {
@@ -3634,6 +3998,29 @@ async function bootstrap() {
   // Fallback: regular HTTP mode
   setLoadingSub('Fetching file metadata…');
   await fetchMetaAndShowReady();
+}
+
+// Reads the sender's LAN address from the relay session and puts it in the
+// page URL as local=, where the rest of the page looks for it.
+async function adoptLocalURLFromRelay() {
+  try {
+    setLoadingSub('Asking the relay for the sender…');
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+    const res = await authFetch(apiPath('/api/meta'), controller ? { signal: controller.signal } : {});
+    if (timer) clearTimeout(timer);
+    if (!res.ok) return null;
+    const meta = await res.json();
+    const local = meta && typeof meta.local === 'string' ? meta.local : '';
+    if (!/^https?:\/\//i.test(local)) return null;
+    const u = new URL(window.location.href);
+    u.searchParams.set('local', local);
+    window.history.replaceState(window.history.state, '', u.toString());
+    return local;
+  } catch (err) {
+    console.warn('Could not read the sender address from the relay:', err);
+    return null;
+  }
 }
 
 // ── HTTP mode ─────────────────────────────────────────────────────────────────
@@ -3670,7 +4057,6 @@ async function fetchMetaAndShowReady() {
 
     if (currentFile.size === -1) {
       // Live Pipe mode
-      isLivePipeMode = true;
       setMode('http', 'Live Log (HTTP SSE)');
       startHTTPSSE();
     } else {
@@ -3769,18 +4155,52 @@ function isRelayPage() {
 
 function canUseNativeLANDownload() {
   return isInsecureContext() && !isRelayPage() && !shouldDecryptTransport('http') &&
-    !!currentFile && currentFile.size !== -1;
+    !!currentFile && currentFile.size !== -1 && !isPhotoBundle(currentFile);
+}
+
+// A Fast mode link (fast=1, no key) asks for speed over privacy: no WebRTC,
+// and the file goes straight to the browser's own download manager, which
+// keeps going when the phone locks.
+function isFastLink() {
+  const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
+  return params.get('fast') === '1' && !extractKeyFragment((typeof window !== 'undefined' && window.location) ? window.location.hash : '');
+}
+
+function canUseNativeDownload() {
+  if (isPhotoBundle(currentFile)) return false; // the page splits the photos
+  if (canUseNativeLANDownload()) return true;
+  return isFastLink() && !shouldDecryptTransport('http') && !!currentFile && currentFile.size !== -1;
+}
+
+function nativeDownloadURL() {
+  const href = apiPath('/api/download');
+  if (!isRelayPage() || isDirectLocalBackendActive()) return href;
+  try {
+    const u = new URL(href, window.location.href);
+    u.searchParams.set('dl', '1');
+    return u.toString();
+  } catch (_) {
+    return href + (href.includes('?') ? '&' : '?') + 'dl=1';
+  }
 }
 
 // transportLabel names the path a transfer uses, for the status line.
+// The labels say plainly what protects the bytes on that path.
 function transportLabel(transport) {
-  if (transport === 'webrtc') return 'Direct';
-  return (isRelayPage() && !isDirectLocalBackendActive()) ? 'Via relay' : 'LAN';
+  if (transport === 'webrtc') return 'Direct · encrypted';
+  if (isRelayPage() && !isDirectLocalBackendActive()) {
+    return shouldDecryptTransport('http') ? 'Via relay · end-to-end encrypted' : 'Via relay · not private';
+  }
+  return 'Same Wi-Fi · not encrypted';
+}
+
+function isRelayTransport() {
+  return isRelayPage() && !isDirectLocalBackendActive();
 }
 
 // httpModeDesc describes a finished HTTP transfer and its storage target.
 function httpModeDesc(storage) {
-  return transportLabel('http') === 'Via relay' ? `Via relay (${storage})` : `LAN HTTP (${storage})`;
+  return isRelayTransport() ? `Via relay (${storage})` : `LAN HTTP (${storage})`;
 }
 
 function showStorageWarning(text) {
@@ -3803,7 +4223,7 @@ function opfsCleanupDelay(size) {
 
 // scheduleOPFSTempCleanup removes the beam_temp_* file after a successful
 // download, once the browser has had time to save it, or when the page goes away.
-function scheduleOPFSTempCleanup(fileName, size) {
+function scheduleOPFSTempCleanup(fileName, size, { onlyWhenLeaving = false } = {}) {
   if (!fileName) return;
   let done = false;
   const remove = () => {
@@ -3813,9 +4233,11 @@ function scheduleOPFSTempCleanup(fileName, size) {
     if (activeOpfsFileName === fileName) activeOpfsFileName = null;
     if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('pagehide', remove);
   };
-  const timer = setTimeout(remove, opfsCleanupDelay(size));
-  if (timer && typeof timer.unref === 'function') {
-    timer.unref();
+  if (!onlyWhenLeaving) {
+    const timer = setTimeout(remove, opfsCleanupDelay(size));
+    if (timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
   }
   if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('pagehide', remove);
 }
@@ -3847,16 +4269,70 @@ async function sweepStaleOPFSTempFiles(now = Date.now()) {
 function startNativeLANDownload() {
   clearResumeCheckpoint();
   startTime = Date.now();
-  const a = Object.assign(document.createElement('a'), { href: apiPath('/api/download'), download: currentFile.name, rel: 'noopener' });
+  const viaRelay = isRelayPage() && !isDirectLocalBackendActive();
+  const label = viaRelay ? 'Via relay, not encrypted (browser download)' : 'LAN HTTP (browser download)';
+  const a = Object.assign(document.createElement('a'), { href: nativeDownloadURL(), download: currentFile.name, rel: 'noopener' });
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { if (a.parentNode) a.parentNode.removeChild(a); }, 5000);
-  setMode('http', 'LAN');
-  showDone(currentFile.name, currentFile.size, 'LAN HTTP (browser download)');
+  setMode('http', transportLabel('http'));
+  showDone(currentFile.name, currentFile.size, label, 'unchecked');
   const doneTitle = document.getElementById('done-title');
   if (doneTitle) doneTitle.textContent = 'Download started';
+  const doneKicker = document.querySelector('#state-done .kicker');
+  if (doneKicker) doneKicker.textContent = 'In progress';
   const doneMeta = document.getElementById('done-meta');
-  if (doneMeta) doneMeta.innerHTML = '<span>LAN HTTP (browser download)</span><span>Your browser is saving the file. Check its downloads.</span>';
+  if (doneMeta) {
+    doneMeta.innerHTML = '';
+    for (const text of [label, 'Your browser is saving the file. Watch its download notification for progress.']) {
+      const span = document.createElement('span');
+      span.textContent = text;
+      doneMeta.appendChild(span);
+    }
+  }
+  const verifyBox = document.getElementById('verify-box');
+  if (verifyBox) verifyBox.classList.remove('hidden');
+  setVerifyResult('');
+}
+
+function setVerifyResult(text, state) {
+  const el = document.getElementById('verify-result');
+  if (!el) return;
+  el.textContent = text;
+  if (state) el.dataset.result = state;
+  else delete el.dataset.result;
+}
+
+// After a browser-managed download the page cannot read the file itself, so
+// the user can pick it to compare its SHA-256 with the sender's.
+async function verifyPickedFile(file) {
+  if (!file) return null;
+  setVerifyResult('Checking…');
+  try {
+    if (currentFile) currentFile.sha256 = null; // ask the sender again
+    const [actual, expected] = await Promise.all([sha256OfBlob(file), fetchSenderDigest()]);
+    if (!expected) {
+      setVerifyResult('The sender has not shared a SHA-256 for this file, so it cannot be checked.', 'unchecked');
+      return 'unchecked';
+    }
+    if (compareDigestsSafe(expected, actual)) {
+      setVerifyResult('SHA-256 matches the sender\'s file.', 'match');
+      return 'match';
+    }
+    setVerifyResult('SHA-256 does not match: this is a different file, or it arrived damaged.', 'mismatch');
+    return 'mismatch';
+  } catch (err) {
+    setVerifyResult(`Could not check the file: ${err.message}`, 'error');
+    return 'error';
+  }
+}
+
+function compareDigestsSafe(expectedHex, actualHex) {
+  try {
+    return compareDigests(expectedHex, actualHex) === 'match';
+  } catch (_) {
+    return false;
+  }
 }
 
 function shouldDecryptTransport(transport) {
@@ -3867,10 +4343,318 @@ function shouldDecryptTransport(transport) {
   return false;
 }
 
+// ── Photo bundles ────────────────────────────────────────────────────────────
+// Several photos arrive as one stream (see internal/bundle/bundle.go): the
+// magic "BEAMPHOTOS\0\1", a 4-byte manifest length, the JSON manifest, then
+// the photos one after another. Every transport and resume path treats it as
+// one file; the page splits it once it has been checked.
+const PHOTO_BUNDLE_MAGIC = 'BEAMPHOTOS\u0000\u0001';
+const PHOTO_BUNDLE_KIND = 'photos';
+const PHOTO_BUNDLE_MIME = 'application/x-beam-photos';
+const PHOTO_MAX_COUNT = 200;
+const PHOTO_MAX_BYTES = 50 * 1024 * 1024;
+const PHOTO_MAX_TOTAL = 2 * 1024 * 1024 * 1024;
+const PHOTO_TYPES = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+  webp: 'image/webp', heic: 'image/heic', heif: 'image/heif',
+};
+
+function isPhotoBundle(meta) {
+  return !!meta && meta.kind === PHOTO_BUNDLE_KIND;
+}
+
+function photoBundleHeader(photos) {
+  const manifest = new TextEncoder().encode(JSON.stringify({
+    version: 1,
+    photos: photos.map((p) => ({ name: p.name, size: p.size, mime: p.mime })),
+  }));
+  const header = new Uint8Array(PHOTO_BUNDLE_MAGIC.length + 4 + manifest.length);
+  for (let i = 0; i < PHOTO_BUNDLE_MAGIC.length; i++) header[i] = PHOTO_BUNDLE_MAGIC.charCodeAt(i);
+  new DataView(header.buffer).setUint32(PHOTO_BUNDLE_MAGIC.length, manifest.length, false);
+  header.set(manifest, PHOTO_BUNDLE_MAGIC.length + 4);
+  return header;
+}
+
+// Parses the header at the start of bytes. Returns null while more bytes are
+// needed, or { manifest, headerLength }. Throws on a stream that is not a bundle.
+function parsePhotoBundleHeader(bytes) {
+  const fixed = PHOTO_BUNDLE_MAGIC.length + 4;
+  if (bytes.length < fixed) return null;
+  for (let i = 0; i < PHOTO_BUNDLE_MAGIC.length; i++) {
+    if (bytes[i] !== PHOTO_BUNDLE_MAGIC.charCodeAt(i)) throw new Error('The received data is not a photo bundle');
+  }
+  const len = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(PHOTO_BUNDLE_MAGIC.length, false);
+  if (len === 0 || len > 1024 * 1024) throw new Error('The photo list in the received data is not valid');
+  if (bytes.length < fixed + len) return null;
+  const manifest = JSON.parse(new TextDecoder().decode(bytes.subarray(fixed, fixed + len)));
+  if (!manifest || manifest.version !== 1 || !Array.isArray(manifest.photos) || manifest.photos.length === 0 || manifest.photos.length > PHOTO_MAX_COUNT) {
+    throw new Error('The photo list in the received data is not valid');
+  }
+  for (const p of manifest.photos) {
+    if (typeof p.name !== 'string' || !Number.isSafeInteger(p.size) || p.size < 0 || p.size > PHOTO_MAX_BYTES) {
+      throw new Error('The photo list in the received data is not valid');
+    }
+  }
+  return { manifest, headerLength: fixed + len };
+}
+
+function safePhotoName(name, index) {
+  const clean = sanitizeReverseFilename(name);
+  return clean === 'upload.bin' ? `photo-${index + 1}` : clean;
+}
+
+// Splits a received bundle (a Blob or OPFS File) into one Blob per photo.
+// Slicing does not copy the bytes.
+async function splitPhotoBundle(blob) {
+  const headBytes = new Uint8Array(await blob.slice(0, Math.min(blob.size, PHOTO_BUNDLE_MAGIC.length + 4 + 1024 * 1024)).arrayBuffer());
+  const parsed = parsePhotoBundleHeader(headBytes);
+  if (!parsed) throw new Error('The photo bundle ended before its photo list');
+  let offset = parsed.headerLength;
+  const photos = parsed.manifest.photos.map((p, i) => {
+    const mime = typeof p.mime === 'string' && p.mime.startsWith('image/') ? p.mime : 'application/octet-stream';
+    const photo = { name: safePhotoName(p.name, i), size: p.size, mime, blob: blob.slice(offset, offset + p.size, mime) };
+    offset += p.size;
+    return photo;
+  });
+  if (offset !== blob.size) throw new Error('The photo bundle does not match its photo list');
+  return photos;
+}
+
+// Tracks which photo a download is on, from the stream's first bytes.
+function createPhotoProgress(onPhoto) {
+  let head = new Uint8Array(0);
+  let parsed = null;
+  let failed = false;
+  let lastIndex = -1;
+  return {
+    feed(value, received) {
+      if (failed) return;
+      if (!parsed) {
+        const next = new Uint8Array(head.length + value.length);
+        next.set(head);
+        next.set(value, head.length);
+        head = next;
+        try {
+          parsed = parsePhotoBundleHeader(head);
+        } catch (_) {
+          failed = true;
+          return;
+        }
+        if (!parsed) return;
+        head = null;
+      }
+      let end = parsed.headerLength;
+      let index = parsed.manifest.photos.length - 1;
+      for (let i = 0; i < parsed.manifest.photos.length; i++) {
+        end += parsed.manifest.photos[i].size;
+        if (received < end) { index = i; break; }
+      }
+      if (index !== lastIndex) {
+        lastIndex = index;
+        onPhoto(index, parsed.manifest.photos.length);
+      }
+    },
+  };
+}
+
+let photoObjectURLs = [];
+
+function releasePhotoURLs() {
+  for (const u of photoObjectURLs) {
+    try { URL.revokeObjectURL(u); } catch (_) {}
+  }
+  photoObjectURLs = [];
+}
+
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement('a'), { href: url, download: name, rel: 'noopener' });
+  document.body.appendChild(a);
+  a.click();
+  const revokeTimer = setTimeout(() => {
+    URL.revokeObjectURL(url);
+    if (a.parentNode) a.parentNode.removeChild(a);
+  }, 60000);
+  if (revokeTimer && typeof revokeTimer.unref === 'function') revokeTimer.unref();
+}
+
+function canSharePhotoFiles(files) {
+  try {
+    return typeof navigator !== 'undefined' && typeof navigator.share === 'function' &&
+      typeof navigator.canShare === 'function' && navigator.canShare({ files });
+  } catch (_) {
+    return false;
+  }
+}
+
+// Shows the received photos as a grid with ways to save them: the share
+// sheet ("Save to Photos" on phones), a folder (desktop Chromium), or one
+// download per photo.
+async function showPhotoBundle(blob) {
+  const photos = await splitPhotoBundle(blob);
+  const box = document.getElementById('photo-results');
+  const grid = document.getElementById('photo-grid');
+  if (!box || !grid) return photos;
+  releasePhotoURLs();
+  grid.innerHTML = '';
+  for (const photo of photos) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'photo-item';
+    item.title = `Save ${photo.name}`;
+    const url = URL.createObjectURL(photo.blob);
+    photoObjectURLs.push(url);
+    const img = document.createElement('img');
+    img.alt = photo.name;
+    img.loading = 'lazy';
+    img.src = url;
+    img.addEventListener('error', () => { img.classList.add('hidden'); item.classList.add('no-preview'); });
+    const label = document.createElement('span');
+    label.className = 'photo-name';
+    label.textContent = photo.name;
+    item.append(img, label);
+    item.addEventListener('click', () => downloadBlob(photo.blob, photo.name));
+    grid.appendChild(item);
+  }
+  const count = document.getElementById('photo-count');
+  if (count) count.textContent = photos.length === 1 ? '1 photo' : `${photos.length} photos`;
+
+  const files = typeof File === 'function' ? photos.map((p) => new File([p.blob], p.name, { type: p.mime })) : [];
+  const shareBtn = document.getElementById('btn-photos-share');
+  if (shareBtn) {
+    shareBtn.classList.toggle('hidden', !(files.length && canSharePhotoFiles(files)));
+    shareBtn.onclick = async () => {
+      try {
+        await navigator.share({ files });
+        setPhotoStatus('Shared. Pick "Save" in the share sheet to keep them in your photos.');
+      } catch (err) {
+        if (err && err.name !== 'AbortError') setPhotoStatus(`Could not open the share sheet: ${err.message}. Use "Download all" instead.`);
+      }
+    };
+  }
+  const folderBtn = document.getElementById('btn-photos-folder');
+  if (folderBtn) {
+    folderBtn.classList.toggle('hidden', typeof window.showDirectoryPicker !== 'function');
+    folderBtn.onclick = async () => {
+      try {
+        const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+        let saved = 0;
+        for (const photo of photos) {
+          const handle = await dir.getFileHandle(photo.name, { create: true });
+          const w = await handle.createWritable();
+          await w.write(photo.blob);
+          await w.close();
+          saved++;
+          setPhotoStatus(`Saved ${saved} of ${photos.length}…`);
+        }
+        setPhotoStatus(`Saved ${saved} photos to the folder.`);
+      } catch (err) {
+        if (err && err.name !== 'AbortError') setPhotoStatus(`Could not save to the folder: ${err.message}`);
+      }
+    };
+  }
+  const allBtn = document.getElementById('btn-photos-download');
+  if (allBtn) {
+    allBtn.onclick = async () => {
+      for (const photo of photos) {
+        downloadBlob(photo.blob, photo.name);
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      setPhotoStatus('Your browser may ask once to allow several downloads.');
+    };
+  }
+  setPhotoStatus('');
+  box.classList.remove('hidden');
+  return photos;
+}
+
+function setPhotoStatus(text) {
+  const el = document.getElementById('photo-status');
+  if (el) el.textContent = text;
+}
+
+// Builds one File that carries several photos as a bundle, after checking
+// they are all photos within the limits. Throws with a message for the user.
+async function buildPhotoBundleFile(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length > PHOTO_MAX_COUNT) throw new Error(`${files.length} files is more than the ${PHOTO_MAX_COUNT} photos one send can carry.`);
+  let total = 0;
+  const used = new Map();
+  const photos = [];
+  for (const f of files) {
+    const ext = (String(f.name).split('.').pop() || '').toLowerCase();
+    const mime = PHOTO_TYPES[ext];
+    if (!mime || !(await looksLikePhoto(f))) {
+      throw new Error(`"${f.name}" is not a photo. Several files can be sent at once only when they are all photos (jpg, png, heic, webp, gif).`);
+    }
+    if (f.size > PHOTO_MAX_BYTES) throw new Error(`"${f.name}" is larger than 50 MB, the most for one photo.`);
+    total += f.size;
+    if (total > PHOTO_MAX_TOTAL) throw new Error('The photos add up to more than 2 GB, the most one send can carry.');
+    let name = f.name;
+    const key = name.toLowerCase();
+    const n = (used.get(key) || 0) + 1;
+    used.set(key, n);
+    if (n > 1) {
+      const dot = name.lastIndexOf('.');
+      name = dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+    }
+    photos.push({ name, size: f.size, mime, file: f });
+  }
+  const header = photoBundleHeader(photos);
+  const label = photos.length === 1 ? '1 photo' : `${photos.length} photos`;
+  const parts = [header, ...photos.map((p) => p.file)];
+  const bundleFile = typeof File === 'function'
+    ? new File(parts, label, { type: PHOTO_BUNDLE_MIME })
+    : Object.assign(new Blob(parts, { type: PHOTO_BUNDLE_MIME }), { name: label });
+  bundleFile.photoCount = photos.length;
+  return bundleFile;
+}
+
+async function looksLikePhoto(file) {
+  const b = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  const str = (from, to) => String.fromCharCode(...b.subarray(from, to));
+  if (b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return true;
+  if (b[0] === 0x89 && str(1, 4) === 'PNG') return true;
+  if (str(0, 6) === 'GIF87a' || str(0, 6) === 'GIF89a') return true;
+  if (str(0, 4) === 'RIFF' && str(8, 12) === 'WEBP') return true;
+  if (str(4, 8) === 'ftyp' && ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1', 'avif'].includes(str(8, 12))) return true;
+  return false;
+}
+
+// ── End-to-end SHA-256 check ────────────────────────────────────────────────
+class IntegrityError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'IntegrityError';
+  }
+}
+
+// Compares the sender's digest with the received file's. Returns 'match', or
+// 'unchecked' when either side is unknown (an older sender, or a resumed
+// download written where it cannot be read back). A mismatch throws.
+function compareDigests(expectedHex, actualHex) {
+  if (!expectedHex || !actualHex) return 'unchecked';
+  if (String(expectedHex).toLowerCase() === String(actualHex).toLowerCase()) return 'match';
+  throw new IntegrityError('The file arrived damaged: its SHA-256 does not match the sender\'s file. Delete it and send it again.');
+}
+
+// The LAN server reports the digest in /api/meta once its background hash is
+// done, so ask again if the first answer had none.
+async function fetchSenderDigest() {
+  if (currentFile && currentFile.sha256) return currentFile.sha256;
+  try {
+    const res = await authFetch(apiPath('/api/meta'), { cache: 'no-store' });
+    if (!res.ok) return null;
+    const meta = await res.json();
+    return (meta && typeof meta.sha256 === 'string' && meta.sha256) || null;
+  } catch (_) {
+    return null;
+  }
+}
 async function startHTTPDownload() {
   if (!currentFile) return;
 
-  if (canUseNativeLANDownload()) {
+  if (canUseNativeDownload()) {
     startNativeLANDownload();
     return;
   }
@@ -3911,82 +4695,149 @@ async function startHTTPDownload() {
   updateProgress(sink.initialOffset / totalBytes || 0);
   if (totalBytes > 0) updateDLStats(sink.initialOffset, totalBytes);
 
-  const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  let reader = null;
+  let activeController = null;
+  let activeReader = null;
   sink.setCancelHandler(() => {
-    if (abortController) {
-      try { abortController.abort(new Error('Download cancelled by user')); } catch (_) {}
+    if (activeController) {
+      try { activeController.abort(new Error('Download cancelled by user')); } catch (_) {}
     }
-    if (reader && typeof reader.cancel === 'function') {
-      try { reader.cancel('Download cancelled by user').catch(() => {}); } catch (_) {}
+    if (activeReader && typeof activeReader.cancel === 'function') {
+      try { activeReader.cancel('Download cancelled by user').catch(() => {}); } catch (_) {}
     }
+    wakeRetryWaiters();
   });
 
   try {
-    const headers = {};
+    const baseHeaders = {};
     const token = new URLSearchParams(window.location.search).get('token') || new URLSearchParams(window.location.search).get('t');
     if (token) {
-      headers['Authorization'] = 'Bearer ' + token;
+      baseHeaders['Authorization'] = 'Bearer ' + token;
     }
-    if (sink.initialOffset > 0) {
-      headers['Range'] = `bytes=${sink.initialOffset}-`;
-    }
-    const fetchOpts = { headers };
-    if (abortController) {
-      fetchOpts.signal = abortController.signal;
-    }
-    const res = await authFetch(apiPath('/api/download'), fetchOpts);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
-    reader = res.body.getReader();
-    const frameParser = decryptionKey ? new AESGCMFrameParser(decryptionKey, async (decValue) => {
-      await sink.write(decValue);
-    }) : null;
+    // Hash what is written, in order, so the file can be checked at the end.
+    const hasher = sink.initialOffset === 0 ? new Sha256() : null;
+    const photoProgress = isPhotoBundle(currentFile) && sink.initialOffset === 0
+      ? createPhotoProgress((i, n) => setDownloadNotice(`Photo ${i + 1} of ${n}`))
+      : null;
+    const boundFrames = !!decryptionKey && currentFile && currentFile.frames === FRAME_FORMAT_BOUND;
+    let senderDigest = null;
+    const writePlain = async (value) => {
+      if (hasher) hasher.update(value);
+      if (photoProgress) photoProgress.feed(value, sink.persistedBytes + value.length);
+      await sink.write(value);
+    };
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (sink.cancelled) {
-        throw new Error('Download cancelled by user');
-      }
+    // A dropped connection (a locked phone, a network switch, a stalled
+    // relay) is resumed from the bytes already saved, a few times, before the
+    // download is reported as failed.
+    for (let attempt = 0; ; attempt++) {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      activeController = controller;
+      let stallTimer = null;
+      try {
+        const headers = { ...baseHeaders };
+        if (sink.persistedBytes > 0) {
+          headers['Range'] = `bytes=${sink.persistedBytes}-`;
+        }
+        const fetchOpts = controller ? { headers, signal: controller.signal } : { headers };
+        const res = await authFetch(apiPath('/api/download'), fetchOpts);
+        if (!res.ok) throw downloadHTTPError(res.status);
+        if (sink.persistedBytes > 0 && !responseContinuesAt(res, sink.persistedBytes)) {
+          throw new Error('The sender cannot continue this download from where it stopped.');
+        }
+        if (attempt > 0) setDownloadNotice('');
 
-      if (value && value.length > 0) {
-        if (decryptionKey) {
-          await frameParser.push(value);
-        } else {
-          await sink.write(value);
+        activeReader = res.body.getReader();
+        // Each response starts a fresh run of encrypted frames.
+        const frameParser = decryptionKey
+          ? new AESGCMFrameParser({ key: decryptionKey, onChunk: writePlain, bound: boundFrames, offset: sink.persistedBytes })
+          : null;
+        let lastDataAt = Date.now();
+        if (controller) {
+          stallTimer = setInterval(() => {
+            const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+            if (visible && Date.now() - lastDataAt > DOWNLOAD_STALL_MS) controller.abort();
+          }, 1000);
+          if (stallTimer && typeof stallTimer.unref === 'function') stallTimer.unref();
         }
 
-        if (totalBytes > 0) {
-          updateProgress(receivedBytes / totalBytes);
-          updateDLStats(receivedBytes, totalBytes);
-          updateSpeed(receivedBytes);
-        }
-      }
+        while (true) {
+          const { done, value } = await activeReader.read();
+          if (sink.cancelled) {
+            throw new Error('Download cancelled by user');
+          }
 
-      if (done) break;
+          if (value && value.length > 0) {
+            lastDataAt = Date.now();
+            if (frameParser) {
+              await frameParser.push(value);
+            } else {
+              await writePlain(value);
+            }
+
+            if (totalBytes > 0) {
+              updateProgress(receivedBytes / totalBytes);
+              updateDLStats(receivedBytes, totalBytes);
+              updateSpeed(receivedBytes);
+            }
+          }
+
+          if (done) break;
+        }
+
+        if (sink.cancelled) {
+          throw new Error('Download cancelled by user');
+        }
+
+        // A cut connection can also end inside an encrypted frame: the next
+        // request continues from the last whole frame written.
+        if (totalBytes > 0 && receivedBytes < totalBytes) {
+          throw new DownloadInterruptedError(`Connection closed prematurely. Received ${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}.`);
+        }
+        if (frameParser) {
+          await frameParser.finish();
+          if (frameParser.digest) senderDigest = bytesToHex(frameParser.digest);
+        }
+        break;
+      } catch (err) {
+        if (sink.cancelled) {
+          throw new Error('Download cancelled by user');
+        }
+        if (!isResumableDownloadError(err) || attempt + 1 >= DOWNLOAD_MAX_ATTEMPTS) {
+          if (isResumableDownloadError(err)) err.keepPartial = true;
+          throw err;
+        }
+        setDownloadNotice(`Connection lost. Reconnecting… (attempt ${attempt + 2} of ${DOWNLOAD_MAX_ATTEMPTS})`);
+        await waitBeforeRetry(Math.min(16000, 1000 * 2 ** attempt));
+        if (sink.cancelled) {
+          throw new Error('Download cancelled by user');
+        }
+      } finally {
+        if (stallTimer) clearInterval(stallTimer);
+        activeController = null;
+        activeReader = null;
+      }
     }
 
     if (sink.cancelled) {
       throw new Error('Download cancelled by user');
     }
 
-    if (frameParser) {
-      await frameParser.finish();
-    }
-
-    if (totalBytes > 0 && receivedBytes < totalBytes) {
-      throw new Error(`Connection closed prematurely. Received ${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}.`);
-    }
-
+    if (!decryptionKey) senderDigest = await fetchSenderDigest();
     const modeDesc = sink.getModeDescription();
-    await sink.complete();
-    showDone(currentFile.name, currentFile.size, modeDesc);
+    const integrity = await sink.complete({ hasher, senderDigest });
+    showDone(currentFile.name, currentFile.size, modeDesc, integrity);
 
   } catch (err) {
     console.error("HTTP Download failed error:", err);
     await sink.handleError(err);
+    const keepPartial = hasValidResumeCheckpoint();
     if (isQuotaError(err)) {
       showError("Transfer failed: Device disk is full.");
+    } else if (err.keepPartial && keepPartial) {
+      showError(`Download stopped: ${err.message} Tap Retry to continue from ${formatBytes(receivedBytes)}.`, { keepPartial: true });
+    } else if (keepPartial) {
+      showError(`Download failed: ${err.message}`, { keepPartial: true });
     } else {
       showError(`Download failed: ${err.message}`);
     }
@@ -4115,7 +4966,7 @@ function captureIncomingDataChannel(peerConnection) {
 // ── WebRTC P2P mode ───────────────────────────────────────────────────────────
 async function startWebRTC() {
   setState('webrtc');
-  setMode('webrtc', 'Direct (WebRTC)');
+  setMode('webrtc', transportLabel('webrtc'));
 
   let decryptionKey = null;
   try {
@@ -4234,7 +5085,6 @@ async function startWebRTC() {
 
   if (currentFile.size === -1) {
     // ── Live log stream over WebRTC data channel ─────────────────────────────
-    isLivePipeMode = true;
     setState('livepipe');
     setMode('webrtc', 'WebRTC Live Log');
     if (virtualViewer) virtualViewer.clear();
@@ -4303,6 +5153,8 @@ async function startWebRTC() {
     updateProgress(sink.initialOffset / totalBytes || 0);
     if (totalBytes > 0) updateDLStats(sink.initialOffset, totalBytes);
 
+    const webrtcHasher = initialOffset === 0 ? new Sha256() : null;
+    let webrtcIntegrity;
     await new Promise((resolve, reject) => {
       dc.binaryType = 'arraybuffer';
       let offsetSent = false;
@@ -4317,10 +5169,11 @@ async function startWebRTC() {
         sink.handleError(err)
           .catch(() => {})
           .finally(() => {
+            const keepPartial = hasValidResumeCheckpoint();
             if (isQuotaError(err)) {
               showError("Transfer failed: Device disk is full.");
             } else {
-              showError(`Transfer failed: ${err.message}`);
+              showError(`Transfer failed: ${err.message}`, { keepPartial });
             }
             try { dc.close(); } catch (_) {}
             if (pc) {
@@ -4363,6 +5216,7 @@ async function startWebRTC() {
           failTransfer(err);
         },
         writeHandler: async (chunk) => {
+          if (webrtcHasher) webrtcHasher.update(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
           await sink.write(chunk);
           if (totalBytes > 0) {
             updateProgress(receivedBytes / totalBytes);
@@ -4374,6 +5228,8 @@ async function startWebRTC() {
       const frameParser = decryptionKey ? new AESGCMFrameParser(decryptionKey, (decValue) => {
         chunkQueue.enqueue(decValue);
       }) : null;
+      // The sender sends "SHA256:<hex>" of the whole file just before "EOF".
+      let senderDigest = null;
 
       dc.onmessage = (e) => {
         if (typeof e.data === 'string' && e.data === 'EOF') {
@@ -4384,6 +5240,11 @@ async function startWebRTC() {
             return;
           }
           if (typeof e.data === 'string') {
+            if (e.data.startsWith('SHA256:')) {
+              const hex = e.data.slice(7).trim();
+              if (/^[0-9a-fA-F]{64}$/.test(hex)) senderDigest = hex;
+              return;
+            }
             if (e.data === "EOF") {
               if (frameParser) await frameParser.finish();
               chunkQueue.enqueueEOF();
@@ -4396,7 +5257,7 @@ async function startWebRTC() {
               if (totalBytes > 0 && receivedBytes < totalBytes) {
                 throw new Error(`Connection closed prematurely. Received ${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}.`);
               }
-              await sink.complete();
+              webrtcIntegrity = await sink.complete({ hasher: webrtcHasher, senderDigest });
               resolve();
             }
             return;
@@ -4426,7 +5287,7 @@ async function startWebRTC() {
     });
 
     const modeDesc = sink.getModeDescription();
-    showDone(currentFile.name, currentFile.size, modeDesc);
+    showDone(currentFile.name, currentFile.size, modeDesc, webrtcIntegrity);
     pc.close();
   }
 }
@@ -4644,6 +5505,8 @@ function renderFileCard(meta) {
   document.getElementById('file-size').textContent = formatBytes(meta.size);
   document.getElementById('file-mime').textContent = mimeLabel(meta.mime);
   document.getElementById('file-icon-wrap').innerHTML = mimeIcon(meta.mime);
+  const fastWarning = document.getElementById('fast-warning');
+  if (fastWarning) fastWarning.classList.toggle('hidden', !isFastLink());
 }
 
 function triggerSave(blob, name) {
@@ -4684,10 +5547,19 @@ function appendTerminalText(text) {
   receivedBytes += text.length;
 }
 
-function showDone(name, size, mode) {
+// integrity is 'match' (the SHA-256 of the saved file equals the sender's),
+// 'unchecked', or undefined where a check does not apply (uploads, live logs).
+function showDone(name, size, mode, integrity) {
   clearResumeCheckpoint();
   initialOffset = 0;
   lastSavedOffset = 0;
+  const verifyBox = document.getElementById('verify-box');
+  if (verifyBox) verifyBox.classList.add('hidden');
+  const kicker = document.querySelector('#state-done .kicker');
+  if (kicker) kicker.textContent = 'Finished';
+  if (!isPhotoBundle(currentFile)) {
+    document.getElementById('photo-results')?.classList.add('hidden');
+  }
   const doneSub = document.getElementById('done-sub');
   if (doneSub) doneSub.textContent = `${name} · ${formatBytes(size)}`;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -4695,6 +5567,15 @@ function showDone(name, size, mode) {
   const doneMeta = document.getElementById('done-meta');
   if (doneMeta) {
     doneMeta.innerHTML = `<span>${mode}</span><span>${elapsed}s · avg ${speed}</span>`;
+    if (integrity === 'match' || integrity === 'unchecked') {
+      const check = document.createElement('span');
+      check.id = 'done-integrity';
+      check.dataset.integrity = integrity;
+      check.textContent = integrity === 'match'
+        ? 'SHA-256 matches the sender\'s file'
+        : 'SHA-256 not checked';
+      doneMeta.appendChild(check);
+    }
   }
 
   const doneTitle = document.getElementById('done-title');
@@ -4728,28 +5609,36 @@ function showDone(name, size, mode) {
   setState('done');
 }
 
-function showError(msg) {
-  if (!hasValidResumeCheckpoint()) {
-    clearResumeCheckpoint();
+function showError(msg, { keepPartial = false } = {}) {
+  setDownloadNotice('');
+  if (keepPartial && hasValidResumeCheckpoint()) {
+    if (diskWritableStream && typeof diskWritableStream.close === 'function') {
+      Promise.resolve(diskWritableStream.close()).catch(() => {});
+    }
+    diskWritableStream = null;
+    diskFileHandle = null;
+    const errEl = document.getElementById('error-msg');
+    if (errEl) errEl.textContent = msg;
+    setState('error');
+    return;
   }
+  clearResumeCheckpoint();
   if (activeStorageSink && activeStorageSink.backend === 'sw') {
     activeStorageSink.abort(msg || 'Transfer error');
   }
-  if (diskWritableStream && !hasValidResumeForBackend('fsa') && !hasValidResumeForBackend('opfs')) {
+  if (diskWritableStream) {
     if (typeof diskWritableStream.abort === 'function') {
       Promise.resolve(diskWritableStream.abort()).catch(() => {});
     }
     diskWritableStream = null;
     diskFileHandle = null;
   }
-  if (useIndexedDB && !hasValidResumeForBackend('idb')) {
+  if (useIndexedDB) {
     clearIDB().catch(console.error);
   }
   const targetOpfsName = (useOPFS && diskFileHandle && diskFileHandle.name) ? diskFileHandle.name : activeOpfsFileName;
   cleanupOPFSFiles(targetOpfsName).catch(() => {});
-  if (!hasValidResumeForBackend('ram')) {
-    receivedChunks = [];
-  }
+  receivedChunks = [];
   const errEl = document.getElementById('error-msg');
   if (errEl) errEl.textContent = msg;
   setState('error');
@@ -4844,6 +5733,8 @@ function renderClientQRCode(text, imgElement) {
 // ── Web Sender States & Functions ──
 let senderFile = null;
 let senderPeerConnection = null;
+let senderFastMode = false; // "Fast · not private": plain relay, no WebRTC
+let senderFileDigest = null; // hex SHA-256 of senderFile, Fast mode only
 let senderDataChannel = null;
 let senderSessionID = null;
 let senderControlToken = null;
@@ -4856,6 +5747,9 @@ let senderAborted = false;
 let senderEncryptionKey = null;
 // Set when the relay accepts the file body in several short requests.
 let senderRelayDataChunks = false;
+// How many numbered chunks the relay lets the sender keep in flight (0: the
+// relay does not number chunks, send one at a time).
+let senderRelayPipeline = 0;
 
 function senderRelayHeaders(extra = {}, token = senderControlToken) {
   const headers = { ...extra };
@@ -4863,9 +5757,35 @@ function senderRelayHeaders(extra = {}, token = senderControlToken) {
   return headers;
 }
 
+// One file is sent as is; several are sent as a photo bundle, so they must
+// all be photos.
+async function handleSenderFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+  if (files.length === 1) {
+    handleSenderFileSelect(files[0]);
+    return;
+  }
+  try {
+    handleSenderFileSelect(await buildPhotoBundleFile(files));
+  } catch (err) {
+    showSenderPickError(err.message);
+  }
+}
+
+function showSenderPickError(text) {
+  const el = document.getElementById('send-pick-error');
+  if (el) {
+    el.textContent = text;
+    el.classList.remove('hidden');
+  }
+  setState('send-home');
+}
+
 function handleSenderFileSelect(file) {
   if (!file) return;
   senderFile = file;
+  document.getElementById('send-pick-error')?.classList.add('hidden');
   const nameEl = document.getElementById('sender-file-name');
   if (nameEl) nameEl.textContent = file.name;
   const sizeEl = document.getElementById('sender-file-size');
@@ -4895,12 +5815,29 @@ async function startSenderSharing() {
     senderSessionID = regData.session;
     senderControlToken = regData.sender_token || null;
     senderRelayDataChunks = regData.data_chunks === '1';
+    senderRelayPipeline = Math.max(0, parseInt(regData.data_pipeline, 10) || 0);
     const sessionID = senderSessionID;
     const controlToken = senderControlToken;
+    const fast = typeof document !== 'undefined' && !!document.getElementById('sender-fast-mode')?.checked;
+    senderFastMode = fast;
+    const senderMeta = () => {
+      const meta = {
+        name: senderFile ? senderFile.name : 'file.bin',
+        size: senderFile ? senderFile.size : 0,
+        mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream',
+        relay_encrypted: !fast
+      };
+      if (senderFile && senderFile.type === PHOTO_BUNDLE_MIME && senderFile.photoCount) {
+        meta.kind = PHOTO_BUNDLE_KIND;
+        meta.count = senderFile.photoCount;
+      }
+      // A plain session shows the relay the file anyway, so the digest can
+      // be listed for the receiver to check a browser-managed download.
+      if (fast && senderFileDigest) meta.sha256 = senderFileDigest;
+      return meta;
+    };
+    senderFileDigest = null;
 
-    setLoadingSub('Creating WebRTC peer connection…');
-    senderPeerConnection = new RTCPeerConnection({ iceServers: getIceServers({}) });
-    
     const localCandidates = [];
     let senderStatePublished = false;
     const publishCandidateUpdate = () => {
@@ -4922,6 +5859,9 @@ async function startSenderSharing() {
       }, 50);
     };
 
+    if (!fast) {
+    setLoadingSub('Creating WebRTC peer connection…');
+    senderPeerConnection = new RTCPeerConnection({ iceServers: getIceServers({}) });
     senderPeerConnection.onicecandidate = (e) => {
       if (e.candidate) {
         localCandidates.push(e.candidate.toJSON());
@@ -4943,26 +5883,36 @@ async function startSenderSharing() {
       (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) ? 10 : 750,
       { preferPublic: true }
     );
+    } else {
+      senderPeerConnection = null;
+      senderDataChannel = null;
+    }
 
-
-    setLoadingSub('Publishing SDP offer to relay…');
+    setLoadingSub(fast ? 'Publishing the file details to the relay…' : 'Publishing SDP offer to relay…');
     const stateRes = await safeFetch(`${backend}/relay/state?session=${sessionID}`, {
       method: 'POST',
       headers: senderRelayHeaders({ 'Content-Type': 'application/json' }, controlToken),
       body: JSON.stringify({
-        offer: senderPeerConnection.localDescription.sdp,
+        offer: senderPeerConnection ? senderPeerConnection.localDescription.sdp : '',
         candidates: localCandidates,
-        meta: {
-          name: senderFile ? senderFile.name : 'file.bin',
-          size: senderFile ? senderFile.size : 0,
-          mime: (senderFile && senderFile.type) ? senderFile.type : 'application/octet-stream',
-          relay_encrypted: true
-        }
+        meta: senderMeta()
       })
     });
     if (!stateRes.ok) throw new Error(`Publish state failed: HTTP ${stateRes.status}`);
     senderStatePublished = true;
     publishCandidateUpdate();
+    if (fast && senderFile && !(typeof window !== 'undefined' && window.__BEAM_TEST_ENV__)) {
+      const fileForDigest = senderFile;
+      sha256OfBlob(fileForDigest).then(async (hex) => {
+        if (shareGeneration !== senderShareGeneration || senderFile !== fileForDigest) return;
+        senderFileDigest = hex;
+        await safeFetch(`${backend}/relay/state?session=${sessionID}`, {
+          method: 'POST',
+          headers: senderRelayHeaders({ 'Content-Type': 'application/json' }, controlToken),
+          body: JSON.stringify({ meta: senderMeta() })
+        });
+      }).catch((err) => console.warn('Could not publish the file digest:', err));
+    }
 
     const baseOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
     const shareURL = new URL(baseOrigin);
@@ -4971,6 +5921,11 @@ async function startSenderSharing() {
     // name the backend when it differs, to keep the QR code less dense.
     const derivedBackend = baseOrigin.includes('vercel.app') ? 'https://beamshare.onrender.com' : baseOrigin;
     if (backend !== derivedBackend) shareURL.searchParams.set('backend', backend);
+    if (fast) {
+      // No key and no WebRTC: the receiver downloads the plain relay stream.
+      shareURL.searchParams.set('fast', '1');
+      senderEncryptionKey = null;
+    } else {
     shareURL.searchParams.set('mode', 'webrtc');
     shareURL.searchParams.set('enc', 'all');
 
@@ -4986,6 +5941,9 @@ async function startSenderSharing() {
       .replace(/\//g, '_')
       .replace(/=+/g, '');
     shareURL.hash = `k=${keyB64}`;
+    }
+    const fastNote = document.getElementById('send-fast-warning');
+    if (fastNote) fastNote.classList.toggle('hidden', !fast);
 
     const urlInput = document.getElementById('send-url-input');
     if (urlInput) urlInput.value = shareURL.href;
@@ -4998,7 +5956,7 @@ async function startSenderSharing() {
     const statusLabel = document.getElementById('send-status-label');
     if (statusLabel) statusLabel.textContent = "Waiting for receiver…";
 
-    setMode('sender', 'P2P Sender Mode');
+    setMode('sender', fast ? 'Fast · not private' : 'P2P Sender Mode');
     setState('send-sharing');
 
     if (!(typeof window !== 'undefined' && window.__BEAM_TEST_ENV__)) {
@@ -5447,7 +6405,7 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
     };
 
     if (senderRelayDataChunks && typeof fetch === 'function') {
-      await sendFileToRelayInChunks(backend, sessionID, relayToken, updateUploadUI);
+      await sendFileToRelayInChunks(backend, sessionID, relayToken, updateUploadUI, senderRelayPipeline, { fullWindow: senderFastMode });
       if (!senderAborted) document.getElementById('send-status-label').textContent = "Transfer Complete!";
       return;
     }
@@ -5563,7 +6521,11 @@ async function streamFileToHTTP(backend, sessionID = senderSessionID, relayToken
 const RELAY_FRAME_BYTES = 64 * 1024;
 const RELAY_CHUNK_MIN_BYTES = 256 * 1024;
 const RELAY_CHUNK_MAX_BYTES = 16 * 1024 * 1024;
+const RELAY_CHUNK_MAX_PIPELINED_BYTES = 4 * 1024 * 1024;
 const RELAY_CHUNK_TARGET_MS = 2000;
+const RELAY_CHUNK_MAX_ATTEMPTS = 5;
+const RELAY_WINDOW_GROW_AFTER = 3;
+const RELAY_WINDOW_MIN_GAIN = 0.10;
 
 async function encryptRelayFrame(plainBuf) {
   if (!senderEncryptionKey) return new Uint8Array(plainBuf);
@@ -5579,49 +6541,192 @@ async function encryptRelayFrame(plainBuf) {
 
 // nextRelayChunkSize aims for about two seconds per request: long enough to
 // hide the per-request round trip, short enough that progress keeps moving.
-function nextRelayChunkSize(lastBytes, elapsedMs) {
-  const scaled = elapsedMs > 0 ? lastBytes * (RELAY_CHUNK_TARGET_MS / elapsedMs) : RELAY_CHUNK_MAX_BYTES;
-  const clamped = Math.min(RELAY_CHUNK_MAX_BYTES, Math.max(RELAY_CHUNK_MIN_BYTES, scaled));
+// While more than one chunk is in flight the size is capped lower, so the
+// chunks kept for a resend stay small.
+function nextRelayChunkSize(lastBytes, elapsedMs, windowSize = 1) {
+  const limit = windowSize > 1 ? RELAY_CHUNK_MAX_PIPELINED_BYTES : RELAY_CHUNK_MAX_BYTES;
+  const scaled = elapsedMs > 0 ? lastBytes * (RELAY_CHUNK_TARGET_MS / elapsedMs) : limit;
+  const clamped = Math.min(limit, Math.max(RELAY_CHUNK_MIN_BYTES, scaled));
   return Math.max(RELAY_FRAME_BYTES, Math.floor(clamped / RELAY_FRAME_BYTES) * RELAY_FRAME_BYTES);
+}
+
+// RelayWindow decides how many chunks may be in flight (the same rules as
+// relay.Window in Go). It starts at 1, plain stop-and-wait. After three chunks
+// in a row succeed it allows one more, but only while each step raises the
+// measured throughput by at least 10 %; a step that does not help is undone
+// and growth stops. Any failure drops it back to 1.
+class RelayWindow {
+  constructor(max, now) {
+    this.max = Math.max(1, max | 0);
+    this.size = 1;
+    this.frozen = false;
+    this.prevRate = 0;
+    this.reset(now);
+  }
+  reset(now) {
+    this.streak = 0;
+    this.levelAt = now;
+    this.levelBytes = 0;
+  }
+  // Fast mode: start with every chunk the relay allows in flight. A failure
+  // still drops back to one.
+  startFull() {
+    this.size = this.max;
+    this.frozen = true;
+  }
+  success(bytes, now) {
+    this.streak++;
+    this.levelBytes += bytes;
+    if (this.frozen || this.streak < RELAY_WINDOW_GROW_AFTER) return;
+    const secs = (now - this.levelAt) / 1000;
+    const rate = secs > 0 ? this.levelBytes / secs : 0;
+    if (this.prevRate > 0 && rate < this.prevRate * (1 + RELAY_WINDOW_MIN_GAIN)) {
+      this.size--;
+      this.frozen = true;
+      this.reset(now);
+      return;
+    }
+    if (this.size >= this.max) {
+      this.frozen = true;
+      return;
+    }
+    this.prevRate = rate;
+    this.size++;
+    this.reset(now);
+  }
+  failure(now) {
+    this.size = 1;
+    this.frozen = false;
+    this.prevRate = 0;
+    this.reset(now);
+  }
+}
+
+function isRetryableRelayStatus(status) {
+  return [408, 429, 500, 502, 503, 504].includes(status);
 }
 
 // sendFileToRelayInChunks uploads the file as a series of short requests. The
 // relay answers each one only after it has passed those bytes into the
 // receiver's download, so progress counts what reached the receiver's
 // connection, not what the browser has buffered.
-async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgress) {
+//
+// When the relay numbers chunks (maxWindow > 0), up to maxWindow requests may
+// be in flight as RelayWindow allows, the next chunk is encrypted while the
+// previous ones are on their way, and a chunk that fails is sent again (the
+// relay drops a resend of a chunk it already wrote).
+async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgress, maxWindow = senderRelayPipeline, options = {}) {
   const total = senderFile.size;
-  let offset = 0;
-  let pipe = null;
+  const numbered = maxWindow > 0;
+  const win = new RelayWindow(numbered ? maxWindow : 1, Date.now());
+  if (options.fullWindow) win.startFull();
+  let nextOffset = 0;
+  let nextSeq = 0;
   let chunkBytes = RELAY_CHUNK_MIN_BYTES;
-  do {
-    if (senderAborted) return;
-    const end = Math.min(offset + chunkBytes, total);
+  let pipe = null;
+  let confirmed = 0;
+  let prepared = null;
+  const inFlight = new Map();
+  const resend = [];
+
+  const buildChunk = async (seq, start, end) => {
     const frames = [];
-    for (let o = offset; o < end; o += RELAY_FRAME_BYTES) {
+    for (let o = start; o < end; o += RELAY_FRAME_BYTES) {
       const plain = await senderFile.slice(o, Math.min(o + RELAY_FRAME_BYTES, end)).arrayBuffer();
       frames.push(await encryptRelayFrame(plain));
     }
-    const last = end >= total;
+    return { seq, plainBytes: end - start, last: end >= total, body: new Blob(frames, { type: 'application/octet-stream' }), attempts: 0 };
+  };
+  const prepareNext = () => {
+    if (nextSeq > 0 && nextOffset >= total) return null;
+    let size = chunkBytes;
+    if (win.size > 1) size = Math.min(size, RELAY_CHUNK_MAX_PIPELINED_BYTES);
+    if (options.maxChunkBytes) size = Math.min(size, options.maxChunkBytes);
+    const start = nextOffset;
+    const end = Math.min(start + size, total);
+    nextOffset = end;
+    return buildChunk(nextSeq++, start, end);
+  };
+  const send = async (ch, pipeID) => {
     const params = new URLSearchParams({ session: sessionID });
-    if (!last) params.set('more', '1');
-    if (pipe) params.set('pipe', pipe);
+    if (numbered) params.set('seq', String(ch.seq));
+    if (!ch.last) params.set('more', '1');
+    if (pipeID) params.set('pipe', pipeID);
     const started = Date.now();
-    const res = await fetch(`${backend}/relay/data?${params}`, {
-      method: 'POST',
-      headers: senderRelayHeaders({ 'Content-Type': 'application/octet-stream' }, relayToken),
-      body: new Blob(frames, { type: 'application/octet-stream' })
-    });
-    if (res.status === 409) throw new Error('The receiver reconnected during the transfer. Start sharing again.');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    if (!pipe) {
-      pipe = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Relay-Pipe') : null;
-      if (!pipe && !last) throw new Error('Relay did not confirm the transfer stream');
+    try {
+      const res = await fetch(`${backend}/relay/data?${params}`, {
+        method: 'POST',
+        headers: senderRelayHeaders({ 'Content-Type': 'application/octet-stream' }, relayToken),
+        body: ch.body
+      });
+      const headerPipe = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Relay-Pipe') : null;
+      return { ch, ok: res.ok, status: res.status, pipe: headerPipe, elapsed: Date.now() - started };
+    } catch (err) {
+      return { ch, ok: false, status: 0, error: err, elapsed: Date.now() - started };
     }
-    chunkBytes = nextRelayChunkSize(end - offset, Date.now() - started);
-    offset = end;
-    onProgress(offset, total);
-  } while (offset < total);
+  };
+  const lowestInFlight = () => (inFlight.size ? Math.min(...inFlight.keys()) : Infinity);
+
+  while (true) {
+    if (senderAborted) return;
+    // A resend of an earlier chunk goes out even when the window is full: the
+    // chunks after it are waiting at the relay for it.
+    while (inFlight.size < win.size || (resend.length > 0 && resend[0].seq < lowestInFlight())) {
+      let ch;
+      if (resend.length > 0) {
+        if (resend[0].seq > 0 && !pipe) break;
+        ch = resend.shift();
+      } else {
+        if (!prepared) prepared = prepareNext();
+        if (!prepared) break;
+        if (nextSeq - 1 > 0 && !pipe && inFlight.size > 0) break; // later chunks name the pipe from the first answer
+        ch = await prepared;
+        prepared = null;
+      }
+      inFlight.set(ch.seq, send(ch, pipe));
+    }
+    // Encrypt the next chunk while the current ones are on their way.
+    if (!prepared && inFlight.size > 0) prepared = prepareNext();
+
+    if (inFlight.size === 0) {
+      if (!prepared && resend.length === 0) return;
+      if (resend.length > 0 && !pipe) throw new Error('Relay did not confirm the transfer stream');
+      continue;
+    }
+
+    const res = await Promise.race(inFlight.values());
+    inFlight.delete(res.ch.seq);
+    if (senderAborted) return;
+    const now = Date.now();
+
+    if (res.ok) {
+      if (!pipe) {
+        pipe = res.pipe;
+        if (!pipe && !res.ch.last) throw new Error('Relay did not confirm the transfer stream');
+      }
+      confirmed += res.ch.plainBytes;
+      res.ch.body = null;
+      win.success(res.ch.plainBytes, now);
+      chunkBytes = nextRelayChunkSize(res.ch.plainBytes, res.elapsed, win.size);
+      onProgress(confirmed, total);
+      continue;
+    }
+
+    if (res.status === 409) throw new Error('The receiver reconnected during the transfer. Start sharing again.');
+    const retryable = numbered && (res.status === 0 || isRetryableRelayStatus(res.status));
+    if (!retryable) {
+      if (res.error) throw res.error;
+      throw new Error(`HTTP ${res.status}`);
+    }
+    res.ch.attempts++;
+    if (res.ch.attempts >= RELAY_CHUNK_MAX_ATTEMPTS) {
+      throw new Error(`Relay upload failed after ${res.ch.attempts} attempts (${res.error ? res.error.message : 'HTTP ' + res.status})`);
+    }
+    win.failure(now);
+    resend.push(res.ch);
+    resend.sort((a, b) => a.seq - b.seq);
+    await new Promise((r) => setTimeout(r, Math.min(8000, 1000 * 2 ** (res.ch.attempts - 1))));
+  }
 }
 
 function supportsStreamingRequestBodies() {
@@ -5890,7 +6995,13 @@ if (typeof module !== 'undefined' && module.exports) {
     generateClientQRCodeDataURL,
     SequentialChunkQueue,
     AESGCMFrameParser,
-    WebRTCStreamDecrypter,
+    Sha256,
+    sha256OfBlob,
+    bytesToHex,
+    frameAAD,
+    FRAME_FORMAT_BOUND,
+    compareDigests,
+    IntegrityError,
     decompressOffer,
     setState,
     renderFileCard,
@@ -5945,13 +7056,36 @@ if (typeof module !== 'undefined' && module.exports) {
     isRelayReverseUploadDisabled,
     isInsecureContext,
     canUseNativeLANDownload,
+    canUseNativeDownload,
+    isPhotoBundle,
+    photoBundleHeader,
+    parsePhotoBundleHeader,
+    splitPhotoBundle,
+    createPhotoProgress,
+    showPhotoBundle,
+    buildPhotoBundleFile,
+    handleSenderFiles,
+    isFastLink,
+    nativeDownloadURL,
+    verifyPickedFile,
     transportLabel,
+    adoptLocalURLFromRelay,
     httpModeDesc,
     opfsCleanupDelay,
     sweepStaleOPFSTempFiles,
     shouldDecryptTransport,
     supportsStreamingRequestBodies,
     nextRelayChunkSize,
+    isResumableDownloadError,
+    responseContinuesAt,
+    DownloadInterruptedError,
+    waitBeforeRetry,
+    wakeRetryWaiters,
+    acquireTransferWakeLock,
+    releaseTransferWakeLock,
+    startHTTPDownload,
+    RelayWindow,
+    sendFileToRelayInChunks,
     parseSessionInput,
     getIceServers,
     renderClientQRCode,

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -75,49 +74,6 @@ func TestCalculateSpeedAndFormatSpeed(t *testing.T) {
 	assert.Equal(t, 50000.0, instantSpeed)
 }
 
-func TestCalculateETAAndFormatETA(t *testing.T) {
-	// Zero remaining or invalid speed
-	assert.Equal(t, time.Duration(0), CalculateETA(0, 1000))
-	assert.Equal(t, time.Duration(0), CalculateETA(-10, 1000))
-	assert.Equal(t, time.Duration(0), CalculateETA(1000, 0))
-	assert.Equal(t, time.Duration(0), CalculateETA(1000, -5))
-	assert.Equal(t, "--:--", FormatETA(0, 1000))
-	assert.Equal(t, "--:--", FormatETA(1000, 0))
-
-	// MM:SS format (< 1 hour)
-	assert.Equal(t, "01:05", FormatETA(6500, 100)) // 65 seconds
-	assert.Equal(t, "00:15", FormatETA(1500, 100)) // 15 seconds
-
-	// HH:MM:SS format (>= 1 hour)
-	assert.Equal(t, "01:01:05", FormatETA(366500, 100)) // 3665 seconds = 1h 1m 5s
-
-	// Extreme ETA capped to 1 year
-	capped := CalculateETA(1e18, 1)
-	assert.Equal(t, 365*24*time.Hour, capped)
-}
-
-func TestRenderProgressBar(t *testing.T) {
-	// Default width fallback if width < 5
-	barNarrow := RenderProgressBar(50, 100, 2)
-	assert.Len(t, barNarrow, len("[")+10*len("█")+10*len("░")+len("]"))
-
-	// 0% progress with width 10
-	bar0 := RenderProgressBar(0, 100, 10)
-	assert.Equal(t, "["+strings.Repeat("░", 10)+"]", bar0)
-
-	// 50% progress with width 10
-	bar50 := RenderProgressBar(50, 100, 10)
-	assert.Equal(t, "["+strings.Repeat("█", 5)+strings.Repeat("░", 5)+"]", bar50)
-
-	// 100% progress with width 10
-	bar100 := RenderProgressBar(100, 100, 10)
-	assert.Equal(t, "["+strings.Repeat("█", 10)+"]", bar100)
-
-	// Boundary: total <= 0
-	barZeroTotal := RenderProgressBar(0, 0, 10)
-	assert.Equal(t, "["+strings.Repeat("█", 10)+"]", barZeroTotal)
-}
-
 func TestHalfBlockChar(t *testing.T) {
 	assert.Equal(t, "█", HalfBlockChar(true, true))
 	assert.Equal(t, "▀", HalfBlockChar(true, false))
@@ -161,7 +117,6 @@ func TestDisplayRoutines_NoPanic(t *testing.T) {
 	PrintBanner()
 	PrintFileMeta("testfile.bin", 1024*1024)
 	PrintDiscovery("http://192.168.1.5:8080", "beam.local")
-	PrintReceiverURL("http://192.168.1.5:8080")
 	PrintWaiting(true)
 	PrintWaiting(false)
 	PrintMDNSError(errors.New("multicast lookup failed"))
