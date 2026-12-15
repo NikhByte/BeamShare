@@ -1339,84 +1339,286 @@ class VirtualLogViewer {
 
 let virtualViewer = null;
 
-let initialOffset      = 0;
-let lastSavedOffset    = 0;
-let resumeOPFSFileName = "";
-let activeOPFSFileName = "";
+let initialOffset    = 0;
+let lastSavedOffset  = 0;
+let resumeMetadata   = null;
+let activeStorageSink = null;
+let activeOpfsFileName = null;
 
-function getSavedResumeRecord() {
-  if (typeof localStorage === 'undefined' || !localStorage || typeof localStorage.getItem !== 'function') {
-    return null;
-  }
+function readResumeRecord() {
   try {
+    if (typeof localStorage === 'undefined' || !localStorage || typeof localStorage.getItem !== 'function') {
+      return null;
+    }
     const saved = localStorage.getItem('beam_resume');
-    return saved ? JSON.parse(saved) : null;
-  } catch (e) {
+    if (!saved) return null;
+    const data = JSON.parse(saved);
+    if (!data || typeof data !== 'object') return null;
+    return data;
+  } catch (_) {
     return null;
   }
 }
 
-function clearSavedResumeState() {
+function clearResumeCheckpoint() {
+  resumeMetadata = null;
   if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.removeItem === 'function') {
     try { localStorage.removeItem('beam_resume'); } catch (_) {}
   }
-  initialOffset = 0;
-  lastSavedOffset = 0;
-  resumeOPFSFileName = "";
 }
 
-function removeOPFSTempFile(fileName) {
-  if (!fileName || typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return;
-  navigator.storage.getDirectory().then(root => root.removeEntry(fileName).catch(() => {})).catch(() => {});
+function hasValidResumeForBackend(backend, expectedOpfsFileName = null) {
+  const data = readResumeRecord();
+  if (!data) return false;
+  const effectiveBackend = data.backend || (data.opfsFileName ? 'opfs' : null);
+  if (effectiveBackend !== backend) return false;
+  if (typeof data.offset !== 'number' || !(data.offset > 0)) return false;
+  if (typeof data.size === 'number' && data.size > 0 && data.offset >= data.size) return false;
+  if (backend === 'opfs') {
+    if (!data.opfsFileName) return false;
+    if (expectedOpfsFileName && data.opfsFileName !== expectedOpfsFileName) return false;
+  }
+  return true;
 }
 
-function checkResumeState() {
-  const data = getSavedResumeRecord();
-  // A partial download of the same file continues where it stopped, without
-  // asking (a blocking dialog on a phone is easy to miss or dismiss).
-  if (data && data.name === currentFile.name && data.size === currentFile.size && data.offset > 0) {
-    initialOffset = data.offset;
-    receivedBytes = initialOffset;
-    lastSavedOffset = initialOffset;
-    resumeOPFSFileName = typeof data.opfsFileName === 'string' ? data.opfsFileName : "";
+function hasValidResumeCheckpoint() {
+  return (
+    hasValidResumeForBackend('fsa') ||
+    hasValidResumeForBackend('opfs') ||
+    hasValidResumeForBackend('idb') ||
+    hasValidResumeForBackend('ram')
+  );
+}
+
+function getPreservedOpfsFileName() {
+  const data = readResumeRecord();
+  const effectiveBackend = data ? (data.backend || (data.opfsFileName ? 'opfs' : null)) : null;
+  if (
+    data &&
+    effectiveBackend === 'opfs' &&
+    typeof data.offset === 'number' &&
+    data.offset > 0 &&
+    (typeof data.size !== 'number' || data.size <= 0 || data.offset < data.size) &&
+    typeof data.opfsFileName === 'string' &&
+    data.opfsFileName.length > 0
+  ) {
+    return data.opfsFileName;
+  }
+  return null;
+}
+
+function isQuotaError(err) {
+  if (!err) return false;
+  const msg = err.message ? String(err.message) : String(err);
+  return (
+    err.name === 'QuotaExceededError' ||
+    err.code === 22 ||
+    msg.includes('Quota') ||
+    msg.includes('disk is full')
+  );
+}
+
+function sumChunkBytes(chunks) {
+  if (!Array.isArray(chunks)) return 0;
+  let total = 0;
+  for (const c of chunks) {
+    if (!c) continue;
+    total += c.byteLength || c.size || c.length || 0;
+  }
+  return total;
+}
+
+function trimRamChunksToOffset(chunks, targetOffset) {
+  if (!Array.isArray(chunks) || targetOffset <= 0) return [];
+  const trimmed = [];
+  let remaining = targetOffset;
+  for (const raw of chunks) {
+    if (remaining <= 0) break;
+    const bytes = raw instanceof Uint8Array
+      ? raw
+      : (raw instanceof ArrayBuffer ? new Uint8Array(raw) : (ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw)));
+    if (bytes.byteLength <= remaining) {
+      trimmed.push(bytes);
+      remaining -= bytes.byteLength;
+    } else {
+      trimmed.push(bytes.slice(0, remaining));
+      remaining = 0;
+      break;
+    }
+  }
+  return trimmed;
+}
+
+function getNav() {
+  if (typeof window !== 'undefined' && window.navigator) return window.navigator;
+  if (typeof navigator !== 'undefined') return navigator;
+  return null;
+}
+
+async function cleanupOPFSFiles(explicitFileName = null, excludeFileName = null) {
+  const nav = getNav();
+  if (!nav || !nav.storage || typeof nav.storage.getDirectory !== 'function') {
     return;
   }
-  if (data && data.opfsFileName) {
-    removeOPFSTempFile(data.opfsFileName);
-  }
-  clearSavedResumeState();
-}
-
-function saveProgressNow() {
-  if (!currentFile || currentFile.size === -1) return;
+  const preservedName = getPreservedOpfsFileName();
+  const isProtected = (name) => {
+    if (!name) return true;
+    if (preservedName && (name === preservedName || name.startsWith(preservedName + '.'))) return true;
+    if (excludeFileName && (name === excludeFileName || name.startsWith(excludeFileName + '.'))) return true;
+    return false;
+  };
   try {
-    localStorage.setItem('beam_resume', JSON.stringify({
-      name: currentFile.name,
-      size: currentFile.size,
-      offset: receivedBytes,
-      opfsFileName: activeOPFSFileName || ""
-    }));
-    lastSavedOffset = receivedBytes;
+    const root = await nav.storage.getDirectory();
+    if (!root) return;
+
+    const toDelete = new Set();
+    if (explicitFileName && !isProtected(explicitFileName)) {
+      toDelete.add(explicitFileName);
+    }
+    if (activeOpfsFileName && !isProtected(activeOpfsFileName)) {
+      toDelete.add(activeOpfsFileName);
+    }
+    if (useOPFS && diskFileHandle && diskFileHandle.name && !isProtected(diskFileHandle.name)) {
+      toDelete.add(diskFileHandle.name);
+    }
+
+    if (typeof root.keys === 'function') {
+      try {
+        for await (const name of root.keys()) {
+          if (typeof name === 'string' && name.startsWith('beam_temp') && !isProtected(name)) {
+            toDelete.add(name);
+          }
+        }
+      } catch (_) {}
+    } else if (typeof root.entries === 'function') {
+      try {
+        for await (const entry of root.entries()) {
+          const name = Array.isArray(entry) ? entry[0] : (entry && entry.name);
+          if (typeof name === 'string' && name.startsWith('beam_temp') && !isProtected(name)) {
+            toDelete.add(name);
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (typeof root.removeEntry === 'function') {
+      for (const name of toDelete) {
+        try {
+          await root.removeEntry(name);
+        } catch (_) {}
+      }
+    }
+
+    if (!preservedName && !excludeFileName) {
+      activeOpfsFileName = null;
+    }
   } catch (_) {}
 }
 
-function maybeSaveProgress() {
-  if (!currentFile || currentFile.size === -1) return;
-  if (receivedBytes - lastSavedOffset >= 1024 * 1024) {
-    localStorage.setItem('beam_resume', JSON.stringify({
-      name: currentFile.name,
-      size: currentFile.size,
-      offset: receivedBytes,
-      opfsFileName: activeOPFSFileName || ""
-    }));
-    lastSavedOffset = receivedBytes;
+function checkResumeState() {
+  const prevRecord = readResumeRecord();
+  try {
+    const effectiveBackend = prevRecord
+      ? (prevRecord.backend || (prevRecord.opfsFileName ? 'opfs' : null))
+      : null;
+    // A partial download of the same file continues where it stopped, without
+    // asking (a blocking dialog on a phone is easy to miss or dismiss).
+    if (
+      prevRecord &&
+      currentFile &&
+      prevRecord.name === currentFile.name &&
+      prevRecord.size === currentFile.size &&
+      effectiveBackend !== 'sw' &&
+      typeof prevRecord.offset === 'number' &&
+      prevRecord.offset > 0 &&
+      (currentFile.size <= 0 || prevRecord.offset < currentFile.size)
+    ) {
+      initialOffset = prevRecord.offset;
+      receivedBytes = initialOffset;
+      lastSavedOffset = initialOffset;
+      resumeMetadata = {
+        name: prevRecord.name,
+        size: prevRecord.size,
+        offset: prevRecord.offset,
+        backend: effectiveBackend,
+        opfsFileName: prevRecord.opfsFileName || null
+      };
+      if (effectiveBackend === 'opfs' && prevRecord.opfsFileName) {
+        activeOpfsFileName = prevRecord.opfsFileName;
+      }
+      return;
+    }
+  } catch (_) {}
+
+  clearResumeCheckpoint();
+  initialOffset = 0;
+  receivedBytes = 0;
+  lastSavedOffset = 0;
+  receivedChunks = [];
+
+  if (prevRecord) {
+    if (prevRecord.opfsFileName) {
+      cleanupOPFSFiles(prevRecord.opfsFileName).catch(() => {});
+    } else {
+      cleanupOPFSFiles().catch(() => {});
+    }
+    if (prevRecord.backend === 'fsa') {
+      clearFSAHandleIDB().catch(() => {});
+    }
+    if (prevRecord.backend === 'idb') {
+      clearIDB().catch(() => {});
+    }
+  }
+}
+
+function writeResumeCheckpoint(offset, backendOverride = null, opfsNameOverride = null) {
+  if (!currentFile || currentFile.size === -1 || currentFile.size <= 0) return;
+  const backend = backendOverride || (activeStorageSink ? activeStorageSink.backend : (useOPFS ? 'opfs' : (diskWritableStream ? 'fsa' : (useIndexedDB ? 'idb' : 'ram'))));
+  if (!backend || backend === 'sw') return;
+  if (!(offset > 0) || offset >= currentFile.size) return;
+
+  const opfsName = backend === 'opfs'
+    ? (opfsNameOverride || (activeStorageSink && activeStorageSink.opfsFileName) || (diskFileHandle && diskFileHandle.name) || activeOpfsFileName || null)
+    : null;
+
+  const record = {
+    name: currentFile.name,
+    size: currentFile.size,
+    offset,
+    backend,
+    opfsFileName: opfsName
+  };
+  resumeMetadata = record;
+  if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+    try {
+      localStorage.setItem('beam_resume', JSON.stringify(record));
+      lastSavedOffset = offset;
+    } catch (_) {}
+  }
+}
+
+function saveProgressNow() {
+  maybeSaveProgress(true);
+}
+
+function maybeSaveProgress(force = false) {
+  if (!currentFile || currentFile.size === -1 || currentFile.size <= 0) return;
+  const backend = activeStorageSink ? activeStorageSink.backend : (useOPFS ? 'opfs' : (diskWritableStream ? 'fsa' : (useIndexedDB ? 'idb' : 'ram')));
+  if (backend === 'sw') return;
+  if (receivedBytes <= 0 || receivedBytes >= currentFile.size) return;
+
+  if (
+    force ||
+    (lastSavedOffset === 0 && activeStorageSink) ||
+    (receivedBytes - lastSavedOffset >= 1024 * 1024)
+  ) {
+    writeResumeCheckpoint(receivedBytes, backend);
   }
 }
 
 // Direct-to-disk states
 let diskWritableStream = null;
 let diskFileHandle     = null;
-let activeSWPipePort   = null;
 let webrtcDataChannel  = null;
 let currentShareURL    = "";
 let useIndexedDB       = false;
@@ -1426,9 +1628,11 @@ let useOPFS            = false;
 class OPFSStreamWriter {
   constructor(fileHandle, initialOffset = 0) {
     this.fileHandle = fileHandle;
+    this.fileName = (fileHandle && fileHandle.name) ? fileHandle.name : 'beam_temp';
     this.initialOffset = initialOffset;
     this.worker = null;
     this.offset = initialOffset;
+    this.effectiveOffset = initialOffset;
   }
 
   async init() {
@@ -1438,7 +1642,7 @@ class OPFSStreamWriter {
         let accessHandle = null;
 
         self.onmessage = async (e) => {
-          const { type, chunk, initialOffset, handle, offset: msgOffset } = e.data;
+          const { type, chunk, initialOffset, handle, fileName, offset: msgOffset } = e.data;
           try {
             if (type === 'INIT') {
               fileHandle = handle;
@@ -1446,13 +1650,25 @@ class OPFSStreamWriter {
                 accessHandle = await fileHandle.createSyncAccessHandle();
               } else {
                 const root = await navigator.storage.getDirectory();
-                const fh = await root.getFileHandle('beam_temp', { create: true });
+                const targetName = fileName || (fileHandle && fileHandle.name) || 'beam_temp';
+                const fh = await root.getFileHandle(targetName, { create: true });
                 accessHandle = await fh.createSyncAccessHandle();
               }
-              if (initialOffset === 0 && accessHandle && typeof accessHandle.truncate === 'function') {
+              let startOffset = initialOffset || 0;
+              if (accessHandle && typeof accessHandle.getSize === 'function') {
+                const currentSize = accessHandle.getSize();
+                if (currentSize < startOffset) {
+                  startOffset = 0;
+                  if (typeof accessHandle.truncate === 'function') accessHandle.truncate(0);
+                } else if (currentSize > startOffset && typeof accessHandle.truncate === 'function') {
+                  accessHandle.truncate(startOffset);
+                } else if (startOffset === 0 && typeof accessHandle.truncate === 'function') {
+                  accessHandle.truncate(0);
+                }
+              } else if (startOffset === 0 && accessHandle && typeof accessHandle.truncate === 'function') {
                 accessHandle.truncate(0);
               }
-              self.postMessage({ type: 'INIT_OK' });
+              self.postMessage({ type: 'INIT_OK', offset: startOffset });
             } else if (type === 'WRITE') {
               if (!accessHandle) throw new Error("SyncAccessHandle not initialized");
               const view = new Uint8Array(chunk);
@@ -1477,12 +1693,20 @@ class OPFSStreamWriter {
       const blob = new Blob([workerCode], { type: 'application/javascript' });
       const url = URL.createObjectURL(blob);
       this.worker = new Worker(url);
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      const revokeTimer = setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch (_) {}
+      }, 5000);
+      if (revokeTimer && typeof revokeTimer.unref === 'function') revokeTimer.unref();
 
       return new Promise((resolve, reject) => {
         const handleMsg = (e) => {
           if (e.data && e.data.type === 'INIT_OK') {
             this.worker.removeEventListener('message', handleMsg);
+            if (typeof e.data.offset === 'number') {
+              this.initialOffset = e.data.offset;
+              this.offset = e.data.offset;
+              this.effectiveOffset = e.data.offset;
+            }
             resolve();
           } else if (e.data && e.data.type === 'ERROR') {
             this.worker.removeEventListener('message', handleMsg);
@@ -1493,9 +1717,9 @@ class OPFSStreamWriter {
         };
         this.worker.addEventListener('message', handleMsg);
         try {
-          this.worker.postMessage({ type: 'INIT', initialOffset: this.initialOffset, handle: this.fileHandle });
+          this.worker.postMessage({ type: 'INIT', initialOffset: this.initialOffset, handle: this.fileHandle, fileName: this.fileName });
         } catch (_) {
-          this.worker.postMessage({ type: 'INIT', initialOffset: this.initialOffset });
+          this.worker.postMessage({ type: 'INIT', initialOffset: this.initialOffset, fileName: this.fileName });
         }
       });
     } else {
@@ -1548,15 +1772,44 @@ class OPFSStreamWriter {
   }
 }
 
-async function createOPFSWriter(fileHandle, initialOffset = 0) {
+async function createOPFSWriter(fileHandle, requestedOffset = 0) {
+  let effectiveOffset = requestedOffset > 0 ? requestedOffset : 0;
+  let existingSize = null;
+
+  if (fileHandle && typeof fileHandle.getFile === 'function') {
+    try {
+      const existingFile = await fileHandle.getFile();
+      if (existingFile && typeof existingFile.size === 'number') {
+        existingSize = existingFile.size;
+        if (existingSize < effectiveOffset) {
+          effectiveOffset = 0;
+        }
+      }
+    } catch (_) {
+      effectiveOffset = 0;
+    }
+  }
+
+  if (effectiveOffset === 0 && requestedOffset > 0) {
+    initialOffset = 0;
+    receivedBytes = 0;
+    lastSavedOffset = 0;
+  }
+
   if (fileHandle && typeof fileHandle.createWritable === 'function') {
     try {
-      const writable = await fileHandle.createWritable({ keepExistingData: initialOffset > 0 });
-      if (initialOffset > 0 && typeof writable.seek === 'function') {
-        await writable.seek(initialOffset);
-      } else if (initialOffset === 0 && typeof writable.truncate === 'function') {
+      const writable = await fileHandle.createWritable({ keepExistingData: effectiveOffset > 0 });
+      if (effectiveOffset > 0) {
+        if (existingSize !== null && existingSize > effectiveOffset && typeof writable.truncate === 'function') {
+          await writable.truncate(effectiveOffset);
+        }
+        if (typeof writable.seek === 'function') {
+          await writable.seek(effectiveOffset);
+        }
+      } else if (typeof writable.truncate === 'function') {
         await writable.truncate(0);
       }
+      try { writable.effectiveOffset = effectiveOffset; } catch (_) {}
       return writable;
     } catch (e) {
       console.warn("createWritable failed on OPFS handle, trying worker fallback:", e);
@@ -1564,8 +1817,13 @@ async function createOPFSWriter(fileHandle, initialOffset = 0) {
   }
 
   // Fallback: OPFSStreamWriter using Web Worker + createSyncAccessHandle
-  const opfsWriter = new OPFSStreamWriter(fileHandle, initialOffset);
+  const opfsWriter = new OPFSStreamWriter(fileHandle, effectiveOffset);
   await opfsWriter.init();
+  if (opfsWriter.effectiveOffset === 0 && requestedOffset > 0) {
+    initialOffset = 0;
+    receivedBytes = 0;
+    lastSavedOffset = 0;
+  }
   return opfsWriter;
 }
 
@@ -1990,37 +2248,83 @@ class AESGCMFrameParser {
   }
 }
 
-// ── IndexedDB Buffering ────────────────────────────────────────────────────────
+// Keep the old export name for callers that used the WebRTC-specific class.
+const WebRTCStreamDecrypter = AESGCMFrameParser;
+
+// ── IndexedDB Buffering & Handle Persistence ──────────────────────────────────
 const IDB_NAME = 'GazeTransferDB';
+const IDB_VERSION = 2;
 const IDB_STORE = 'chunks';
+const IDB_HANDLES_STORE = 'handles';
+const FSA_HANDLE_KEY = 'active_fsa_handle';
 let idb = null;
 let idbChunkIndex = 0;
 
 function initIDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, 1);
+    if (typeof indexedDB === 'undefined' || !indexedDB || typeof indexedDB.open !== 'function') {
+      reject(new Error('IndexedDB is not supported'));
+      return;
+    }
+    let req;
+    try {
+      req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    } catch (err) {
+      reject(err);
+      return;
+    }
     req.onupgradeneeded = (e) => {
       const db = e.target.result;
-      if (db.objectStoreNames.contains(IDB_STORE)) {
-        db.deleteObjectStore(IDB_STORE);
+      if (db && db.objectStoreNames) {
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+        if (!db.objectStoreNames.contains(IDB_HANDLES_STORE)) {
+          db.createObjectStore(IDB_HANDLES_STORE);
+        }
       }
-      db.createObjectStore(IDB_STORE);
     };
     req.onsuccess = (e) => {
       idb = e.target.result;
-      const tx = idb.transaction(IDB_STORE, 'readonly');
-      const countReq = tx.objectStore(IDB_STORE).count();
-      countReq.onsuccess = (e2) => {
-        idbChunkIndex = e2.target.result;
+      try {
+        const tx = idb.transaction(IDB_STORE, 'readonly');
+        const store = tx.objectStore(IDB_STORE);
+        if (typeof store.openCursor === 'function') {
+          let maxKey = -1;
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = (ce) => {
+            const cursor = ce.target ? ce.target.result : null;
+            if (cursor) {
+              if (typeof cursor.key === 'number' && cursor.key > maxKey) {
+                maxKey = cursor.key;
+              }
+              cursor.continue();
+            } else {
+              idbChunkIndex = maxKey >= 0 ? maxKey + 1 : 0;
+              resolve();
+            }
+          };
+          cursorReq.onerror = () => resolve();
+        } else if (typeof store.count === 'function') {
+          const countReq = store.count();
+          countReq.onsuccess = (e2) => {
+            idbChunkIndex = (e2.target && typeof e2.target.result === 'number') ? e2.target.result : 0;
+            resolve();
+          };
+          countReq.onerror = () => resolve();
+        } else {
+          resolve();
+        }
+      } catch (_) {
         resolve();
-      };
-      countReq.onerror = () => resolve();
+      }
     };
-    req.onerror = (e) => reject(e.target.error);
+    req.onerror = (e) => reject(e.target ? e.target.error : new Error('IndexedDB open error'));
   });
 }
 
 async function clearIDB() {
+  clearResumeCheckpoint();
   if (!idb) await initIDB();
   return new Promise((resolve, reject) => {
     try {
@@ -2034,53 +2338,953 @@ async function clearIDB() {
     } catch (err) {
       idb = null;
       initIDB()
-        .then(() => clearIDB())
-        .then(resolve)
+        .then(() => {
+          const tx = idb.transaction(IDB_STORE, 'readwrite');
+          tx.objectStore(IDB_STORE).clear();
+          tx.oncomplete = () => {
+            idbChunkIndex = 0;
+            resolve();
+          };
+          tx.onerror = (e) => reject(e.target ? e.target.error : e);
+        })
         .catch(reject);
     }
   });
 }
 
-function storeChunkIDB(chunk) {
+async function storeChunkIDB(chunk) {
+  if (!idb) await initIDB();
   return new Promise((resolve, reject) => {
-    const tx = idb.transaction(IDB_STORE, 'readwrite');
-    const index = idbChunkIndex++;
-    tx.objectStore(IDB_STORE).put(chunk, index);
-    tx.oncomplete = () => resolve();
-    tx.onerror = (e) => reject(e.target.error);
+    const attemptStore = () => {
+      const tx = idb.transaction(IDB_STORE, 'readwrite');
+      const index = idbChunkIndex++;
+      tx.objectStore(IDB_STORE).put(chunk, index);
+      tx.oncomplete = () => resolve();
+      tx.onerror = (e) => reject(e.target ? e.target.error : e);
+    };
+    try {
+      attemptStore();
+    } catch (err) {
+      idb = null;
+      initIDB()
+        .then(() => attemptStore())
+        .catch(reject);
+    }
   });
 }
 
-function getAllChunksIDB(mimeType = 'application/octet-stream') {
+async function getAllChunksIDB(mimeType = 'application/octet-stream') {
+  if (!idb) await initIDB();
   return new Promise((resolve, reject) => {
-    const tx = idb.transaction(IDB_STORE, 'readonly');
-    const req = tx.objectStore(IDB_STORE).openCursor();
-    const blobs = [];
-    let currentBatch = [];
-    let currentBatchSize = 0;
-    const BATCH_LIMIT = 10 * 1024 * 1024; // 10 MB
+    const runRead = () => {
+      const tx = idb.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).openCursor();
+      const blobs = [];
+      let currentBatch = [];
+      let currentBatchSize = 0;
+      const BATCH_LIMIT = 10 * 1024 * 1024; // 10 MB
 
-    req.onsuccess = (e) => {
-      const cursor = e.target.result;
-      if (cursor) {
-        currentBatch.push(cursor.value);
-        currentBatchSize += cursor.value.byteLength || cursor.value.size || cursor.value.length || 0;
+      req.onsuccess = (e) => {
+        const cursor = e.target.result;
+        if (cursor) {
+          currentBatch.push(cursor.value);
+          currentBatchSize += cursor.value.byteLength || cursor.value.size || cursor.value.length || 0;
 
-        if (currentBatchSize >= BATCH_LIMIT) {
-          blobs.push(new Blob(currentBatch));
-          currentBatch = [];
-          currentBatchSize = 0;
+          if (currentBatchSize >= BATCH_LIMIT) {
+            blobs.push(new Blob(currentBatch));
+            currentBatch = [];
+            currentBatchSize = 0;
+          }
+          cursor.continue();
+        } else {
+          if (currentBatch.length > 0) {
+            blobs.push(new Blob(currentBatch));
+          }
+          resolve(new Blob(blobs, { type: mimeType }));
         }
-        cursor.continue();
+      };
+      req.onerror = (e) => reject(e.target ? e.target.error : e);
+    };
+
+    try {
+      runRead();
+    } catch (err) {
+      idb = null;
+      initIDB()
+        .then(() => runRead())
+        .catch(reject);
+    }
+  });
+}
+
+async function verifyAndPrepareIDB(targetOffset) {
+  if (!idb) await initIDB();
+  const entries = await new Promise((resolve, reject) => {
+    try {
+      const tx = idb.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      if (typeof store.openCursor !== 'function') {
+        resolve(null);
+        return;
+      }
+      const list = [];
+      const req = store.openCursor();
+      req.onsuccess = (e) => {
+        const cursor = e.target ? e.target.result : null;
+        if (cursor) {
+          const val = cursor.value;
+          const len = val ? (val.byteLength || val.size || val.length || 0) : 0;
+          list.push({ key: cursor.key, len, value: val });
+          cursor.continue();
+        } else {
+          resolve(list);
+        }
+      };
+      req.onerror = (e) => reject(e.target ? e.target.error : e);
+    } catch (err) {
+      reject(err);
+    }
+  });
+
+  if (!entries) {
+    await clearIDB();
+    return 0;
+  }
+
+  let totalStored = 0;
+  for (const item of entries) {
+    totalStored += item.len;
+  }
+
+  if (targetOffset <= 0 || totalStored < targetOffset) {
+    await clearIDB();
+    return 0;
+  }
+
+  if (totalStored > targetOffset) {
+    await new Promise((resolve, reject) => {
+      try {
+        const tx = idb.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        let acc = 0;
+        let maxRemainingKey = -1;
+
+        for (const item of entries) {
+          if (acc >= targetOffset) {
+            if (typeof store.delete === 'function') {
+              store.delete(item.key);
+            }
+          } else if (acc + item.len > targetOffset) {
+            const needed = targetOffset - acc;
+            const raw = item.value;
+            let sliced;
+            if (raw instanceof Uint8Array) {
+              sliced = raw.slice(0, needed);
+            } else if (raw instanceof ArrayBuffer) {
+              sliced = new Uint8Array(raw, 0, needed);
+            } else if (ArrayBuffer.isView(raw)) {
+              sliced = new Uint8Array(raw.buffer, raw.byteOffset, needed);
+            } else if (raw && typeof raw.slice === 'function') {
+              sliced = raw.slice(0, needed);
+            } else {
+              sliced = raw;
+            }
+            if (typeof store.put === 'function') {
+              store.put(sliced, item.key);
+            }
+            if (typeof item.key === 'number' && item.key > maxRemainingKey) {
+              maxRemainingKey = item.key;
+            }
+            acc = targetOffset;
+          } else {
+            acc += item.len;
+            if (typeof item.key === 'number' && item.key > maxRemainingKey) {
+              maxRemainingKey = item.key;
+            }
+          }
+        }
+
+        tx.oncomplete = () => {
+          idbChunkIndex = maxRemainingKey >= 0 ? maxRemainingKey + 1 : 0;
+          resolve();
+        };
+        tx.onerror = (e) => reject(e.target ? e.target.error : e);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  } else {
+    let maxKey = -1;
+    for (const item of entries) {
+      if (typeof item.key === 'number' && item.key > maxKey) {
+        maxKey = item.key;
+      }
+    }
+    idbChunkIndex = maxKey >= 0 ? maxKey + 1 : entries.length;
+  }
+
+  return targetOffset;
+}
+
+async function saveFSAHandleIDB(handle) {
+  if (!handle || typeof indexedDB === 'undefined' || !indexedDB) return;
+  try {
+    if (!idb) await initIDB();
+    await new Promise((resolve) => {
+      try {
+        const tx = idb.transaction(IDB_HANDLES_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_HANDLES_STORE);
+        if (typeof store.put !== 'function') {
+          resolve();
+          return;
+        }
+        store.put(handle, FSA_HANDLE_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  } catch (_) {}
+}
+
+async function loadFSAHandleIDB() {
+  if (typeof indexedDB === 'undefined' || !indexedDB) return null;
+  try {
+    if (!idb) await initIDB();
+    return await new Promise((resolve) => {
+      try {
+        const tx = idb.transaction(IDB_HANDLES_STORE, 'readonly');
+        const store = tx.objectStore(IDB_HANDLES_STORE);
+        if (typeof store.get !== 'function') {
+          resolve(null);
+          return;
+        }
+        const req = store.get(FSA_HANDLE_KEY);
+        req.onsuccess = (e) => resolve(e.target ? e.target.result || null : null);
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  } catch (_) {
+    return null;
+  }
+}
+
+async function clearFSAHandleIDB() {
+  if (typeof indexedDB === 'undefined' || !indexedDB) return;
+  try {
+    if (!idb) await initIDB();
+    await new Promise((resolve) => {
+      try {
+        const tx = idb.transaction(IDB_HANDLES_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_HANDLES_STORE);
+        if (typeof store.delete === 'function') {
+          store.delete(FSA_HANDLE_KEY);
+        } else if (typeof store.clear === 'function') {
+          store.clear();
+        } else {
+          resolve();
+          return;
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  } catch (_) {}
+}
+
+function canUseSaveFilePicker() {
+  if (typeof window === 'undefined' || typeof window.showSaveFilePicker !== 'function') {
+    return false;
+  }
+  const nav = getNav();
+  const isWebdriver = !!(nav && nav.webdriver);
+  if (!isWebdriver) return true;
+  // Allow explicitly mocked/instrumented showSaveFilePicker in automated tests while skipping native OS dialog under webdriver
+  try {
+    const fnStr = Function.prototype.toString.call(window.showSaveFilePicker);
+    return !fnStr.includes('[native code]');
+  } catch (_) {
+    return false;
+  }
+}
+
+// ── Unified Storage Sink Controller ───────────────────────────────────────────
+class TransferStorageSink {
+  constructor(fileMeta, transport = 'http') {
+    this.fileMeta = fileMeta;
+    this.transport = transport; // 'http' | 'webrtc'
+    this.backend = null;        // 'fsa' | 'opfs' | 'sw' | 'idb' | 'ram'
+    this.opfsFileName = null;
+    this.diskFileHandle = null;
+    this.diskWritableStream = null;
+    this.swPipePort = null;
+    this.initialOffset = 0;
+    this.persistedBytes = 0;
+    this.completed = false;
+    this.aborted = false;
+    this.cancelled = false;
+    this.cancelHandler = null;
+    this._portMessageHandler = null;
+  }
+
+  setCancelHandler(fn) {
+    this.cancelHandler = typeof fn === 'function' ? fn : null;
+  }
+
+  _syncGlobals() {
+    diskFileHandle = this.diskFileHandle;
+    diskWritableStream = this.diskWritableStream;
+    useOPFS = this.backend === 'opfs';
+    useIndexedDB = this.backend === 'idb';
+    initialOffset = this.initialOffset;
+    receivedBytes = this.persistedBytes;
+    lastSavedOffset = this.initialOffset;
+    if (this.backend === 'opfs' && this.opfsFileName) {
+      activeOpfsFileName = this.opfsFileName;
+    }
+  }
+
+  _resetOffsetState() {
+    this.initialOffset = 0;
+    this.persistedBytes = 0;
+    initialOffset = 0;
+    receivedBytes = 0;
+    lastSavedOffset = 0;
+    clearResumeCheckpoint();
+  }
+
+  async _tryInitFSA(requestedOffset, preferStoredHandle) {
+    if (isPhotoBundle(this.fileMeta)) return false;
+    let handle = null;
+    let fromStored = false;
+
+    if (requestedOffset > 0 && preferStoredHandle) {
+      const stored = await loadFSAHandleIDB();
+      if (stored && typeof stored.createWritable === 'function') {
+        let granted = true;
+        try {
+          if (typeof stored.queryPermission === 'function') {
+            let perm = await stored.queryPermission({ mode: 'readwrite' });
+            if (perm !== 'granted' && typeof stored.requestPermission === 'function') {
+              perm = await stored.requestPermission({ mode: 'readwrite' });
+            }
+            granted = perm === 'granted';
+          }
+        } catch (_) {
+          granted = false;
+        }
+        if (granted) {
+          handle = stored;
+          fromStored = true;
+        } else {
+          await clearFSAHandleIDB();
+        }
+      }
+    }
+
+    if (!handle) {
+      if (!canUseSaveFilePicker()) return false;
+      try {
+        handle = await window.showSaveFilePicker({
+          suggestedName: this.fileMeta.name,
+        });
+      } catch (pickerErr) {
+        console.warn("Direct-to-disk picker cancelled/failed, falling back to OPFS, SW, IndexedDB, or RAM:", pickerErr);
+        return false;
+      }
+    }
+
+    if (!handle || typeof handle.createWritable !== 'function') {
+      return false;
+    }
+
+    try {
+      let effectiveOffset = requestedOffset > 0 ? requestedOffset : 0;
+      let existingSize = null;
+
+      if (typeof handle.getFile === 'function') {
+        try {
+          const existingFile = await handle.getFile();
+          if (existingFile && typeof existingFile.size === 'number') {
+            existingSize = existingFile.size;
+          }
+        } catch (_) {
+          existingSize = null;
+        }
+      }
+
+      if (effectiveOffset > 0) {
+        if (existingSize !== null) {
+          if (existingSize < effectiveOffset) {
+            effectiveOffset = 0;
+          }
+        } else if (!fromStored) {
+          effectiveOffset = 0;
+        }
+      }
+
+      let writable;
+      if (effectiveOffset > 0) {
+        writable = await handle.createWritable({ keepExistingData: true });
+        if (existingSize !== null && existingSize > effectiveOffset && typeof writable.truncate === 'function') {
+          await writable.truncate(effectiveOffset);
+        }
+        if (typeof writable.seek === 'function') {
+          await writable.seek(effectiveOffset);
+        }
       } else {
-        if (currentBatch.length > 0) {
-          blobs.push(new Blob(currentBatch));
+        if (requestedOffset > 0) {
+          clearResumeCheckpoint();
         }
-        resolve(new Blob(blobs, { type: mimeType }));
+        writable = await handle.createWritable({ keepExistingData: false });
+        if (typeof writable.truncate === 'function') {
+          await writable.truncate(0);
+        }
+      }
+
+      await saveFSAHandleIDB(handle);
+      this.backend = 'fsa';
+      this.diskFileHandle = handle;
+      this.diskWritableStream = writable;
+      this.initialOffset = effectiveOffset;
+      this.persistedBytes = effectiveOffset;
+      return true;
+    } catch (err) {
+      console.warn("FSA writable initialization failed:", err);
+      await clearFSAHandleIDB();
+      return false;
+    }
+  }
+
+  async _tryInitOPFS(requestedOffset, resumeOpfsName) {
+    const nav = getNav();
+    const opfsSupported = !!(nav && nav.storage && typeof nav.storage.getDirectory === 'function');
+    if (!opfsSupported) return false;
+
+    try {
+      const root = await nav.storage.getDirectory();
+      if (!root || typeof root.getFileHandle !== 'function') return false;
+
+      let effectiveOffset = requestedOffset > 0 ? requestedOffset : 0;
+
+      if (typeof nav.storage.estimate === 'function') {
+        const estimate = await nav.storage.estimate();
+        const remainingNeeded = Math.max(0, (this.fileMeta.size || 0) - effectiveOffset);
+        if (estimate && estimate.quota && remainingNeeded > (estimate.quota - (estimate.usage || 0))) {
+          throw new Error("Device disk is full");
+        }
+      }
+
+      let handle = null;
+      let opfsName = null;
+
+      if (effectiveOffset > 0 && resumeOpfsName) {
+        try {
+          handle = await root.getFileHandle(resumeOpfsName, { create: false });
+          opfsName = handle.name || resumeOpfsName;
+          if (typeof handle.getFile === 'function') {
+            const existingFile = await handle.getFile();
+            if (!existingFile || typeof existingFile.size !== 'number' || existingFile.size < effectiveOffset) {
+              effectiveOffset = 0;
+            }
+          }
+        } catch (_) {
+          // Missing OPFS resume file — clean stale state and create fresh temp file at offset 0
+          effectiveOffset = 0;
+          handle = null;
+        }
+      } else if (effectiveOffset > 0 && !resumeOpfsName) {
+        effectiveOffset = 0;
+      }
+
+      if (!handle) {
+        if (requestedOffset > 0) {
+          clearResumeCheckpoint();
+        }
+        opfsName = `beam_temp_${Date.now()}_${Math.random().toString(36).substring(2)}`;
+        handle = await root.getFileHandle(opfsName, { create: true });
+        opfsName = handle.name || opfsName;
+      } else if (effectiveOffset === 0 && requestedOffset > 0) {
+        clearResumeCheckpoint();
+      }
+
+      const writer = await createOPFSWriter(handle, effectiveOffset);
+      if (writer && typeof writer.effectiveOffset === 'number') {
+        effectiveOffset = writer.effectiveOffset;
+      }
+
+      this.backend = 'opfs';
+      this.opfsFileName = handle.name || opfsName;
+      this.diskFileHandle = handle;
+      this.diskWritableStream = writer;
+      this.initialOffset = effectiveOffset;
+      this.persistedBytes = effectiveOffset;
+      activeOpfsFileName = this.opfsFileName;
+      return true;
+    } catch (err) {
+      if (err && err.message === "Device disk is full") {
+        throw err;
+      }
+      console.error("OPFS init failed:", err);
+      return false;
+    }
+  }
+
+  async _tryInitSW() {
+    if (isPhotoBundle(this.fileMeta)) return false;
+    const nav = getNav();
+    const swSupported = !!(nav && ('serviceWorker' in nav) && nav.serviceWorker);
+    if (!swSupported) return false;
+
+    const port = await getSWPipe(this.fileMeta);
+    if (!port) return false;
+
+    this._resetOffsetState();
+    this.backend = 'sw';
+    this.swPipePort = port;
+    this._attachSWCancelListener(port);
+    return true;
+  }
+
+  _attachSWCancelListener(port) {
+    if (!port) return;
+    const onMessage = (e) => {
+      if (e && e.data && e.data.type === 'CANCEL') {
+        if (this.cancelled) return;
+        this.cancelled = true;
+        this.aborted = true;
+        if (this.cancelHandler) {
+          try { this.cancelHandler(new Error('Download cancelled by user')); } catch (_) {}
+        }
       }
     };
-    req.onerror = (e) => reject(e.target.error);
-  });
+    this._portMessageHandler = onMessage;
+    if (typeof port.addEventListener === 'function') {
+      port.addEventListener('message', onMessage);
+      if (typeof port.start === 'function') {
+        try { port.start(); } catch (_) {}
+      }
+    } else {
+      port.onmessage = onMessage;
+    }
+  }
+
+  _detachSWCancelListener() {
+    if (!this.swPipePort || !this._portMessageHandler) return;
+    try {
+      if (typeof this.swPipePort.removeEventListener === 'function') {
+        this.swPipePort.removeEventListener('message', this._portMessageHandler);
+      } else if (this.swPipePort.onmessage === this._portMessageHandler) {
+        this.swPipePort.onmessage = null;
+      }
+    } catch (_) {}
+    this._portMessageHandler = null;
+  }
+
+  async _tryInitIDB(requestedOffset) {
+    if (typeof indexedDB === 'undefined' || !indexedDB || typeof indexedDB.open !== 'function') {
+      return false;
+    }
+    try {
+      await initIDB();
+      let effectiveOffset = 0;
+      if (requestedOffset > 0) {
+        effectiveOffset = await verifyAndPrepareIDB(requestedOffset);
+      } else {
+        await clearIDB();
+      }
+      receivedChunks = [];
+      this.backend = 'idb';
+      this.initialOffset = effectiveOffset;
+      this.persistedBytes = effectiveOffset;
+      return true;
+    } catch (err) {
+      console.warn("IndexedDB initialization failed, falling back to RAM:", err);
+      idb = null;
+      return false;
+    }
+  }
+
+  _initRAM(requestedOffset) {
+    let effectiveOffset = 0;
+    const totalRamBytes = sumChunkBytes(receivedChunks);
+    if (requestedOffset > 0 && totalRamBytes >= requestedOffset) {
+      receivedChunks = trimRamChunksToOffset(receivedChunks, requestedOffset);
+      effectiveOffset = requestedOffset;
+    } else {
+      receivedChunks = [];
+      clearResumeCheckpoint();
+      effectiveOffset = 0;
+    }
+    this.backend = 'ram';
+    this.initialOffset = effectiveOffset;
+    this.persistedBytes = effectiveOffset;
+    return true;
+  }
+
+  async init() {
+    const resumeRec = readResumeRecord();
+    const matchesCurrentFile = !!(
+      resumeRec &&
+      this.fileMeta &&
+      resumeRec.name === this.fileMeta.name &&
+      resumeRec.size === this.fileMeta.size
+    );
+    const resumeBackend = matchesCurrentFile ? (resumeRec.backend || (resumeRec.opfsFileName ? 'opfs' : null)) : null;
+    const resumeOpfsName = matchesCurrentFile ? (resumeRec.opfsFileName || null) : null;
+    let requestedOffset = initialOffset > 0 ? initialOffset : 0;
+
+    let triedFSA = false;
+    let triedOPFS = false;
+    let triedIDB = false;
+
+    // 1. Attempt to resume the exact backend recorded in beam_resume first so valid persisted bytes are reused
+    if (requestedOffset > 0 && resumeBackend) {
+      if (resumeBackend === 'fsa') {
+        triedFSA = true;
+        const ok = await this._tryInitFSA(requestedOffset, true);
+        if (!ok) {
+          await clearFSAHandleIDB();
+          requestedOffset = 0;
+          clearResumeCheckpoint();
+        }
+      } else if (resumeBackend === 'opfs') {
+        triedOPFS = true;
+        const ok = await this._tryInitOPFS(requestedOffset, resumeOpfsName);
+        if (!ok) {
+          await cleanupOPFSFiles(resumeOpfsName);
+          requestedOffset = 0;
+          clearResumeCheckpoint();
+        }
+      } else if (resumeBackend === 'idb') {
+        triedIDB = true;
+        const ok = await this._tryInitIDB(requestedOffset);
+        if (!ok) {
+          requestedOffset = 0;
+          clearResumeCheckpoint();
+        }
+      } else if (resumeBackend === 'ram') {
+        if (sumChunkBytes(receivedChunks) >= requestedOffset) {
+          this._initRAM(requestedOffset);
+        } else {
+          receivedChunks = [];
+          requestedOffset = 0;
+          clearResumeCheckpoint();
+        }
+      } else {
+        requestedOffset = 0;
+        clearResumeCheckpoint();
+      }
+    }
+
+    // 2. Standard backend cascade if not yet initialized
+    if (!this.backend && !triedFSA) {
+      await this._tryInitFSA(requestedOffset, requestedOffset > 0 && !resumeBackend);
+    }
+    if (!this.backend && !triedOPFS) {
+      await this._tryInitOPFS(requestedOffset, !resumeBackend ? resumeOpfsName : null);
+    }
+    if (!this.backend) {
+      await this._tryInitSW();
+    }
+    if (!this.backend && !triedIDB) {
+      await this._tryInitIDB(!resumeBackend ? requestedOffset : 0);
+    }
+    if (!this.backend) {
+      this._initRAM(!resumeBackend ? requestedOffset : 0);
+    }
+
+    if (this.backend === 'ram') {
+      showStorageWarning("This browser cannot stream to disk here. Large files may fail because they are kept in memory.");
+    }
+
+    activeStorageSink = this;
+    this._syncGlobals();
+    return this;
+  }
+
+  async write(chunk) {
+    if (this.cancelled) {
+      throw new Error('Download cancelled by user');
+    }
+    const bytes = chunk instanceof Uint8Array
+      ? chunk
+      : (chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : new Uint8Array(chunk)));
+
+    if (this.backend === 'fsa' || this.backend === 'opfs') {
+      await this.diskWritableStream.write(bytes);
+    } else if (this.backend === 'sw') {
+      this.swPipePort.postMessage(bytes);
+    } else if (this.backend === 'idb') {
+      await storeChunkIDB(bytes);
+    } else {
+      receivedChunks.push(bytes);
+    }
+
+    this.persistedBytes += bytes.byteLength;
+    receivedBytes = this.persistedBytes;
+    maybeSaveProgress();
+  }
+
+  getModeDescription() {
+    let storage;
+    switch (this.backend) {
+      case 'fsa':  storage = 'Direct Disk'; break;
+      case 'opfs': storage = 'OPFS'; break;
+      case 'sw':   storage = 'SW Pipe'; break;
+      case 'idb':  storage = 'IndexedDB'; break;
+      default:     storage = 'RAM Blob'; break;
+    }
+    if (this.transport === 'webrtc') {
+      return `Direct WebRTC (${storage})`;
+    }
+    return httpModeDesc(storage);
+  }
+
+  abort(reason = 'Transfer aborted') {
+    if (this.backend === 'sw' && this.swPipePort && !this.aborted && !this.completed) {
+      this.aborted = true;
+      this._detachSWCancelListener();
+      try {
+        this.swPipePort.postMessage({ type: 'ABORT', reason: String(reason) });
+      } catch (_) {}
+      try {
+        if (typeof this.swPipePort.close === 'function') {
+          this.swPipePort.close();
+        }
+      } catch (_) {}
+    }
+  }
+
+  async cleanupAbortedInit() {
+    this.abort('Transfer aborted by user');
+    clearResumeCheckpoint();
+    if (this.diskWritableStream) {
+      try { await this.diskWritableStream.close(); } catch (_) {}
+      this.diskWritableStream = null;
+      diskWritableStream = null;
+    }
+    if (this.backend === 'fsa') {
+      await clearFSAHandleIDB();
+    } else if (this.backend === 'opfs') {
+      await cleanupOPFSFiles(this.opfsFileName || (this.diskFileHandle && this.diskFileHandle.name));
+    } else if (this.backend === 'idb') {
+      await clearIDB().catch(() => {});
+    } else if (this.backend === 'ram') {
+      receivedChunks = [];
+    }
+    this.diskFileHandle = null;
+    diskFileHandle = null;
+    if (activeStorageSink === this) {
+      activeStorageSink = null;
+    }
+    this._resetOffsetState();
+  }
+
+  async _computeDigest(hasher, fallbackBlob = null) {
+    if (hasher) return hasher.hexDigest();
+    if (fallbackBlob) {
+      try {
+        return await sha256OfBlob(fallbackBlob);
+      } catch (err) {
+        console.warn('Could not hash the finished file to check it:', err);
+        return null;
+      }
+    }
+    if ((this.backend === 'opfs' || this.backend === 'fsa') && this.diskFileHandle && typeof this.diskFileHandle.getFile === 'function') {
+      try {
+        return await sha256OfBlob(await this.diskFileHandle.getFile());
+      } catch (err) {
+        console.warn('Could not re-read the finished file to check it:', err);
+      }
+    }
+    return null;
+  }
+
+  async complete({ hasher = null, senderDigest = null } = {}) {
+    let integrity = 'unchecked';
+
+    if (this.backend === 'fsa') {
+      if (this.diskWritableStream) {
+        await this.diskWritableStream.close();
+        this.diskWritableStream = null;
+        diskWritableStream = null;
+      }
+      integrity = compareDigests(senderDigest, await this._computeDigest(hasher));
+      this.completed = true;
+      clearResumeCheckpoint();
+      await clearFSAHandleIDB();
+      this.diskFileHandle = null;
+      diskFileHandle = null;
+    } else if (this.backend === 'opfs') {
+      if (this.diskWritableStream) {
+        await this.diskWritableStream.close();
+        this.diskWritableStream = null;
+        diskWritableStream = null;
+      }
+      const targetName = this.opfsFileName || (this.diskFileHandle && this.diskFileHandle.name);
+      const file = await this.diskFileHandle.getFile();
+      integrity = compareDigests(senderDigest, await this._computeDigest(hasher, file));
+      this.completed = true;
+      clearResumeCheckpoint();
+      if (isPhotoBundle(this.fileMeta)) {
+        // The photos are slices of this file: keep it while the page is open.
+        await showPhotoBundle(file);
+        this.diskFileHandle = null;
+        diskFileHandle = null;
+        this.opfsFileName = null;
+        useOPFS = false;
+        activeOpfsFileName = targetName;
+        await cleanupOPFSFiles(null, targetName);
+        scheduleOPFSTempCleanup(targetName, this.fileMeta.size, { onlyWhenLeaving: true });
+      } else {
+        triggerSave(file, this.fileMeta.name);
+        this.diskFileHandle = null;
+        diskFileHandle = null;
+        this.opfsFileName = null;
+        useOPFS = false;
+
+        if (typeof window !== 'undefined' && window.__BEAM_TEST_ENV__) {
+          await cleanupOPFSFiles(targetName);
+        } else {
+          // Keep activeOpfsFileName tracked until scheduled post-save cleanup runs (or pagehide/resetState cleans it)
+          activeOpfsFileName = targetName;
+          // Clean any other orphaned beam_temp* entries immediately without deleting targetName mid-download
+          await cleanupOPFSFiles(null, targetName);
+          scheduleOPFSTempCleanup(targetName, this.fileMeta.size);
+        }
+      }
+    } else if (this.backend === 'sw') {
+      try {
+        integrity = compareDigests(senderDigest, await this._computeDigest(hasher));
+      } catch (err) {
+        this.abort(err.message);
+        throw err;
+      }
+      this.completed = true;
+      clearResumeCheckpoint();
+      this._detachSWCancelListener();
+      if (this.swPipePort) {
+        this.swPipePort.postMessage('EOF');
+        if (typeof this.swPipePort.unref === 'function') {
+          try { this.swPipePort.unref(); } catch (_) {}
+        }
+      }
+    } else if (this.backend === 'idb') {
+      const finalBlob = await getAllChunksIDB(this.fileMeta.mime);
+      await clearIDB();
+      integrity = compareDigests(senderDigest, await this._computeDigest(hasher, finalBlob));
+      this.completed = true;
+      clearResumeCheckpoint();
+      if (isPhotoBundle(this.fileMeta)) {
+        await showPhotoBundle(finalBlob);
+      } else {
+        triggerSave(finalBlob, this.fileMeta.name);
+      }
+    } else {
+      const finalBlob = new Blob(receivedChunks, { type: this.fileMeta.mime });
+      receivedChunks = [];
+      integrity = compareDigests(senderDigest, await this._computeDigest(hasher, finalBlob));
+      this.completed = true;
+      clearResumeCheckpoint();
+      if (isPhotoBundle(this.fileMeta)) {
+        await showPhotoBundle(finalBlob);
+      } else {
+        triggerSave(finalBlob, this.fileMeta.name);
+      }
+    }
+
+    initialOffset = 0;
+    lastSavedOffset = 0;
+    if (activeStorageSink === this) {
+      activeStorageSink = null;
+    }
+    return integrity;
+  }
+
+  async handleError(err) {
+    const reason = (err && err.message) ? err.message : String(err || 'Transfer failed');
+    const isClientRefusal = !!(err && typeof err.httpStatus === 'number' && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 408 && err.httpStatus !== 429);
+    const isDecryptionOrIntegrity = (typeof IntegrityError === 'function' && err instanceof IntegrityError) ||
+      (err && (err.name === 'OperationError' || /decrypt/i.test(reason)));
+    const unrecoverable = isQuotaError(err) || this.cancelled || isClientRefusal || isDecryptionOrIntegrity;
+
+    if (this.backend === 'sw') {
+      if (this.cancelled) {
+        this._detachSWCancelListener();
+        try {
+          if (this.swPipePort && typeof this.swPipePort.close === 'function') {
+            this.swPipePort.close();
+          }
+        } catch (_) {}
+      } else {
+        this.abort(reason);
+      }
+      this._resetOffsetState();
+      if (activeStorageSink === this) activeStorageSink = null;
+      return;
+    }
+
+    if (this.diskWritableStream) {
+      try {
+        await this.diskWritableStream.close();
+      } catch (_) {}
+      this.diskWritableStream = null;
+      diskWritableStream = null;
+    }
+
+    if (unrecoverable) {
+      clearResumeCheckpoint();
+      initialOffset = 0;
+      lastSavedOffset = 0;
+      if (this.backend === 'fsa') {
+        await clearFSAHandleIDB();
+      } else if (this.backend === 'opfs') {
+        await cleanupOPFSFiles(this.opfsFileName || (this.diskFileHandle && this.diskFileHandle.name));
+      } else if (this.backend === 'idb') {
+        await clearIDB().catch(() => {});
+      } else if (this.backend === 'ram') {
+        receivedChunks = [];
+      }
+      this.diskFileHandle = null;
+      diskFileHandle = null;
+      if (activeStorageSink === this) activeStorageSink = null;
+      return;
+    }
+
+    // Recoverable error: verify & checkpoint persisted bytes so Retry / reload resumes cleanly
+    let verifiedOffset = this.persistedBytes;
+    if ((this.backend === 'opfs' || this.backend === 'fsa') && this.diskFileHandle && typeof this.diskFileHandle.getFile === 'function') {
+      try {
+        const f = await this.diskFileHandle.getFile();
+        if (f && typeof f.size === 'number') {
+          verifiedOffset = Math.min(verifiedOffset, f.size);
+        }
+      } catch (_) {}
+    }
+
+    if (verifiedOffset > 0 && this.fileMeta && this.fileMeta.size > 0 && verifiedOffset < this.fileMeta.size) {
+      writeResumeCheckpoint(
+        verifiedOffset,
+        this.backend,
+        this.backend === 'opfs' ? (this.opfsFileName || (this.diskFileHandle && this.diskFileHandle.name)) : null
+      );
+    } else if (verifiedOffset === 0) {
+      clearResumeCheckpoint();
+      if (this.backend === 'opfs') {
+        await cleanupOPFSFiles(this.opfsFileName || (this.diskFileHandle && this.diskFileHandle.name));
+      }
+    }
+
+    if (activeStorageSink === this) {
+      activeStorageSink = null;
+    }
+  }
 }
 
 // ── State machine ─────────────────────────────────────────────────────────────
@@ -2249,50 +3453,63 @@ function setMode(mode, label) {
 
 // ── Service Worker Pipe ───────────────────────────────────────────────────────
 async function getSWPipe(fileMeta) {
+  const nav = getNav();
+  if (!nav) return null;
+
   // Service Worker pipe synthetic iframe downloads do not trigger browser downloads in Firefox
-  const isFirefox = typeof navigator !== 'undefined' && navigator.userAgent && navigator.userAgent.includes('Firefox');
+  const isFirefox = !!(nav.userAgent && nav.userAgent.includes('Firefox'));
   if (isFirefox) return null;
 
-  if (!('serviceWorker' in navigator)) return null;
+  if (!('serviceWorker' in nav) || !nav.serviceWorker) return null;
 
   // WebKit (Safari / Mobile Safari) does not reliably route iframe navigations through SW fetch handlers
-  const isWebKit = typeof navigator !== 'undefined' && (/AppleWebKit/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg|Firefox/i.test(navigator.userAgent));
+  const isWebKit = !!(nav.userAgent && /AppleWebKit/i.test(nav.userAgent) && !/Chrome|Chromium|Edg|Firefox|jsdom/i.test(nav.userAgent));
   if (isWebKit) {
     console.warn("Service Worker iframe pipe not supported in WebKit; bypassing SW pipe.");
     return null;
   }
 
   try {
-    const swReady = navigator.serviceWorker.ready;
-    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('SW ready timeout')), 10000));
+    const swReady = nav.serviceWorker.ready;
+    const timeout = new Promise((_, reject) => {
+      const t = setTimeout(() => reject(new Error('SW ready timeout')), 10000);
+      if (t && typeof t.unref === 'function') t.unref();
+    });
     const reg = await Promise.race([swReady, timeout]);
     if (!reg || !reg.active) return null;
 
-    if (!navigator.serviceWorker.controller) {
+    if (!nav.serviceWorker.controller) {
       await new Promise((resolve) => {
-        if (navigator.serviceWorker.controller) {
+        if (nav.serviceWorker.controller) {
           resolve();
           return;
         }
         let timer;
         const onControllerChange = () => {
           clearTimeout(timer);
-          navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+          nav.serviceWorker.removeEventListener('controllerchange', onControllerChange);
           resolve();
         };
-        navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+        nav.serviceWorker.addEventListener('controllerchange', onControllerChange);
         timer = setTimeout(() => {
-          navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+          nav.serviceWorker.removeEventListener('controllerchange', onControllerChange);
           resolve();
         }, 1500);
+        if (timer && typeof timer.unref === 'function') timer.unref();
       });
     }
 
-    const sw = navigator.serviceWorker.controller;
+    const sw = nav.serviceWorker.controller;
     if (!sw) {
       console.warn("Page is not controlled by a Service Worker, falling back to storage/RAM");
       return null;
     }
+
+    // Stateless SW pipe always streams full 0..size to match Content-Length
+    initialOffset = 0;
+    receivedBytes = 0;
+    lastSavedOffset = 0;
+    clearResumeCheckpoint();
 
     const swUrl = `/sw-download-pipe/${Math.random().toString(36).substring(2)}`;
     const channel = new MessageChannel();
@@ -2303,6 +3520,7 @@ async function getSWPipe(fileMeta) {
         cleanup();
         reject(new Error('SW confirmation timeout'));
       }, 10000);
+      if (readyTimeout && typeof readyTimeout.unref === 'function') readyTimeout.unref();
 
       function onMessage(e) {
         if (e.data && (e.data.type === 'READY' || e.data.type === 'PORT_READY' || e.data.type === 'INIT_PORT_ACK')) {
@@ -2335,9 +3553,10 @@ async function getSWPipe(fileMeta) {
     document.body.appendChild(iframe);
     iframe.src = apiPath(swUrl, '');
 
-    setTimeout(() => {
+    const iframeTimer = setTimeout(() => {
       try { iframe.remove(); } catch (_) {}
     }, 10000);
+    if (iframeTimer && typeof iframeTimer.unref === 'function') iframeTimer.unref();
 
     return port;
   } catch (err) {
@@ -2348,16 +3567,22 @@ async function getSWPipe(fileMeta) {
 
 const RAM_WARNING_THRESHOLD = 500 * 1024 * 1024; // 500 MB
 
-function checkRamWarning(size) {
+function checkRamWarning(size, sinkType) {
   return new Promise((resolve) => {
-    const useDiskStream = typeof window.showSaveFilePicker === 'function';
-    const opfsSupported = !!(navigator.storage && navigator.storage.getDirectory);
-    const swSupported = 'serviceWorker' in navigator;
-    // We shouldn't warn if disk stream, OPFS stream, service worker stream, or IndexedDB are used.
-    // Wait, IndexedDB buffering is always used as a fallback now. So maybe we don't need warning?
-    // Actually, IndexedDB is used, but we'll stick to the original logic or improve it:
-    // If we have swSupported or opfsSupported, we don't need to warn.
-    if (useDiskStream || opfsSupported || swSupported || size <= RAM_WARNING_THRESHOLD || size === -1) {
+    if (!size || size <= RAM_WARNING_THRESHOLD || size === -1) {
+      resolve(true);
+      return;
+    }
+
+    let effectiveSink = sinkType;
+    if (effectiveSink && typeof effectiveSink === 'object') {
+      effectiveSink = effectiveSink.backend || effectiveSink.type;
+    }
+    if (effectiveSink === undefined && activeStorageSink) {
+      effectiveSink = activeStorageSink.backend;
+    }
+
+    if (effectiveSink && effectiveSink !== 'ram') {
       resolve(true);
       return;
     }
@@ -2372,6 +3597,11 @@ function checkRamWarning(size) {
     
     const abortBtn = document.getElementById('btn-ram-abort');
     const proceedBtn = document.getElementById('btn-ram-proceed');
+    if (!abortBtn || !proceedBtn) {
+      modal.classList.add('hidden');
+      resolve(true);
+      return;
+    }
     
     const cleanup = () => {
       modal.classList.add('hidden');
@@ -2516,7 +3746,7 @@ function safeFetch(...args) {
 // ── Bootstrap ─────────────────────────────────────────────────────────────────
 function init() {
   const swNav = (typeof window !== 'undefined' && window.navigator) ? window.navigator : (typeof navigator !== 'undefined' ? navigator : null);
-  if (swNav && 'serviceWorker' in swNav) {
+  if (swNav && 'serviceWorker' in swNav && swNav.serviceWorker && typeof swNav.serviceWorker.register === 'function') {
     swNav.serviceWorker.register('/sw.js', { scope: '/' }).catch(err => {
       console.warn('Service Worker registration failed:', err);
     });
@@ -2533,9 +3763,11 @@ function init() {
       swNav.serviceWorker.addEventListener('controllerchange', markSwReady, { once: true });
     }
 
-    swNav.serviceWorker.ready.then(() => {
-      markSwReady();
-    }).catch(() => {});
+    if (swNav.serviceWorker.ready && typeof swNav.serviceWorker.ready.then === 'function') {
+      swNav.serviceWorker.ready.then(() => {
+        markSwReady();
+      }).catch(() => {});
+    }
   }
 
   setState('loading');
@@ -2669,21 +3901,35 @@ function init() {
 }
 
 function resetState() {
+  if (activeStorageSink) {
+    activeStorageSink.abort('Transfer reset');
+    if (activeStorageSink.diskWritableStream) {
+      try { activeStorageSink.diskWritableStream.close().catch(() => {}); } catch (_) {}
+    }
+    activeStorageSink = null;
+  }
+  const prevOpfsName = (useOPFS && diskFileHandle && diskFileHandle.name) ? diskFileHandle.name : activeOpfsFileName;
+
   currentFile = null;
-  receivedChunks = [];
+  if (!hasValidResumeForBackend('ram')) {
+    receivedChunks = [];
+  }
   receivedBytes = 0;
   diskWritableStream = null;
   diskFileHandle = null;
   webrtcDataChannel = null;
   currentShareURL = "";
+
+  cleanupOPFSFiles(prevOpfsName).catch(() => {});
+
+  if (idb && !hasValidResumeForBackend('idb')) {
+    clearIDB().catch(console.error);
+  }
+  if (!hasValidResumeForBackend('fsa')) {
+    clearFSAHandleIDB().catch(() => {});
+  }
   useIndexedDB = false;
   useOPFS = false;
-  if (activeOPFSFileName) {
-    removeOPFSTempFile(activeOPFSFileName);
-    activeOPFSFileName = "";
-  }
-  removeOPFSTempFile('beam_temp');
-  if (idb) clearIDB().catch(console.error);
   idb = null;
   document.getElementById('done-share-container')?.classList.add('hidden');
   
@@ -3014,11 +4260,16 @@ function scheduleOPFSTempCleanup(fileName, size, { onlyWhenLeaving = false } = {
   const remove = () => {
     if (done) return;
     done = true;
-    removeOPFSTempFile(fileName);
-    if (activeOPFSFileName === fileName) activeOPFSFileName = "";
+    cleanupOPFSFiles(fileName).catch(() => {});
+    if (activeOpfsFileName === fileName) activeOpfsFileName = null;
     if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('pagehide', remove);
   };
-  if (!onlyWhenLeaving) setTimeout(remove, opfsCleanupDelay(size));
+  if (!onlyWhenLeaving) {
+    const timer = setTimeout(remove, opfsCleanupDelay(size));
+    if (timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+  }
   if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('pagehide', remove);
 }
 
@@ -3031,10 +4282,10 @@ async function sweepStaleOPFSTempFiles(now = Date.now()) {
   if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return [];
   const removed = [];
   try {
-    const keep = getSavedResumeRecord()?.opfsFileName || "";
+    const keep = readResumeRecord()?.opfsFileName || "";
     const root = await navigator.storage.getDirectory();
     for await (const [name, handle] of root.entries()) {
-      if (!name.startsWith('beam_temp') || name === keep || name === activeOPFSFileName) continue;
+      if (!name.startsWith('beam_temp') || name === keep || name === activeOpfsFileName) continue;
       try {
         const file = await handle.getFile();
         if (now - file.lastModified < OPFS_STALE_AGE_MS) continue;
@@ -3047,7 +4298,7 @@ async function sweepStaleOPFSTempFiles(now = Date.now()) {
 }
 
 function startNativeLANDownload() {
-  clearSavedResumeState();
+  clearResumeCheckpoint();
   startTime = Date.now();
   const viaRelay = isRelayPage() && !isDirectLocalBackendActive();
   const label = viaRelay ? 'Via relay, not encrypted (browser download)' : 'LAN HTTP (browser download)';
@@ -3121,42 +4372,6 @@ function shouldDecryptTransport(transport) {
   if (mode === 'webrtc') return transport === 'webrtc';
   if (mode === 'relay') return transport === 'http' && !isDirectLocalBackendActive();
   return false;
-}
-
-async function openOPFSTarget(fileSize) {
-  const root = await navigator.storage.getDirectory();
-  if (initialOffset > 0 && resumeOPFSFileName) {
-    try {
-      const existingHandle = await root.getFileHandle(resumeOPFSFileName, { create: false });
-      const existingFile = await existingHandle.getFile();
-      if (existingFile.size >= initialOffset) {
-        activeOPFSFileName = resumeOPFSFileName;
-        diskFileHandle = existingHandle;
-        diskWritableStream = await createOPFSWriter(diskFileHandle, initialOffset);
-        useOPFS = true;
-        useIndexedDB = false;
-        return;
-      }
-    } catch (_) {
-      // Missing partial OPFS file: fall back to a clean download from offset 0.
-    }
-  }
-
-  if (initialOffset > 0) {
-    clearSavedResumeState();
-    receivedBytes = 0;
-  }
-
-  const estimate = await navigator.storage.estimate();
-  if (estimate && estimate.quota && fileSize > (estimate.quota - estimate.usage)) {
-    throw new Error("Device disk is full");
-  }
-
-  activeOPFSFileName = `beam_temp_${Date.now()}_${Math.random().toString(36).substring(2)}`;
-  diskFileHandle = await root.getFileHandle(activeOPFSFileName, { create: true });
-  diskWritableStream = await createOPFSWriter(diskFileHandle, 0);
-  useOPFS = true;
-  useIndexedDB = false;
 }
 
 // ── Photo bundles ────────────────────────────────────────────────────────────
@@ -3287,10 +4502,11 @@ function downloadBlob(blob, name) {
   const a = Object.assign(document.createElement('a'), { href: url, download: name, rel: 'noopener' });
   document.body.appendChild(a);
   a.click();
-  setTimeout(() => {
+  const revokeTimer = setTimeout(() => {
     URL.revokeObjectURL(url);
     if (a.parentNode) a.parentNode.removeChild(a);
   }, 60000);
+  if (revokeTimer && typeof revokeTimer.unref === 'function') revokeTimer.unref();
 }
 
 function canSharePhotoFiles(files) {
@@ -3466,71 +4682,6 @@ async function fetchSenderDigest() {
     return null;
   }
 }
-
-// The received file's digest: the running hash when the download started at
-// byte 0, or a re-read of the finished OPFS file after a resume.
-async function receivedFileDigest(hasher) {
-  if (hasher) return hasher.hexDigest();
-  if (useOPFS && diskFileHandle && typeof diskFileHandle.getFile === 'function') {
-    try {
-      return await sha256OfBlob(await diskFileHandle.getFile());
-    } catch (err) {
-      console.warn('Could not re-read the finished file to check it:', err);
-    }
-  }
-  return null;
-}
-
-// Closes the download target, checks the file against the sender's SHA-256
-// and only then hands it to the user. A file streamed through the Service
-// Worker is already on its way to the Downloads folder: on a mismatch that
-// download is aborted instead of completed.
-async function finishReceivedFile({ swPipePort, hasher, senderDigest }) {
-  if (diskWritableStream) {
-    await diskWritableStream.close();
-    const integrity = compareDigests(senderDigest, await receivedFileDigest(hasher));
-    if (useOPFS) {
-      const file = await diskFileHandle.getFile();
-      if (isPhotoBundle(currentFile)) {
-        // The photos are slices of this file: keep it while the page is open.
-        await showPhotoBundle(file);
-        scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size, { onlyWhenLeaving: true });
-      } else {
-        triggerSave(file, currentFile.name);
-        scheduleOPFSTempCleanup(activeOPFSFileName, currentFile.size);
-      }
-    }
-    return integrity;
-  }
-  if (swPipePort) {
-    let integrity;
-    try {
-      integrity = compareDigests(senderDigest, await receivedFileDigest(hasher));
-    } catch (err) {
-      swPipePort.postMessage({ type: 'ABORT', reason: err.message });
-      activeSWPipePort = null;
-      throw err;
-    }
-    swPipePort.postMessage('EOF');
-    activeSWPipePort = null;
-    return integrity;
-  }
-  let finalBlob;
-  if (useIndexedDB) {
-    finalBlob = await getAllChunksIDB(currentFile.mime);
-    await clearIDB();
-  } else {
-    finalBlob = new Blob(receivedChunks, { type: currentFile.mime });
-  }
-  const integrity = compareDigests(senderDigest, await receivedFileDigest(hasher));
-  if (isPhotoBundle(currentFile)) {
-    await showPhotoBundle(finalBlob);
-  } else {
-    triggerSave(finalBlob, currentFile.name);
-  }
-  return integrity;
-}
-
 async function startHTTPDownload() {
   if (!currentFile) return;
 
@@ -3538,12 +4689,6 @@ async function startHTTPDownload() {
     startNativeLANDownload();
     return;
   }
-
-  const proceed = await checkRamWarning(currentFile.size);
-  if (!proceed) {
-    return;
-  }
-
   let decryptionKey = null;
   try {
     const hash = (typeof window !== 'undefined' && window.location) ? window.location.hash : '';
@@ -3556,74 +4701,42 @@ async function startHTTPDownload() {
     return;
   }
 
-  startTime     = Date.now();
-  receivedBytes = 0;
-  totalBytes    = currentFile.size;
+  startTime  = Date.now();
+  totalBytes = currentFile.size;
 
-  // Try to use FileSystem API for streaming to disk if supported
-  const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver) && !isPhotoBundle(currentFile);
-  const opfsSupported = !!(navigator.storage && navigator.storage.getDirectory);
-  const swSupported = 'serviceWorker' in navigator && !isPhotoBundle(currentFile);
-  useIndexedDB = !useDiskStream && !opfsSupported && !swSupported;
-
-  if (!useDiskStream && !opfsSupported && !swSupported) {
-    console.warn("Advanced streaming not supported. Large files may cause Out of Memory errors.");
-    showStorageWarning("This browser cannot stream to disk here. Large files may fail because they are kept in memory.");
-  }
-
-  let swPipePort = null;
-  if (useDiskStream) {
-    try {
-      diskFileHandle = await window.showSaveFilePicker({
-        suggestedName: currentFile.name,
-      });
-      diskWritableStream = await diskFileHandle.createWritable({ keepExistingData: initialOffset > 0 });
-      if (initialOffset > 0 && typeof diskWritableStream.seek === 'function') {
-        await diskWritableStream.seek(initialOffset);
-      }
-      useIndexedDB = false;
-    } catch (pickerErr) {
-      console.warn("Direct-to-disk picker cancelled/failed, falling back to SW, OPFS, or IndexedDB:", pickerErr);
-      diskWritableStream = null;
+  const sink = new TransferStorageSink(currentFile, 'http');
+  try {
+    await sink.init();
+  } catch (initErr) {
+    if (initErr && initErr.message === "Device disk is full") {
+      showError("Not enough disk space for transfer.");
+      return;
     }
+    showError(`Download failed: ${initErr.message}`);
+    return;
   }
 
-  if (!diskWritableStream && opfsSupported) {
-    try {
-      await openOPFSTarget(currentFile.size);
-    } catch (err) {
-      console.error("OPFS init failed:", err);
-      if (err.message === "Device disk is full") {
-         showError("Not enough disk space for transfer.");
-         return;
-      }
-      diskWritableStream = null;
-      useOPFS = false;
-    }
-  }
-
-  if (!diskWritableStream && !useOPFS && initialOffset > 0) {
-    // SW pipe / memory fallback cannot append to an earlier partial file on disk.
-    clearSavedResumeState();
-    receivedBytes = 0;
-  }
-
-  if (!diskWritableStream && swSupported) {
-    swPipePort = await getSWPipe(currentFile);
-    activeSWPipePort = swPipePort;
-  }
-
-  if (!diskWritableStream && !swPipePort && !useOPFS) {
-    useIndexedDB = true;
-    if (initialOffset === 0) {
-      await clearIDB();
-    }
-    receivedChunks = [];
+  const proceed = await checkRamWarning(currentFile.size, sink.backend);
+  if (!proceed) {
+    await sink.cleanupAbortedInit();
+    return;
   }
 
   setState('downloading');
-  updateProgress(initialOffset / totalBytes || 0);
-  if (totalBytes > 0) updateDLStats(initialOffset, totalBytes);
+  updateProgress(sink.initialOffset / totalBytes || 0);
+  if (totalBytes > 0) updateDLStats(sink.initialOffset, totalBytes);
+
+  let activeController = null;
+  let activeReader = null;
+  sink.setCancelHandler(() => {
+    if (activeController) {
+      try { activeController.abort(new Error('Download cancelled by user')); } catch (_) {}
+    }
+    if (activeReader && typeof activeReader.cancel === 'function') {
+      try { activeReader.cancel('Download cancelled by user').catch(() => {}); } catch (_) {}
+    }
+    wakeRetryWaiters();
+  });
 
   try {
     const baseHeaders = {};
@@ -3631,27 +4744,18 @@ async function startHTTPDownload() {
     if (token) {
       baseHeaders['Authorization'] = 'Bearer ' + token;
     }
-    let received = initialOffset;
+
     // Hash what is written, in order, so the file can be checked at the end.
-    const hasher = initialOffset === 0 ? new Sha256() : null;
-    const photoProgress = isPhotoBundle(currentFile) && initialOffset === 0
+    const hasher = sink.initialOffset === 0 ? new Sha256() : null;
+    const photoProgress = isPhotoBundle(currentFile) && sink.initialOffset === 0
       ? createPhotoProgress((i, n) => setDownloadNotice(`Photo ${i + 1} of ${n}`))
       : null;
     const boundFrames = !!decryptionKey && currentFile && currentFile.frames === FRAME_FORMAT_BOUND;
     let senderDigest = null;
     const writePlain = async (value) => {
       if (hasher) hasher.update(value);
-      if (photoProgress) photoProgress.feed(value, received + value.length);
-      if (diskWritableStream) {
-        await diskWritableStream.write(value);
-      } else if (swPipePort) {
-        swPipePort.postMessage(value);
-      } else if (useIndexedDB) {
-        await storeChunkIDB(value);
-      } else {
-        receivedChunks.push(value);
-      }
-      received += value.length;
+      if (photoProgress) photoProgress.feed(value, sink.persistedBytes + value.length);
+      await sink.write(value);
     };
 
     // A dropped connection (a locked phone, a network switch, a stalled
@@ -3659,23 +4763,25 @@ async function startHTTPDownload() {
     // download is reported as failed.
     for (let attempt = 0; ; attempt++) {
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      activeController = controller;
       let stallTimer = null;
       try {
         const headers = { ...baseHeaders };
-        if (received > 0) {
-          headers['Range'] = `bytes=${received}-`;
+        if (sink.persistedBytes > 0) {
+          headers['Range'] = `bytes=${sink.persistedBytes}-`;
         }
-        const res = await authFetch(apiPath('/api/download'), controller ? { headers, signal: controller.signal } : { headers });
+        const fetchOpts = controller ? { headers, signal: controller.signal } : { headers };
+        const res = await authFetch(apiPath('/api/download'), fetchOpts);
         if (!res.ok) throw downloadHTTPError(res.status);
-        if (received > 0 && !responseContinuesAt(res, received)) {
+        if (sink.persistedBytes > 0 && !responseContinuesAt(res, sink.persistedBytes)) {
           throw new Error('The sender cannot continue this download from where it stopped.');
         }
         if (attempt > 0) setDownloadNotice('');
 
-        const reader = res.body.getReader();
+        activeReader = res.body.getReader();
         // Each response starts a fresh run of encrypted frames.
         const frameParser = decryptionKey
-          ? new AESGCMFrameParser({ key: decryptionKey, onChunk: writePlain, bound: boundFrames, offset: received })
+          ? new AESGCMFrameParser({ key: decryptionKey, onChunk: writePlain, bound: boundFrames, offset: sink.persistedBytes })
           : null;
         let lastDataAt = Date.now();
         if (controller) {
@@ -3683,10 +4789,14 @@ async function startHTTPDownload() {
             const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
             if (visible && Date.now() - lastDataAt > DOWNLOAD_STALL_MS) controller.abort();
           }, 1000);
+          if (stallTimer && typeof stallTimer.unref === 'function') stallTimer.unref();
         }
 
         while (true) {
-          const { done, value } = await reader.read();
+          const { done, value } = await activeReader.read();
+          if (sink.cancelled) {
+            throw new Error('Download cancelled by user');
+          }
 
           if (value && value.length > 0) {
             lastDataAt = Date.now();
@@ -3696,22 +4806,24 @@ async function startHTTPDownload() {
               await writePlain(value);
             }
 
-            receivedBytes = received;
-            maybeSaveProgress();
             if (totalBytes > 0) {
-              updateProgress(received / totalBytes);
-              updateDLStats(received, totalBytes);
-              updateSpeed(received);
+              updateProgress(receivedBytes / totalBytes);
+              updateDLStats(receivedBytes, totalBytes);
+              updateSpeed(receivedBytes);
             }
           }
 
           if (done) break;
         }
 
+        if (sink.cancelled) {
+          throw new Error('Download cancelled by user');
+        }
+
         // A cut connection can also end inside an encrypted frame: the next
         // request continues from the last whole frame written.
-        if (totalBytes > 0 && received < totalBytes) {
-          throw new DownloadInterruptedError(`Connection closed prematurely. Received ${formatBytes(received)} of ${formatBytes(totalBytes)}.`);
+        if (totalBytes > 0 && receivedBytes < totalBytes) {
+          throw new DownloadInterruptedError(`Connection closed prematurely. Received ${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}.`);
         }
         if (frameParser) {
           await frameParser.finish();
@@ -3719,30 +4831,44 @@ async function startHTTPDownload() {
         }
         break;
       } catch (err) {
-        receivedBytes = received;
+        if (sink.cancelled) {
+          throw new Error('Download cancelled by user');
+        }
         if (!isResumableDownloadError(err) || attempt + 1 >= DOWNLOAD_MAX_ATTEMPTS) {
           if (isResumableDownloadError(err)) err.keepPartial = true;
           throw err;
         }
         setDownloadNotice(`Connection lost. Reconnecting… (attempt ${attempt + 2} of ${DOWNLOAD_MAX_ATTEMPTS})`);
         await waitBeforeRetry(Math.min(16000, 1000 * 2 ** attempt));
+        if (sink.cancelled) {
+          throw new Error('Download cancelled by user');
+        }
       } finally {
         if (stallTimer) clearInterval(stallTimer);
+        activeController = null;
+        activeReader = null;
       }
     }
 
-    if (!decryptionKey) senderDigest = await fetchSenderDigest();
-    const integrity = await finishReceivedFile({ swPipePort, hasher, senderDigest });
+    if (sink.cancelled) {
+      throw new Error('Download cancelled by user');
+    }
 
-    let modeDesc = httpModeDesc(diskWritableStream ? (useOPFS ? 'OPFS' : 'Direct Disk') : (swPipePort ? 'SW Pipe' : (useIndexedDB ? 'IndexedDB' : 'RAM Blob')));
+    if (!decryptionKey) senderDigest = await fetchSenderDigest();
+    const modeDesc = sink.getModeDescription();
+    const integrity = await sink.complete({ hasher, senderDigest });
     showDone(currentFile.name, currentFile.size, modeDesc, integrity);
 
   } catch (err) {
     console.error("HTTP Download failed error:", err);
-    if (err.name === 'QuotaExceededError' || err.message.includes('Quota') || (err.message && err.message.includes('disk is full'))) {
+    await sink.handleError(err);
+    const keepPartial = hasValidResumeCheckpoint();
+    if (isQuotaError(err)) {
       showError("Transfer failed: Device disk is full.");
-    } else if (err.keepPartial) {
+    } else if (err.keepPartial && keepPartial) {
       showError(`Download stopped: ${err.message} Tap Retry to continue from ${formatBytes(receivedBytes)}.`, { keepPartial: true });
+    } else if (keepPartial) {
+      showError(`Download failed: ${err.message}`, { keepPartial: true });
     } else {
       showError(`Download failed: ${err.message}`);
     }
@@ -3872,26 +4998,32 @@ function captureIncomingDataChannel(peerConnection) {
 // releaseStorageForFailover frees the download target so the HTTP path can
 // open it again. An OPFS partial file is kept (HTTP resumes from it); every
 // other target cannot be appended to, so it is discarded and HTTP starts over.
-async function releaseStorageForFailover() {
+async function releaseStorageForFailover(sink = activeStorageSink) {
+  if (sink && typeof sink.handleError === 'function') {
+    await sink.handleError(new WebRTCFailoverError('switching transport'));
+    if (sink.backend !== 'ram') {
+      receivedChunks = [];
+    }
+    diskWritableStream = null;
+    diskFileHandle = null;
+    useIndexedDB = false;
+    useOPFS = false;
+    return;
+  }
   if (useOPFS && receivedBytes > 0) {
     saveProgressNow();
     if (diskWritableStream && typeof diskWritableStream.close === 'function') {
       try { await diskWritableStream.close(); } catch (_) {}
     }
   } else {
-    clearSavedResumeState();
-    if (activeSWPipePort) {
-      try { activeSWPipePort.postMessage({ type: 'ABORT', reason: 'switching transport' }); } catch (_) {}
-      try { activeSWPipePort.close(); } catch (_) {}
-    }
+    clearResumeCheckpoint();
     if (diskWritableStream && typeof diskWritableStream.abort === 'function') {
       try { await diskWritableStream.abort(); } catch (_) {}
     }
     if (useIndexedDB) { try { await clearIDB(); } catch (_) {} }
-    if (useOPFS) removeOPFSTempFile(activeOPFSFileName || 'beam_temp');
-    activeOPFSFileName = "";
+    if (useOPFS) await cleanupOPFSFiles(activeOpfsFileName || (diskFileHandle && diskFileHandle.name));
+    activeOpfsFileName = null;
   }
-  activeSWPipePort = null;
   diskWritableStream = null;
   diskFileHandle = null;
   useIndexedDB = false;
@@ -4045,18 +5177,6 @@ async function startWebRTC() {
   currentFile = await metaPromise;
   totalBytes  = currentFile.size;
 
-  if (currentFile.size !== -1) {
-    checkResumeState();
-  }
-
-  const proceed = await checkRamWarning(currentFile.size);
-  if (!proceed) {
-    if (webrtcDataChannel) webrtcDataChannel.close();
-    pc.close();
-    showError('Transfer aborted by user. File too large for memory.');
-    return;
-  }
-
   if (currentFile.size === -1) {
     // ── Live log stream over WebRTC data channel ─────────────────────────────
     setState('livepipe');
@@ -4066,7 +5186,9 @@ async function startWebRTC() {
     const useDiskStream = typeof window.showSaveFilePicker === 'function';
     useIndexedDB = !useDiskStream;
     if (useIndexedDB) {
-      clearIDB();
+      try {
+        await clearIDB();
+      } catch (_) {}
     }
 
     dc.onmessage = (e) => {
@@ -4084,78 +5206,46 @@ async function startWebRTC() {
         } else {
           appendTerminalText(e.data);
           if (useIndexedDB) {
-            storeChunkIDB(e.data);
+            storeChunkIDB(e.data).catch(() => {});
           }
         }
       }
     };
   } else {
     // ── Direct-to-Disk File transfer over WebRTC data channel ──────────────────
-    const useDiskStream = typeof window.showSaveFilePicker === 'function' && !(typeof navigator !== 'undefined' && navigator.webdriver) && !isPhotoBundle(currentFile);
-    const opfsSupported = !!(navigator.storage && navigator.storage.getDirectory);
-    const swSupported = 'serviceWorker' in navigator && !isPhotoBundle(currentFile);
-    useIndexedDB = !useDiskStream && !opfsSupported && !swSupported;
+    checkResumeState();
 
-    if (!useDiskStream && !opfsSupported && !swSupported) {
-      console.warn("Advanced streaming not supported. Large files may cause Out of Memory errors.");
-      showStorageWarning("This browser cannot stream to disk here. Large files may fail because they are kept in memory.");
-    }
-
-    let swPipePort = null;
-    if (useDiskStream) {
-      try {
-        diskFileHandle = await window.showSaveFilePicker({
-          suggestedName: currentFile.name,
-        });
-        diskWritableStream = await diskFileHandle.createWritable({ keepExistingData: true });
-        if (initialOffset > 0) {
-          await diskWritableStream.seek(initialOffset);
-        }
-        useIndexedDB = false;
-      } catch (pickerErr) {
-        console.warn("WebRTC Direct-to-disk picker cancelled, falling back to SW, OPFS, or IndexedDB:", pickerErr);
-        diskWritableStream = null;
+    const sink = new TransferStorageSink(currentFile, 'webrtc');
+    try {
+      await sink.init();
+    } catch (initErr) {
+      if (initErr && initErr.message === "Device disk is full") {
+        showError("Not enough disk space for transfer.");
+        try { if (webrtcDataChannel) webrtcDataChannel.close(); } catch (_) {}
+        try { pc.close(); } catch (_) {}
+        return;
       }
+      showError(`Transfer failed: ${initErr.message}`);
+      try { if (webrtcDataChannel) webrtcDataChannel.close(); } catch (_) {}
+      try { pc.close(); } catch (_) {}
+      return;
     }
 
-    if (!diskWritableStream && opfsSupported) {
-      try {
-        await openOPFSTarget(currentFile.size);
-      } catch (err) {
-        console.error("OPFS init failed:", err);
-        if (err.message === "Device disk is full") {
-           showError("Not enough disk space for transfer.");
-           pc.close();
-           return;
-        }
-        diskWritableStream = null;
-        useOPFS = false;
+    const proceed = await checkRamWarning(currentFile.size, sink.backend);
+    if (!proceed) {
+      await sink.cleanupAbortedInit();
+      if (webrtcDataChannel) {
+        try { webrtcDataChannel.close(); } catch (_) {}
       }
-    }
-
-    if (!diskWritableStream && !useOPFS && initialOffset > 0) {
-      clearSavedResumeState();
-      receivedBytes = 0;
-    }
-
-    if (!diskWritableStream && swSupported) {
-      swPipePort = await getSWPipe(currentFile);
-      activeSWPipePort = swPipePort;
-    }
-
-    if (!diskWritableStream && !swPipePort && !useOPFS) {
-      useIndexedDB = true;
-      if (initialOffset === 0) {
-        await clearIDB();
-      }
-      receivedChunks = [];
+      try { pc.close(); } catch (_) {}
+      showError('Transfer aborted by user. File too large for memory.');
+      return;
     }
 
     setState('downloading');
-    startTime     = Date.now();
-    updateProgress(initialOffset / totalBytes || 0);
-    if (totalBytes > 0) updateDLStats(initialOffset, totalBytes);
-
+    startTime = Date.now();
+    updateProgress(sink.initialOffset / totalBytes || 0);
+    if (totalBytes > 0) updateDLStats(sink.initialOffset, totalBytes);
 
     const webrtcHasher = initialOffset === 0 ? new Sha256() : null;
     let webrtcIntegrity;
@@ -4178,11 +5268,39 @@ async function startWebRTC() {
         if (visible && Date.now() - lastDataAt > WEBRTC_STALL_MS) failOver('direct channel stalled');
       }, 1000);
       let offsetSent = false;
+      let msgChain = Promise.resolve();
+      let eofReceived = false;
+
+      const failTransfer = (rawErr) => {
+        if (transferFailed) return;
+        transferFailed = true;
+        const err = rawErr instanceof Error ? rawErr : new Error(String(rawErr || 'Transfer failed'));
+        sink.handleError(err)
+          .catch(() => {})
+          .finally(() => {
+            const keepPartial = hasValidResumeCheckpoint();
+            if (isQuotaError(err)) {
+              showError("Transfer failed: Device disk is full.");
+            } else {
+              showError(`Transfer failed: ${err.message}`, { keepPartial });
+            }
+            try { dc.close(); } catch (_) {}
+            if (pc) {
+              try { pc.close(); } catch (_) {}
+            }
+            reject(err);
+          });
+      };
+
+      sink.setCancelHandler((cancelErr) => {
+        failTransfer(cancelErr || new Error('Download cancelled by user'));
+      });
+
       const sendOffset = () => {
         if (offsetSent) return;
         offsetSent = true;
         try {
-          dc.send(`OFFSET:${initialOffset}`);
+          dc.send(`OFFSET:${sink.initialOffset}`);
         } catch (err) {
           console.error('Error sending OFFSET:', err);
         }
@@ -4191,43 +5309,24 @@ async function startWebRTC() {
       if (dc.readyState === 'open') {
         sendOffset();
       } else {
-        dc.addEventListener('open', sendOffset, { once: true });
+        if (typeof dc.addEventListener === 'function') {
+          dc.addEventListener('open', sendOffset, { once: true });
+        }
         if (dc.readyState === 'open') {
           sendOffset();
         }
       }
-
-      let msgChain = Promise.resolve();
 
       const chunkQueue = new SequentialChunkQueue({
         highWatermark: 16 * 1024 * 1024,
         lowWatermark: 4 * 1024 * 1024,
         dataChannel: dc,
         onError: (err) => {
-          transferFailed = true;
-          if (err.name === 'QuotaExceededError' || err.code === 22 || (err.message && (err.message.includes('Quota') || err.message.includes('disk is full')))) {
-            showError("Transfer failed: Device disk is full.");
-          } else {
-            showError(`Transfer failed: ${err.message}`);
-          }
-          try { dc.close(); } catch (e) {}
-          if (pc) try { pc.close(); } catch (e) {}
-          reject(err);
+          failTransfer(err);
         },
         writeHandler: async (chunk) => {
           if (webrtcHasher) webrtcHasher.update(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
-          if (diskWritableStream) {
-            await diskWritableStream.write(chunk);
-          } else if (swPipePort) {
-            swPipePort.postMessage(chunk);
-          } else if (useIndexedDB) {
-            await storeChunkIDB(chunk);
-          } else {
-            receivedChunks.push(chunk);
-          }
-
-          receivedBytes += chunk.byteLength || chunk.length || 0;
-          maybeSaveProgress();
+          await sink.write(chunk);
           if (totalBytes > 0) {
             updateProgress(receivedBytes / totalBytes);
             updateDLStats(receivedBytes, totalBytes);
@@ -4244,6 +5343,9 @@ async function startWebRTC() {
 
       dc.onmessage = (e) => {
         lastDataAt = Date.now();
+        if (typeof e.data === 'string' && e.data === 'EOF') {
+          eofReceived = true;
+        }
         msgChain = msgChain.then(async () => {
           if (transferFailed) {
             return;
@@ -4263,7 +5365,10 @@ async function startWebRTC() {
                 // Handled in chunkQueue onError callback
                 return;
               }
-              webrtcIntegrity = await finishReceivedFile({ swPipePort, hasher: webrtcHasher, senderDigest });
+              if (totalBytes > 0 && receivedBytes < totalBytes) {
+                throw new Error(`Connection closed prematurely. Received ${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}.`);
+              }
+              webrtcIntegrity = await sink.complete({ hasher: webrtcHasher, senderDigest });
               resolve();
             }
             return;
@@ -4277,18 +5382,15 @@ async function startWebRTC() {
             chunkQueue.enqueue(value);
           }
         }).catch((err) => {
-          if (transferFailed) return;
-          transferFailed = true;
-          showError(`Transfer failed: ${err.message}`);
-          try { dc.close(); } catch (e) {}
-          if (pc) try { pc.close(); } catch (e) {}
-          reject(err);
+          failTransfer(err);
         });
       };
 
       dc.onerror = () => failOver('direct channel error');
       dc.onclose = () => {
-        if (receivedBytes < totalBytes) failOver('direct channel closed early');
+        if (!eofReceived && !sink.completed) {
+          failOver('direct channel closed early');
+        }
       };
     });
     } catch (err) {
@@ -4296,7 +5398,7 @@ async function startWebRTC() {
         try { dc.close(); } catch (_) {}
         try { pc.close(); } catch (_) {}
         if (webrtcQueue) await webrtcQueue.abandon();
-        await releaseStorageForFailover();
+        await releaseStorageForFailover(sink);
         checkResumeState();
         err.resumeFrom = initialOffset;
       }
@@ -4305,7 +5407,7 @@ async function startWebRTC() {
       if (stallWatch) clearInterval(stallWatch);
     }
 
-    let modeDesc = diskWritableStream ? (useOPFS ? 'Direct WebRTC (OPFS)' : 'Direct WebRTC (Direct Disk)') : (swPipePort ? 'Direct WebRTC (SW Pipe)' : (useIndexedDB ? 'Direct WebRTC (IndexedDB)' : 'Direct WebRTC (RAM Blob)'));
+    const modeDesc = sink.getModeDescription();
     showDone(currentFile.name, currentFile.size, modeDesc, webrtcIntegrity);
     pc.close();
   }
@@ -4529,20 +5631,36 @@ function renderFileCard(meta) {
 }
 
 function triggerSave(blob, name) {
-  const url = URL.createObjectURL(blob);
+  const urlApi = (typeof window !== 'undefined' && window.URL && typeof window.URL.createObjectURL === 'function')
+    ? window.URL
+    : URL;
+  let url;
+  try {
+    url = urlApi.createObjectURL(blob);
+  } catch (err) {
+    if (blob && !(blob instanceof Blob)) {
+      url = 'blob:mock-' + encodeURIComponent(name || 'download');
+    } else {
+      throw err;
+    }
+  }
   triggerSaveURL(url, name);
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  const revokeTimer = setTimeout(() => {
+    try { urlApi.revokeObjectURL(url); } catch (_) {}
+  }, 60000);
+  if (revokeTimer && typeof revokeTimer.unref === 'function') revokeTimer.unref();
 }
 
 function triggerSaveURL(url, name) {
   const a = Object.assign(document.createElement('a'), { href: url, download: name, target: '_blank', rel: 'noopener' });
   document.body.appendChild(a);
   a.click();
-  setTimeout(() => {
+  const removeTimer = setTimeout(() => {
     if (a.parentNode) {
       a.parentNode.removeChild(a);
     }
   }, 5000);
+  if (removeTimer && typeof removeTimer.unref === 'function') removeTimer.unref();
 }
 
 function appendTerminalText(text) {
@@ -4553,7 +5671,9 @@ function appendTerminalText(text) {
 // integrity is 'match' (the SHA-256 of the saved file equals the sender's),
 // 'unchecked', or undefined where a check does not apply (uploads, live logs).
 function showDone(name, size, mode, integrity) {
-  clearSavedResumeState();
+  clearResumeCheckpoint();
+  initialOffset = 0;
+  lastSavedOffset = 0;
   const verifyBox = document.getElementById('verify-box');
   if (verifyBox) verifyBox.classList.add('hidden');
   const kicker = document.querySelector('#state-done .kicker');
@@ -4612,10 +5732,7 @@ function showDone(name, size, mode, integrity) {
 
 function showError(msg, { keepPartial = false } = {}) {
   setDownloadNotice('');
-  if (keepPartial && useOPFS && receivedBytes > 0) {
-    // Keep the partial file and its resume record so Retry continues from
-    // the bytes already saved instead of starting over.
-    saveProgressNow();
+  if (keepPartial && hasValidResumeCheckpoint()) {
     if (diskWritableStream && typeof diskWritableStream.close === 'function') {
       Promise.resolve(diskWritableStream.close()).catch(() => {});
     }
@@ -4626,22 +5743,23 @@ function showError(msg, { keepPartial = false } = {}) {
     setState('error');
     return;
   }
-  clearSavedResumeState();
-  if (activeSWPipePort) {
-    try { activeSWPipePort.postMessage({ type: 'ABORT', reason: msg }); } catch (_) {}
-    try { activeSWPipePort.close(); } catch (_) {}
-    activeSWPipePort = null;
+  clearResumeCheckpoint();
+  if (activeStorageSink && activeStorageSink.backend === 'sw') {
+    activeStorageSink.abort(msg || 'Transfer error');
   }
-  if (diskWritableStream && typeof diskWritableStream.abort === 'function') {
-    Promise.resolve(diskWritableStream.abort()).catch(() => {});
+  if (diskWritableStream) {
+    if (typeof diskWritableStream.abort === 'function') {
+      Promise.resolve(diskWritableStream.abort()).catch(() => {});
+    }
+    diskWritableStream = null;
+    diskFileHandle = null;
   }
-  diskWritableStream = null;
-  diskFileHandle = null;
-  if (useIndexedDB) clearIDB().catch(console.error);
-  if (useOPFS) {
-    removeOPFSTempFile(activeOPFSFileName || 'beam_temp');
-    activeOPFSFileName = "";
+  if (useIndexedDB) {
+    clearIDB().catch(console.error);
   }
+  const targetOpfsName = (useOPFS && diskFileHandle && diskFileHandle.name) ? diskFileHandle.name : activeOpfsFileName;
+  cleanupOPFSFiles(targetOpfsName).catch(() => {});
+  receivedChunks = [];
   const errEl = document.getElementById('error-msg');
   if (errEl) errEl.textContent = msg;
   setState('error');
@@ -5914,14 +7032,39 @@ if (typeof window !== 'undefined' && !window.__BEAM_TEST_ENV__) {
 
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => {
-    if (useOPFS) {
-      if (activeOPFSFileName && activeOPFSFileName !== resumeOPFSFileName) {
-        removeOPFSTempFile(activeOPFSFileName);
+    if (activeStorageSink) {
+      if (activeStorageSink.backend === 'sw') {
+        activeStorageSink.abort('Page unloaded');
+      } else if (!activeStorageSink.completed) {
+        if (
+          activeStorageSink.persistedBytes > 0 &&
+          readResumeRecord() &&
+          currentFile &&
+          currentFile.size > 0 &&
+          activeStorageSink.persistedBytes < currentFile.size
+        ) {
+          writeResumeCheckpoint(
+            activeStorageSink.persistedBytes,
+            activeStorageSink.backend,
+            activeStorageSink.opfsFileName || (activeStorageSink.diskFileHandle && activeStorageSink.diskFileHandle.name)
+          );
+        }
+        if (activeStorageSink.diskWritableStream) {
+          try { activeStorageSink.diskWritableStream.close().catch(() => {}); } catch (_) {}
+          activeStorageSink.diskWritableStream = null;
+          diskWritableStream = null;
+        }
       }
-      removeOPFSTempFile('beam_temp');
+    } else if (diskWritableStream) {
+      try { diskWritableStream.close().catch(() => {}); } catch (_) {}
+      diskWritableStream = null;
     }
-    if (useIndexedDB && idb) {
-      // Attempt best-effort synchronous-like clear
+
+    const unloadOpfsName = (useOPFS && diskFileHandle && diskFileHandle.name) ? diskFileHandle.name : activeOpfsFileName;
+    cleanupOPFSFiles(unloadOpfsName).catch(() => {});
+
+    if (useIndexedDB && idb && !hasValidResumeForBackend('idb')) {
+      // Attempt best-effort synchronous-like clear only when no valid 'idb' checkpoint exists
       try {
         const tx = idb.transaction(IDB_STORE, 'readwrite');
         tx.objectStore(IDB_STORE).clear();
@@ -6056,7 +7199,23 @@ if (typeof module !== 'undefined' && module.exports) {
     get_currentShareURL: () => currentShareURL,
     OPFSStreamWriter,
     createOPFSWriter,
+    TransferStorageSink,
     checkRamWarning,
+    checkResumeState,
+    maybeSaveProgress,
+    cleanupOPFSFiles,
+    initIDB,
+    clearIDB,
+    storeChunkIDB,
+    getAllChunksIDB,
+    verifyAndPrepareIDB,
+    saveFSAHandleIDB,
+    loadFSAHandleIDB,
+    clearFSAHandleIDB,
+    getSWPipe,
+    startHTTPDownload,
+    startWebRTC,
+    fetchMetaAndShowReady,
     extractKeyFragment,
     parseDecryptionKeyFromHash,
     getTransportEncryptionMode,

@@ -344,4 +344,209 @@ describe('Service Worker Stream Cleanup & RFC 6266 Tests', () => {
     assert.equal(readyPosted, true);
     mockPort.onmessage({ data: 'EOF' });
   });
+
+  test('Rolling inactivity timeout remains active on fetch, refreshes on chunks, and errors stalled Response stream', async () => {
+    const { streamMap, STREAM_TTL_MS } = require('./sw.js');
+    const url = '/sw-download-pipe/test-rolling-ttl';
+
+    const originalSetTimeout = global.setTimeout;
+    const originalClearTimeout = global.clearTimeout;
+    let nextTimerId = 1;
+    const activeTimers = new Map();
+
+    global.setTimeout = (cb, delay) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, { cb, delay });
+      return id;
+    };
+    global.clearTimeout = (id) => {
+      activeTimers.delete(id);
+    };
+
+    let portClosed = false;
+    const mockPort = {
+      onmessage: null,
+      onmessageerror: null,
+      close: () => { portClosed = true; },
+      postMessage: () => {}
+    };
+
+    try {
+      listeners['message']({
+        data: {
+          type: 'INIT_PORT',
+          url,
+          filename: 'large.bin',
+          size: 2097152,
+          mime: 'application/octet-stream'
+        },
+        ports: [mockPort]
+      });
+
+      assert.equal(activeTimers.size, 1);
+      const initTimerId = Array.from(activeTimers.keys())[0];
+      assert.equal(activeTimers.get(initTimerId).delay, STREAM_TTL_MS);
+
+      // Attach fetch — timer must be refreshed, NOT permanently cleared
+      let responseResult = null;
+      listeners['fetch']({
+        request: { url: `http://localhost${url}` },
+        respondWith: (resp) => { responseResult = resp; }
+      });
+
+      assert.equal(streamMap.has(url), false);
+      assert.notEqual(responseResult, null);
+      assert.equal(activeTimers.has(initTimerId), false, 'Initial pre-fetch timer should be replaced');
+      assert.equal(activeTimers.size, 1, 'Rolling inactivity timer must remain armed after fetch');
+      const fetchTimerId = Array.from(activeTimers.keys())[0];
+
+      const reader = responseResult.body.getReader();
+
+      // Send a chunk — rolling timer must refresh again
+      mockPort.onmessage({ data: new Uint8Array([1, 2, 3, 4]) });
+      const firstRead = await reader.read();
+      assert.equal(firstRead.done, false);
+      assert.deepEqual(Array.from(firstRead.value), [1, 2, 3, 4]);
+
+      assert.equal(activeTimers.has(fetchTimerId), false, 'Fetch timer should be replaced on chunk');
+      assert.equal(activeTimers.size, 1, 'New rolling timer must be active after chunk');
+      const chunkTimerId = Array.from(activeTimers.keys())[0];
+
+      // Simulate inactivity expiration mid-stream after fetch + chunk
+      const stalledTimer = activeTimers.get(chunkTimerId);
+      stalledTimer.cb();
+
+      assert.equal(activeTimers.size, 0, 'Cleanup must clear rolling timer');
+      assert.equal(portClosed, true, 'Port must be closed on inactivity timeout');
+      await assert.rejects(
+        async () => await reader.read(),
+        /Stream TTL expired/
+      );
+    } finally {
+      global.setTimeout = originalSetTimeout;
+      global.clearTimeout = originalClearTimeout;
+    }
+  });
+
+  test('ABORT after fetch errors Response stream reader and clears rolling timer', async () => {
+    require('./sw.js');
+    const url = '/sw-download-pipe/test-abort-after-fetch';
+
+    const originalSetTimeout = global.setTimeout;
+    const originalClearTimeout = global.clearTimeout;
+    let nextTimerId = 100;
+    const activeTimers = new Map();
+
+    global.setTimeout = (cb, delay) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, { cb, delay });
+      return id;
+    };
+    global.clearTimeout = (id) => {
+      activeTimers.delete(id);
+    };
+
+    let portClosed = false;
+    const mockPort = {
+      onmessage: null,
+      onmessageerror: null,
+      close: () => { portClosed = true; },
+      postMessage: () => {}
+    };
+
+    try {
+      listeners['message']({
+        data: {
+          type: 'INIT_PORT',
+          url,
+          filename: 'aborted.bin',
+          size: 4096,
+          mime: 'application/octet-stream'
+        },
+        ports: [mockPort]
+      });
+
+      let responseResult = null;
+      listeners['fetch']({
+        request: { url: `http://localhost${url}` },
+        respondWith: (resp) => { responseResult = resp; }
+      });
+
+      const reader = responseResult.body.getReader();
+      mockPort.onmessage({ data: new Uint8Array([9, 8, 7]) });
+      const chunk = await reader.read();
+      assert.deepEqual(Array.from(chunk.value), [9, 8, 7]);
+      assert.equal(activeTimers.size, 1);
+
+      mockPort.onmessage({ data: { type: 'ABORT', reason: 'Upstream connection dropped' } });
+
+      assert.equal(activeTimers.size, 0, 'ABORT must clear rolling inactivity timer');
+      assert.equal(portClosed, true);
+      await assert.rejects(
+        async () => await reader.read(),
+        /Upstream connection dropped/
+      );
+    } finally {
+      global.setTimeout = originalSetTimeout;
+      global.clearTimeout = originalClearTimeout;
+    }
+  });
+
+  test('EOF after fetch closes Response stream cleanly and clears rolling timer', async () => {
+    require('./sw.js');
+    const url = '/sw-download-pipe/test-eof-after-fetch';
+
+    const originalSetTimeout = global.setTimeout;
+    const originalClearTimeout = global.clearTimeout;
+    let nextTimerId = 200;
+    const activeTimers = new Map();
+
+    global.setTimeout = (cb, delay) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, { cb, delay });
+      return id;
+    };
+    global.clearTimeout = (id) => {
+      activeTimers.delete(id);
+    };
+
+    const mockPort = {
+      onmessage: null,
+      onmessageerror: null,
+      close: () => {},
+      postMessage: () => {}
+    };
+
+    try {
+      listeners['message']({
+        data: {
+          type: 'INIT_PORT',
+          url,
+          filename: 'complete.bin',
+          size: 2,
+          mime: 'application/octet-stream'
+        },
+        ports: [mockPort]
+      });
+
+      let responseResult = null;
+      listeners['fetch']({
+        request: { url: `http://localhost${url}` },
+        respondWith: (resp) => { responseResult = resp; }
+      });
+
+      const reader = responseResult.body.getReader();
+      mockPort.onmessage({ data: new Uint8Array([42, 43]) });
+      mockPort.onmessage({ data: 'EOF' });
+
+      assert.equal(activeTimers.size, 0, 'EOF must clear rolling timer');
+      const first = await reader.read();
+      assert.deepEqual(Array.from(first.value), [42, 43]);
+      const end = await reader.read();
+      assert.equal(end.done, true);
+    } finally {
+      global.setTimeout = originalSetTimeout;
+      global.clearTimeout = originalClearTimeout;
+    }
+  });
 });
