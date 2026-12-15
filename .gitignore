@@ -29,3 +29,23 @@ node_modules/
 received_*
 .DS_Store
 .jules/
+
+# Local AI agent instructions and settings (never commit)
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.gemini/
+.cursor/
+.cursorrules
+.windsurf/
+.windsurfrules
+.codex/
+.aider*
+.clinerules
+.kiro/
+.continue/
+.roo/
+.agents/
+.github/copilot-instructions.md
