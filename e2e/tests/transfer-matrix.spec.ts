@@ -2,6 +2,7 @@ import { test, expect, Page } from '@playwright/test';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
+import * as nodeCrypto from 'crypto';
 import {
   startBeamSender,
   startRelayServer,
@@ -973,6 +974,56 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     } finally {
       if (beamInstance) await beamInstance.stop();
       if (relayInstance) await relayInstance.stop();
+    }
+  });
+
+  test('A direct WebRTC channel that dies mid-transfer continues over HTTP and the file matches', async ({ page }) => {
+    let beamInstance: BeamSenderInstance | null = null;
+    try {
+      const big = nodeCrypto.randomBytes(24 * 1024 * 1024);
+      const bigPath = createTestFile('test-webrtc-failover.bin', big);
+      const bigHash = computeHash(big);
+      beamInstance = startBeamSender({ filePath: bigPath });
+      const parsed = await beamInstance.parsedPromise;
+
+      // Close the channel after a few hundred KB have arrived.
+      await page.addInitScript(() => {
+        const desc = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, 'onmessage');
+        if (!desc || !desc.set) return;
+        Object.defineProperty(RTCDataChannel.prototype, 'onmessage', {
+          configurable: true,
+          get: desc.get,
+          set(fn) {
+            let n = 0;
+            const channel = this;
+            desc.set!.call(this, function (this: unknown, e: MessageEvent) {
+              if (typeof e.data !== 'string' && ++n === 12) {
+                setTimeout(() => channel.close(), 0);
+              }
+              return fn && fn.call(this, e);
+            });
+          },
+        });
+      });
+
+      const logs: string[] = [];
+      page.on('console', (m) => { logs.push(m.text()); });
+      const url = new URL(parsed.webrtcURL);
+      url.searchParams.set('no_stun', '1');
+      const downloadPromise = page.waitForEvent('download', { timeout: 60000 });
+      await page.goto(url.toString());
+
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 60000 });
+      const download = await downloadPromise;
+      const downloadPath = await download.path();
+      expect(downloadPath).toBeTruthy();
+      if (downloadPath) {
+        expect(computeHash(fs.readFileSync(downloadPath))).toBe(bigHash);
+      }
+      // The channel really was cut, and the page switched transports.
+      expect(logs.some(l => l.includes('WebRTC failed, falling back to HTTP'))).toBe(true);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
     }
   });
 
