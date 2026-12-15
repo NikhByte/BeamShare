@@ -2,13 +2,28 @@
 
 BeamShare (`beam` + Gaze) sends a file from your terminal to a browser on another device. The receiver opens a link or scans a QR code and needs nothing installed.
 
-![Gaze Web Receiver UI](docs/media/gaze_ui.png)
+![beam send on the left, the receiver page on the right, ending on "SHA-256 matches the sender's file"](docs/media/demo.gif)
+
+*Recorded on one machine with the receiver page open in a browser, so the transfer ran over the LAN path, not a phone and not the relay.*
 
 ## How it works
 
 `beam send` serves the file from your laptop and prints a link and a QR code. The page that opens tries a direct WebRTC connection first, then plain HTTP over the same Wi-Fi, and uses a hosted relay only if neither works. At the end the page hashes what it saved and checks it against the sender's SHA-256.
 
-Whether a direct path works depends on the network's firewall and NAT. BeamShare can't promise a transfer on every network.
+```mermaid
+flowchart LR
+    A["Receiver opens the link"] --> B{"Direct WebRTC works?"}
+    B -- yes --> C["Direct WebRTC<br/>encrypted by DTLS, nothing extra"]
+    B -- no --> D{"Laptop reachable<br/>on the same network?"}
+    D -- yes --> E["LAN HTTP<br/>not encrypted"]
+    D -- no --> F["Relay<br/>AES-256-GCM, end to end"]
+    classDef ok fill:#e6f4ea,stroke:#1e8e3e,color:#111
+    classDef plain fill:#fce8e6,stroke:#d93025,color:#111
+    class C,F ok
+    class E plain
+```
+
+Green paths are encrypted, red is not. Whether a direct path works depends on the network's firewall and NAT. BeamShare can't promise a transfer on every network.
 
 ## What is supported
 
@@ -55,6 +70,22 @@ By default `beam` also registers with a hosted relay at `https://beamshare.onren
 - The relay can see the file name, its size, your LAN link (with its session token) and the WebRTC connection details.
 - It runs on a free plan and sleeps when idle. `beam` waits up to a minute for it to wake up and prints the LAN link in the meantime.
 - `--no-relay` turns it off. `--relay https://your-relay.example` uses your own; run one with `PORT=8080 ./bin/relay`.
+
+```mermaid
+sequenceDiagram
+    participant L as Laptop (beam)
+    participant R as Relay
+    participant P as Receiver page
+    L->>L: make a random key
+    L->>R: register the session (file name, size, LAN link)
+    L-->>P: link or QR code with the key after #k=
+    P->>R: open the session (the #k= part is not sent)
+    L->>R: encrypted frames
+    R->>P: the same encrypted frames
+    P->>P: decrypt, check the SHA-256
+```
+
+The key only ever lives on the two devices. The relay passes along bytes it can't read.
 
 ## What is encrypted
 
