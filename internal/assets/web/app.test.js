@@ -200,6 +200,32 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.equal(await capture.wait(10), earlyChannel);
   });
 
+  test('WebRTC gives way to the HTTP path after the short budget', async () => {
+    const never = new Promise(() => {});
+    const started = Date.now();
+    await assert.rejects(app.raceWebRTCAgainstHTTP(never, Promise.resolve({}), 50), /slower than the HTTP path/);
+    assert.ok(Date.now() - started < 1000);
+  });
+
+  test('WebRTC keeps waiting past the budget while ICE is still negotiating', async () => {
+    const channel = { label: 'beam-file' };
+    const opens = new Promise(r => setTimeout(() => r(channel), 120));
+    assert.equal(await app.raceWebRTCAgainstHTTP(opens, Promise.resolve({}), 20, () => true), channel);
+  });
+
+  test('WebRTC wins the race when it opens within the budget', async () => {
+    const channel = { label: 'beam-file' };
+    const opens = new Promise(r => setTimeout(() => r(channel), 20));
+    assert.equal(await app.raceWebRTCAgainstHTTP(opens, Promise.resolve({}), 500), channel);
+  });
+
+  test('WebRTC keeps its full timeout while the HTTP path is not confirmed', async () => {
+    const channel = { label: 'beam-file' };
+    const opens = new Promise(r => setTimeout(() => r(channel), 120));
+    const httpFails = Promise.reject(new Error('meta failed'));
+    assert.equal(await app.raceWebRTCAgainstHTTP(opens, httpFails, 20), channel);
+  });
+
   test('WebRTC receiver stops waiting as soon as ICE fails', async () => {
     const listeners = {};
     const pc = {
@@ -478,6 +504,31 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.equal(maxConcurrentWrites, 1, 'Writes must be processed sequentially one at a time');
     assert.deepEqual(writtenChunks, [1, 2, 3, 4], 'Chunks must be written in exact FIFO order');
     assert.deepEqual(sentMessages, ['PAUSE', 'RESUME'], 'RESUME signal must be sent when queue drops below LWM');
+  });
+
+  test('SequentialChunkQueue abandon drops queued chunks and waits for the write in flight', async () => {
+    const written = [];
+    let release;
+    const gate = new Promise(r => { release = r; });
+    const queue = new app.SequentialChunkQueue({
+      highWatermark: 1 << 20,
+      lowWatermark: 1 << 10,
+      dataChannel: null,
+      onError: () => {},
+      writeHandler: async (chunk) => { await gate; written.push(chunk.length); },
+    });
+    queue.enqueue(new Uint8Array(10));
+    queue.enqueue(new Uint8Array(20));
+    queue.enqueue(new Uint8Array(30));
+    let done = false;
+    const abandoning = queue.abandon().then(() => { done = true; });
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(done, false, 'abandon waits for the chunk being written');
+    release();
+    await abandoning;
+    assert.deepEqual(written, [10], 'only the chunk in flight is written');
+    queue.enqueue(new Uint8Array(5));
+    assert.equal(queue.queue.length, 0, 'nothing is accepted afterwards');
   });
 
   test('SequentialChunkQueue — Error Propagation in Write Handler', async () => {
@@ -2426,10 +2477,11 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
     // Every 64 KiB frame carries 4 + 12 + 16 bytes of framing and tag.
     const frames = Math.ceil(fileBytes.length / (64 * 1024));
-    assert.equal(dataCalls.reduce((n, c) => n + c.size, 0), fileBytes.length + frames * 32);
+    // Plus the closing frame: 4 + 12 + 32-byte digest + 16-byte tag.
+    assert.equal(dataCalls.reduce((n, c) => n + c.size, 0), fileBytes.length + frames * 32 + 64);
   });
 
-  test('relay sender reports a receiver reconnect instead of restarting silently', async () => {
+  function reconnectScenario({ secondPoll, staleStatus = 409 }) {
     app.handleSenderFileSelect(new window.File([new Uint8Array(600 * 1024)], 'r.bin'));
     class MockPC {
       constructor() { this.iceGatheringState = 'complete'; }
@@ -2439,26 +2491,68 @@ describe('Gaze Web Sender Test Suite', () => {
       async setRemoteDescription() {}
     }
     global.RTCPeerConnection = window.RTCPeerConnection = MockPC;
-    let dataCount = 0;
+    const calls = [];
     let pollCount = 0;
-    global.fetch = window.fetch = async (url) => {
+    let stale = true;
+    global.fetch = window.fetch = async (url, opts = {}) => {
       const u = url.toString();
       if (u.includes('/relay/register')) return { ok: true, status: 200, json: async () => ({ session: 's', sender_token: 't', data_chunks: '1' }) };
       if (u.includes('/relay/poll')) {
         pollCount++;
-        return pollCount === 1 ? { ok: true, status: 200, json: async () => ({ action: 'download' }) } : { ok: false, status: 404 };
+        if (pollCount === 1) return { ok: true, status: 200, json: async () => ({ action: 'download' }) };
+        if (pollCount === 2) return { ok: true, status: 200, json: async () => secondPoll };
+        return { ok: false, status: 404 };
       }
       if (u.includes('/relay/data')) {
-        dataCount++;
-        if (dataCount === 1) return { ok: true, status: 200, headers: { get: () => '1' } };
-        return { ok: false, status: 409, headers: { get: () => null } };
+        const body = new Uint8Array(await opts.body.arrayBuffer());
+        const params = new URL(u).searchParams;
+        calls.push({ params, size: body.byteLength });
+        // The first stream dies on its second request: the receiver came back.
+        if (stale) {
+          if (calls.length === 1) return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '1' : null) } };
+          stale = false;
+          return { ok: false, status: staleStatus, headers: { get: () => null } };
+        }
+        return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '2' : null) } };
       }
       return { ok: true, status: 200, json: async () => ({}) };
     };
+    return calls;
+  }
+
+  test('relay sender waits for the receiver\'s new request after a 409 and starts over', async () => {
+    const calls = reconnectScenario({ secondPoll: { action: 'download' } });
     await app.startSenderSharing();
     await app.startSenderPolling('http://localhost:8080');
-    assert.equal(dataCount, 2);
-    assert.match(document.getElementById('error-msg').textContent, /receiver reconnected/);
+    assert.doesNotMatch(document.getElementById('error-msg').textContent, /upload failed|reconnect/i);
+    // Calls 0 and 1 are the old stream; the rest is a fresh stream from byte 0.
+    const fresh = calls.slice(2);
+    assert.ok(fresh.length >= 1);
+    assert.equal(fresh[0].params.get('pipe'), null, 'a new stream names no old pipe');
+    assert.equal(fresh[0].params.get('offset'), null);
+    const frames = Math.ceil(600 * 1024 / (64 * 1024));
+    assert.equal(fresh.reduce((n, c) => n + c.size, 0), 600 * 1024 + frames * 32 + 64);
+    assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
+  });
+
+  test('relay sender treats a 410 (receiver gone) like a reconnect and waits for the new request', async () => {
+    const calls = reconnectScenario({ secondPoll: { action: 'download', offset: 128 * 1024 }, staleStatus: 410 });
+    await app.startSenderSharing();
+    await app.startSenderPolling('http://localhost:8080');
+    assert.doesNotMatch(document.getElementById('error-msg').textContent, /upload failed|reconnect/i);
+    assert.equal(calls.slice(2)[0].params.get('offset'), String(128 * 1024));
+    assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
+  });
+
+  test('relay sender resumes from the offset the returning receiver asked for', async () => {
+    const calls = reconnectScenario({ secondPoll: { action: 'download', offset: 256 * 1024 } });
+    await app.startSenderSharing();
+    await app.startSenderPolling('http://localhost:8080');
+    assert.doesNotMatch(document.getElementById('error-msg').textContent, /upload failed|reconnect/i);
+    const fresh = calls.slice(2);
+    assert.equal(fresh[0].params.get('offset'), String(256 * 1024));
+    const frames = Math.ceil((600 - 256) * 1024 / (64 * 1024));
+    assert.equal(fresh.reduce((n, c) => n + c.size, 0), (600 - 256) * 1024 + frames * 32 + 64);
   });
 
   // A mock relay that writes numbered chunks in seq order, like the real one.
@@ -2575,6 +2669,58 @@ describe('Gaze Web Sender Test Suite', () => {
     }
     assert.deepEqual(await relayPlaintext(state.written), fileBytes);
     assert.ok(state.calls.length > 6, 'the failed chunk must have been sent again');
+  });
+
+  async function parseBound(chunks, key, offset) {
+    const all = relayPlaintextJoin(chunks);
+    const parts = [];
+    const parser = new app.AESGCMFrameParser({ key, bound: true, offset, onChunk: (c) => { parts.push(c); } });
+    await parser.push(all);
+    await parser.finish();
+    return { plain: relayPlaintextJoin(parts), digest: parser.digest };
+  }
+
+  async function useFreshSenderKey() {
+    const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+    app.set_senderEncryptionKey(key);
+  }
+
+  test('relay sender with bound frames ends the stream with the file\'s SHA-256', async () => {
+    const nodeCrypto = require('node:crypto');
+    const fileBytes = new Uint8Array(9 * 64 * 1024 + 123).map((_, i) => (i * 11) % 251);
+    await useFreshSenderKey();
+    app.handleSenderFileSelect(new window.File([fileBytes], 'bound.bin'));
+    const { state, fetchMock } = orderedRelayMock();
+    global.fetch = window.fetch = fetchMock;
+    await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 4, { maxChunkBytes: 128 * 1024, bound: true });
+    const got = await parseBound(state.written, app.get_senderEncryptionKey(), 0);
+    assert.deepEqual(got.plain, fileBytes);
+    assert.equal(Buffer.from(got.digest).toString('hex'), nodeCrypto.createHash('sha256').update(fileBytes).digest('hex'));
+  });
+
+  test('bound frames from a resumed stream still carry the digest of the whole file', async () => {
+    const nodeCrypto = require('node:crypto');
+    const fileBytes = new Uint8Array(8 * 64 * 1024).map((_, i) => (i * 5) % 249);
+    await useFreshSenderKey();
+    app.handleSenderFileSelect(new window.File([fileBytes], 'bound-resume.bin'));
+    const { state, fetchMock } = orderedRelayMock();
+    global.fetch = window.fetch = fetchMock;
+    const start = 3 * 64 * 1024;
+    await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 4, { maxChunkBytes: 128 * 1024, bound: true, startOffset: start });
+    const got = await parseBound(state.written, app.get_senderEncryptionKey(), start);
+    assert.deepEqual(got.plain, fileBytes.slice(start));
+    assert.equal(Buffer.from(got.digest).toString('hex'), nodeCrypto.createHash('sha256').update(fileBytes).digest('hex'));
+  });
+
+  test('a bound stream without its last chunk is refused by the receiver parser', async () => {
+    const fileBytes = new Uint8Array(4 * 64 * 1024).map((_, i) => i % 200);
+    await useFreshSenderKey();
+    app.handleSenderFileSelect(new window.File([fileBytes], 'cut.bin'));
+    const { state, fetchMock } = orderedRelayMock();
+    global.fetch = window.fetch = fetchMock;
+    await app.sendFileToRelayInChunks('http://relay.test', 'sess', 'tok', () => {}, 4, { maxChunkBytes: 64 * 1024, bound: true });
+    const withoutLast = state.written.slice(0, -1);
+    await assert.rejects(parseBound(withoutLast, app.get_senderEncryptionKey(), 0), /before its closing frame/);
   });
 
   test('relay sender without numbered chunks does not resend (an older relay would write it twice)', async () => {
