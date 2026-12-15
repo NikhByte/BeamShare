@@ -49,14 +49,14 @@ var (
 )
 
 var (
-	activeChannels       []*webrtc.DataChannel
-	channelsMu           sync.Mutex
-	liveFinished         bool
-	relayURL             string
-	receiverURL          string
-	keyFlag              string
-	fastMode             bool                    // --fast: no relay encryption, no WebRTC
-	liveBufferSize       int  = 10 * 1024 * 1024 // 10MB
+	activeChannels []*webrtc.DataChannel
+	channelsMu     sync.Mutex
+	liveFinished   bool
+	relayURL       string
+	receiverURL    string
+	keyFlag        string
+	fastMode       bool                    // --fast: no relay encryption, no WebRTC
+	liveBufferSize int  = 10 * 1024 * 1024 // 10MB
 )
 
 type pauseController struct {
@@ -449,7 +449,6 @@ func parseFlags(args []string) ([]string, []webrtc.ICEServer, time.Duration) {
 			Credential: turnCredential,
 		})
 	}
-
 
 	return cleanArgs, iceServers, discoveryTimeout
 }
