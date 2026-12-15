@@ -1061,7 +1061,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			if fastMode {
 				fmt.Printf("  %s\n", redStr("(Fast mode: the file passes through the relay NOT encrypted; the relay service can see it)"))
 			} else {
-				fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name, size and LAN address; --no-relay turns it off)"))
+				fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name and size, and the network addresses in the WebRTC offer; --no-relay turns it off)"))
 			}
 		}
 	}
@@ -1085,9 +1085,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		if fastMode {
 			linkMode = "fast=1"
 		}
-		// The LAN address and its token are stored with the relay session
-		// (meta "local"), so the link carries only the session and the key.
-		// The fragment never reaches the page host or the relay. An
+		// The link's query carries only the session and the mode. The fragment never reaches the page host or the relay. An
 		// encrypted session keeps the LAN address sealed in the relay meta;
 		// a Fast mode session has no key, so its LAN address rides in the
 		// fragment instead.
@@ -1424,7 +1422,8 @@ func printHelp() {
     The receiver page tries the LAN link and direct WebRTC first. The relay
     is only a fallback for receivers on other networks. File bytes sent
     through it are end-to-end encrypted (the key stays in the link's #
-    fragment); the relay sees the file name, size and your LAN address.
+    fragment); the relay sees the file name and size, and your network
+    addresses in the WebRTC offer. Your LAN link token is sealed with the key.
     It runs on a free plan and can take up to a minute to wake up.
 
   ENVIRONMENT:
