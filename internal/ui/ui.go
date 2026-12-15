@@ -108,7 +108,12 @@ func PrintDiscovery(localURL, mdnsName string) {
 // go-qrcode library. The image is drawn as UTF-8 half-block art
 // so each terminal cell represents two pixel rows.
 func PrintQR(content string) {
-	fmt.Printf("  %s\n\n", colorize(bold+white, "Or scan the QR code:"))
+	PrintQRTitled("Or scan the QR code:", content)
+}
+
+// PrintQRTitled is PrintQR with its own heading.
+func PrintQRTitled(title, content string) {
+	fmt.Printf("  %s\n\n", colorize(bold+white, title))
 
 	// Generate a QR code bitmap (low error correction to keep matrix small for large URLs).
 	qr, err := qrcode.New(content, qrcode.Low)

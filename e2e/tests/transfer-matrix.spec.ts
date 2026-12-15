@@ -2,6 +2,7 @@ import { test, expect, Page } from '@playwright/test';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
+import * as http from 'http';
 import * as nodeCrypto from 'crypto';
 import {
   startBeamSender,
@@ -251,6 +252,83 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
+  test('The LAN link and QR code appear at once when STUN is unreachable, and an early receiver still gets the file', async ({ page }) => {
+    // A STUN server that never answers makes ICE gathering wait for the
+    // whole discovery timeout (5 s here). The LAN link must not wait for it.
+    const started = Date.now();
+    const beamInstance = startBeamSender({
+      filePath: testFilePath,
+      extraArgs: ['--discovery-timeout=5', '--stun-server', 'stun:10.255.255.1:3478'],
+    });
+    try {
+      const parsed = await beamInstance.parsedPromise;
+      expect(Date.now() - started).toBeLessThan(3000);
+      expect(beamInstance.getOutput()).not.toContain('Waiting for receiver');
+
+      // Open the QR link before the offer exists: the signaling request
+      // waits for it, and the transfer then runs over direct WebRTC.
+      const url = new URL(parsed.webrtcURL);
+      url.searchParams.set('no_stun', '1');
+      const downloadPromise = page.waitForEvent('download', { timeout: 45000 });
+      await page.goto(url.toString());
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
+      const download = await downloadPromise;
+      expect(computeHash(fs.readFileSync((await download.path())!))).toBe(expectedHash);
+      await expect.poll(() => beamInstance.getOutput(), { timeout: 10000 }).toContain('Waiting for receiver');
+    } finally {
+      await beamInstance.stop();
+    }
+  });
+
+  test('A slow relay does not hold back the LAN QR code; the relay QR follows and works', async ({ page }) => {
+    const relayInstance = await startRelayServer();
+    // A proxy that holds relay registration for 4 s, like a sleeping relay.
+    const target = new URL(relayInstance.url);
+    const proxy = http.createServer((req, res) => {
+      const forward = () => {
+        const up = http.request({ host: target.hostname, port: target.port, path: req.url, method: req.method, headers: req.headers }, (upRes) => {
+          res.writeHead(upRes.statusCode || 502, upRes.headers);
+          upRes.pipe(res);
+        });
+        up.on('error', () => { res.statusCode = 502; res.end(); });
+        req.pipe(up);
+      };
+      if (req.url && req.url.startsWith('/relay/register')) setTimeout(forward, 4000); else forward();
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+    const proxyURL = `http://127.0.0.1:${(proxy.address() as any).port}`;
+    const started = Date.now();
+    const beamInstance = startBeamSender({ filePath: testFilePath, relayURL: proxyURL });
+    try {
+      await expect.poll(() => beamInstance.getOutput(), { timeout: 3500 }).toContain('Same Wi-Fi? Scan this now');
+      expect(Date.now() - started).toBeLessThan(3500);
+      expect(beamInstance.getOutput()).not.toContain('(global relay)');
+
+      const parsed = await beamInstance.parsedPromise;
+      expect(Date.now() - started).toBeGreaterThan(3500);
+      const qrCount = () => (beamInstance.getOutput().match(/\(qr url\)/g) || []).length;
+      await expect.poll(qrCount, { timeout: 5000 }).toBe(2);
+      expect(parsed.relayDisplayURL).toBeTruthy();
+      const out = beamInstance.getOutput().replace(/\x1b\[[0-9;]*m/g, '');
+      expect(out.indexOf('Same Wi-Fi? Scan this now')).toBeLessThan(out.indexOf('(global relay)'));
+      expect(out).toContain('Any network (tries the same Wi-Fi first)');
+      const qrURLs = [...out.matchAll(/(http:\/\/[^\s]+)\s+\(qr url\)/g)].map((m) => m[1]);
+      expect(qrURLs.length).toBe(2);
+      expect(new URL(qrURLs[1]).searchParams.get('s')).toBeTruthy();
+
+      // The relay QR works, and the WebRTC offer that was made after the
+      // relay registered reached the relay: the page goes direct.
+      await page.goto(qrURLs[1]);
+      await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
+      await expect(page.locator('#done-integrity')).toHaveAttribute('data-integrity', 'match');
+    } finally {
+      await beamInstance.stop();
+      proxy.close();
+      await relayInstance.stop();
+    }
+  });
+
   test('Mode 2b: Relay share link prefers plaintext LAN HTTP without decrypting it', async ({ page }) => {
     const relayInstance = await startRelayServer();
     const beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });
@@ -314,6 +392,9 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       }
 
       const s = relayURL.searchParams.get('s')!;
+      // The sealed ICE list arrives with the WebRTC offer, which can follow
+      // the first relay update.
+      await expect.poll(async () => JSON.parse(await (await fetch(`${relayInstance.url}/api/meta?s=${s}`)).text()).ice_sealed, { timeout: 10000 }).toBeTruthy();
       const meta = await (await fetch(`${relayInstance.url}/api/meta?s=${s}`)).text();
       const offer = await (await fetch(`${relayInstance.url}/api/signal/offer?s=${s}`)).text();
       for (const body of [meta, offer]) {
