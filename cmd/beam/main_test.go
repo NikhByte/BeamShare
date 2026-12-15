@@ -2071,3 +2071,16 @@ func TestReceive_UsesKeyFlag(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, plain)
 	}
 }
+
+func TestBindFlagSetsListenHost(t *testing.T) {
+	old := server.ListenHost
+	defer func() { server.ListenHost = old }()
+	rest := parseGlobalArgs([]string{"--bind", "127.0.0.1", "send", "f"})
+	if server.ListenHost != "127.0.0.1" || len(rest) != 2 {
+		t.Fatalf("ListenHost=%q rest=%v", server.ListenHost, rest)
+	}
+	parseGlobalArgs([]string{"--bind=[::1]"})
+	if server.ListenHost != "::1" {
+		t.Fatalf("ListenHost=%q", server.ListenHost)
+	}
+}

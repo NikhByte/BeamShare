@@ -251,6 +251,41 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
     }
   });
 
+  test('A file name with quotes, spaces and non-ASCII characters survives the LAN download', async ({ playwright, browserName }) => {
+    const lanIP = Object.values(os.networkInterfaces())
+      .flat()
+      .find((a) => a && a.family === 'IPv4' && !a.internal)?.address;
+    test.skip(!lanIP, 'no non-loopback IPv4 address on this machine');
+    const name = 'we"ird é 漢字 😀.txt';
+    const body = Buffer.from('unusual name payload');
+    const filePath = createTestFile(name, body);
+    // Chromium on Linux names downloads "download" when the system locale
+    // can't store the name, so run this browser with a UTF-8 locale.
+    const browser = await playwright[browserName].launch({ env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' } as Record<string, string> });
+    const page = await browser.newPage({ acceptDownloads: true });
+    let beamInstance: BeamSenderInstance | null = null;
+    try {
+      beamInstance = startBeamSender({ filePath, env: { BEAM_HOST: lanIP! } });
+      const parsed = await beamInstance.parsedPromise;
+      const lanURL = new URL(parsed.webrtcURL);
+      lanURL.hostname = lanIP!;
+      await page.goto(lanURL.toString());
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
+      await page.click('#btn-download');
+      const download = await downloadPromise;
+      // Browsers swap characters a file system can't store (Chromium turns
+      // the quote into an underscore); the rest of the name must arrive.
+      expect(download.suggestedFilename().replace(/_/g, '"')).toBe(name);
+      expect(computeHash(fs.readFileSync((await download.path())!))).toBe(computeHash(body));
+      await expect.poll(() => beamInstance!.getOutput(), { timeout: 10000 }).toContain('Transfer complete via LAN HTTP');
+      expect(beamInstance.getOutput().match(/Receiver connected/g)?.length).toBe(1);
+    } finally {
+      if (beamInstance) await beamInstance.stop();
+      await browser.close();
+    }
+  });
+
   test('Mode 2b: Relay share link prefers plaintext LAN HTTP without decrypting it', async ({ page }) => {
     const relayInstance = await startRelayServer();
     const beamInstance = startBeamSender({ filePath: testFilePath, relayURL: relayInstance.url });

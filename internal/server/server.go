@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -44,6 +45,19 @@ type Server struct {
 	mux            *http.ServeMux
 	mu             sync.RWMutex
 	downloads      int
+
+	// The listener is opened when the server is created, so the port that
+	// is printed in the link is already ours (no window for another process
+	// to take it before Serve).
+	ln     net.Listener
+	served bool
+
+	// Which parts of the file the current download has been sent, so the
+	// sender can say when the receiver has the whole file even when the
+	// browser fetched it in ranges.
+	coverage     byteCoverage
+	coverageFrom time.Time
+	coverageReqs int
 
 	// SHA-256 of the file at digestPath, set once the sender has hashed it.
 	digestPath string
@@ -157,22 +171,33 @@ func New(filePath string, bufferSize int) (*Server, error) {
 	return s, nil
 }
 
-func newServer(filePath string, isLive bool, bufferSize int) (*Server, error) {
-	port, err := findFreePort()
-	if err != nil {
-		return nil, fmt.Errorf("find free port: %w", err)
-	}
+// ListenHost is the address the sender's HTTP server binds to (beam send
+// --bind). Empty means every interface. A specific address is also the one
+// advertised in the link.
+var ListenHost string
 
+// ReadHeaderTimeout bounds how long a client may take to send its request
+// headers. Body and write timeouts stay off for large files.
+const ReadHeaderTimeout = 10 * time.Second
+
+func newServer(filePath string, isLive bool, bufferSize int) (*Server, error) {
 	token, err := generateSessionToken()
 	if err != nil {
 		return nil, fmt.Errorf("generate session token: %w", err)
 	}
+
+	ln, err := net.Listen("tcp", net.JoinHostPort(ListenHost, "0"))
+	if err != nil {
+		return nil, fmt.Errorf("listen: %w", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
 
 	mux := http.NewServeMux()
 
 	s := &Server{
 		filePath:     filePath,
 		port:         port,
+		ln:           ln,
 		sessionToken: token,
 		mux:          mux,
 		isLivePipe:   isLive,
@@ -201,11 +226,12 @@ func newServer(filePath string, isLive bool, bufferSize int) (*Server, error) {
 	mux.Handle("/static/", http.StripPrefix("/static/", assets.StaticHandler()))
 
 	s.srv = &http.Server{
-		Addr:         fmt.Sprintf(":%d", port),
-		Handler:      s,
-		ReadTimeout:  0, // disable read timeout for large uploads
-		WriteTimeout: 0, // disable write timeout for large downloads
-		IdleTimeout:  120 * time.Second,
+		Addr:              ln.Addr().String(),
+		Handler:           s,
+		ReadHeaderTimeout: ReadHeaderTimeout,
+		ReadTimeout:       0, // disable read timeout for large uploads
+		WriteTimeout:      0, // disable write timeout for large downloads
+		IdleTimeout:       120 * time.Second,
 	}
 
 	return s, nil
@@ -550,10 +576,20 @@ func (s *Server) LocalURL() string {
 // LocalURLWithToken returns the http://lan-ip:port/?token=<token> URL for this session.
 func (s *Server) LocalURLWithToken() string {
 	tok := s.SessionToken()
+	host := net.JoinHostPort(advertisedIP(), strconv.Itoa(s.port))
 	if tok != "" {
-		return fmt.Sprintf("http://%s:%d/?token=%s", GetLocalIP(), s.port, tok)
+		return fmt.Sprintf("http://%s/?token=%s", host, tok)
 	}
-	return fmt.Sprintf("http://%s:%d", GetLocalIP(), s.port)
+	return fmt.Sprintf("http://%s", host)
+}
+
+// advertisedIP is the address put in the link: the --bind address when it
+// names one, otherwise the LAN address GetLocalIP picks.
+func advertisedIP() string {
+	if ip := net.ParseIP(ListenHost); ip != nil && !ip.IsUnspecified() {
+		return ip.String()
+	}
+	return GetLocalIP()
 }
 
 // Port returns the bound port.
@@ -561,7 +597,11 @@ func (s *Server) Port() int { return s.port }
 
 // Serve starts listening.
 func (s *Server) Serve() error {
-	return s.srv.ListenAndServe()
+	s.mu.Lock()
+	s.served = true
+	ln := s.ln
+	s.mu.Unlock()
+	return s.srv.Serve(ln)
 }
 
 // Shutdown gracefully stops the server and invalidates the session token.
@@ -570,7 +610,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.sessionToken = ""
 	s.trustedOrigins = nil
 	s.allowedOrigins = nil
+	served := s.served
 	s.mu.Unlock()
+	if !served {
+		// http.Server.Shutdown only closes listeners it is serving.
+		s.ln.Close()
+	}
 	return s.srv.Shutdown(ctx)
 }
 
@@ -650,8 +695,18 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	s.downloads++
+	newDownload := startsDownload(r)
 	count := s.downloads
+	if newDownload {
+		// Range retries, later parts and prefetches are not new receivers.
+		s.downloads++
+		count = s.downloads
+		s.coverage.reset()
+		s.coverageFrom = time.Now()
+		s.coverageReqs = 0
+	} else if s.coverageFrom.IsZero() {
+		s.coverageFrom = time.Now()
+	}
 	snap := fileSnapshot{
 		filePath:   s.filePath,
 		fileName:   s.fileName,
@@ -665,13 +720,15 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
-	fmt.Printf("\r  Receiver connected (download #%d)…\n", count)
+	if newDownload {
+		fmt.Printf("\r  Receiver connected (download #%d)…\n", count)
+	}
 
 	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Accept-Ranges")
 	w.Header().Set("Accept-Ranges", "bytes")
 
 	if snap.isLivePipe {
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, snap.fileName))
+		w.Header().Set("Content-Disposition", contentDisposition(snap.fileName))
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		http.ServeContent(w, r, snap.fileName, time.Time{}, bytes.NewReader(liveData))
 		return
@@ -701,25 +758,54 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, snap.fileName))
+	w.Header().Set("Content-Disposition", contentDisposition(snap.fileName))
 	w.Header().Set("Content-Type", contentType)
 
 	cw := &countingWriter{ResponseWriter: w}
-	start := time.Now()
 	http.ServeContent(cw, r, snap.fileName, modTime, f)
-	if complete, n := cw.completed(r); complete {
-		elapsed := time.Since(start)
-		if cw.status == http.StatusPartialContent {
-			// Browsers and download managers fetch large files in ranges, so
-			// say which part this request carried instead of claiming the
-			// whole file.
-			fmt.Printf("\n  ✅ LAN HTTP part sent (%s of %s, %s) in %.1fs (avg %s)\n",
-				strings.TrimPrefix(cw.Header().Get("Content-Range"), "bytes "),
-				ui.FormatBytes(snap.fileSize), ui.FormatBytes(n), elapsed.Seconds(), ui.FormatSpeed(n, elapsed))
-		} else {
-			fmt.Printf("\n  %s\n", ui.TransferSummary(ui.PathLANHTTP, n, elapsed))
-		}
+	s.recordSent(r, cw, snap.fileSize)
+}
+
+// recordSent adds the bytes a response carried to the current download's
+// coverage and prints one summary once the receiver has been sent the whole
+// file, whether in one response or in ranges.
+func (s *Server) recordSent(r *http.Request, cw *countingWriter, fileSize int64) {
+	if r.Method != http.MethodGet || cw.n == 0 {
+		return
 	}
+	start, ok := responseStart(cw.status, cw.Header().Get("Content-Range"))
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	s.coverageReqs++
+	s.coverage.add(start, start+cw.n)
+	done := s.coverage.covers(fileSize)
+	reqs := s.coverageReqs
+	elapsed := time.Since(s.coverageFrom)
+	if done {
+		s.coverage.reset()
+		s.coverageReqs = 0
+		s.coverageFrom = time.Time{}
+	}
+	s.mu.Unlock()
+	if !done {
+		return
+	}
+	summary := ui.TransferSummary(ui.PathLANHTTP, fileSize, elapsed)
+	if reqs > 1 {
+		summary += fmt.Sprintf(" over %d requests", reqs)
+	}
+	fmt.Printf("\n  %s\n", summary)
+}
+
+// contentDisposition builds an attachment header that survives quotes,
+// non-ASCII and control characters in the file name (RFC 6266 / 5987).
+func contentDisposition(name string) string {
+	if cd := mime.FormatMediaType("attachment", map[string]string{"filename": name}); cd != "" {
+		return cd
+	}
+	return "attachment"
 }
 
 // countingWriter counts the body bytes written so the sender can report a
@@ -748,21 +834,6 @@ func (c *countingWriter) Flush() {
 	if f, ok := c.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
-}
-
-// completed reports whether a GET response body was sent in full.
-func (c *countingWriter) completed(r *http.Request) (bool, int64) {
-	if r.Method != http.MethodGet || r.Context().Err() != nil {
-		return false, c.n
-	}
-	if c.status != http.StatusOK && c.status != http.StatusPartialContent {
-		return false, c.n
-	}
-	want, err := strconv.ParseInt(c.Header().Get("Content-Length"), 10, 64)
-	if err != nil || want != c.n || c.n == 0 {
-		return false, c.n
-	}
-	return true, c.n
 }
 
 func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
@@ -853,16 +924,6 @@ func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
-
-func findFreePort() (int, error) {
-	ln, err := net.Listen("tcp", ":0")
-	if err != nil {
-		return 0, err
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	return port, nil
-}
 
 func GetLocalIP() string {
 	// Multi-homed laptops often have a default route on USB Ethernet, VPN, or

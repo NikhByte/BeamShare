@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -277,11 +278,27 @@ func parseGlobalArgs(args []string) []string {
 			receiverURL = strings.TrimPrefix(arg, "--receiver=")
 		} else if strings.HasPrefix(arg, "--receiver-url=") {
 			receiverURL = strings.TrimPrefix(arg, "--receiver-url=")
+		} else if arg == "--bind" && i+1 < len(args) {
+			setBindAddress(args[i+1])
+			i++
+		} else if strings.HasPrefix(arg, "--bind=") {
+			setBindAddress(strings.TrimPrefix(arg, "--bind="))
 		} else {
 			newArgs = append(newArgs, arg)
 		}
 	}
 	return newArgs
+}
+
+// setBindAddress applies --bind: the local HTTP server listens only on this
+// address and advertises it in the link.
+func setBindAddress(raw string) {
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(raw), "[]"))
+	if ip == nil {
+		fmt.Fprintf(os.Stderr, "beam: --bind needs an IP address of this computer, got %q\n", raw)
+		os.Exit(2)
+	}
+	server.ListenHost = ip.String()
 }
 
 // resolveRelayURL turns the --relay / BEAM_RELAY_URL value into the relay to
@@ -1429,6 +1446,8 @@ func printHelp() {
 
   OPTIONS:
     --no-relay           Do not use the hosted relay (same as --relay none)
+    --bind <ip>          Serve the LAN link only on this address of this
+                         computer (default: every network it is on)
     --fast               Fast mode, NOT private: the relay carries the file
                          unencrypted and WebRTC is skipped. Use it only for
                          files you would be fine posting publicly.
