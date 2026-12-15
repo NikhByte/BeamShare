@@ -114,9 +114,10 @@ describe('Short relay links', () => {
     };
     assert.equal(await app.adoptLocalURLFromRelay(), local);
     const u = new URL(window.location.href);
-    assert.equal(u.searchParams.get('local'), local);
+    assert.equal(u.searchParams.get('local'), null, 'the LAN address is not written into the page URL');
     assert.equal(u.searchParams.get('s'), 'sess1');
     assert.equal(u.hash, '#k=KEY');
+    assert.equal(app.linkParam('local'), local);
   });
 
   test('a relay without a LAN address, or a bad one, changes nothing', async () => {
@@ -127,5 +128,70 @@ describe('Short relay links', () => {
     local = undefined;
     assert.equal(await app.adoptLocalURLFromRelay(), null);
     assert.equal(new URL(window.location.href).searchParams.get('local'), null);
+  });
+});
+
+// sealForTest seals like the Go sender (relay.SealSecret).
+async function sealForTest(rawKey, label, text) {
+  const key = await nodeCrypto.webcrypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt']);
+  const iv = nodeCrypto.randomBytes(12);
+  const ct = new Uint8Array(await nodeCrypto.webcrypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode('beam-secret:' + label) }, key, new TextEncoder().encode(text)));
+  return Buffer.concat([iv, Buffer.from(ct)]).toString('base64url');
+}
+
+describe('Link secrets stay out of the relay and the page host', () => {
+  test('the sealed LAN address and TURN servers open with the key from the fragment', async () => {
+    const rawKey = nodeCrypto.randomBytes(32);
+    const k = rawKey.toString('base64url');
+    const { app, window } = loadApp('https://beam.example/?s=sess1&enc=relay#k=' + k);
+    const local = 'http://192.168.1.5:8080/?token=lan-token';
+    const ice = [{ urls: ['turn:turn.example:3478'], username: 'u', credential: 'secret' }];
+    const meta = {
+      name: 'f', size: 1,
+      local_sealed: await sealForTest(rawKey, 'local', local),
+      ice_sealed: await sealForTest(rawKey, 'ice', JSON.stringify(ice)),
+    };
+    global.fetch = window.fetch = async (url) => {
+      if (String(url).includes('/api/meta')) return { ok: true, status: 200, json: async () => meta };
+      return { ok: false, status: 404 };
+    };
+    assert.equal(await app.adoptLocalURLFromRelay(), local);
+    assert.deepEqual(app.getIceServers({ iceServers: [{ urls: ['stun:x'] }] }), ice);
+    assert.equal(window.location.search, '?s=sess1&enc=relay');
+  });
+
+  test('a value sealed for another label or key is refused', async () => {
+    const rawKey = nodeCrypto.randomBytes(32);
+    const { app } = loadApp('https://beam.example/?s=sess1&enc=relay#k=' + rawKey.toString('base64url'));
+    const sealed = await sealForTest(rawKey, 'ice', 'http://192.168.1.5:8080/');
+    await assert.rejects(app.openSealedSecret(sealed, 'local'));
+    const other = await sealForTest(nodeCrypto.randomBytes(32), 'local', 'http://192.168.1.5:8080/');
+    await assert.rejects(app.openSealedSecret(other, 'local'));
+  });
+
+  test('relay requests never carry the LAN token', async () => {
+    const { app, window } = loadApp('https://beam.example/?s=sess1&enc=relay#k=KEY');
+    const local = 'http://192.168.1.5:8080/?token=lan-token';
+    global.fetch = window.fetch = async () => ({ ok: true, status: 200, json: async () => ({ local }) });
+    await app.adoptLocalURLFromRelay();
+    const path = app.apiPath('/api/meta');
+    assert.ok(!path.includes('lan-token'), path);
+    assert.ok(path.includes('s=sess1'), path);
+  });
+
+  test('Fast mode links carry the LAN address in the fragment as l=', () => {
+    const local = 'http://192.168.1.5:8080/?token=lan-token';
+    const { app } = loadApp('https://beam.example/?s=sess1&fast=1#l=' + encodeURIComponent(local));
+    assert.equal(app.linkParam('local'), local);
+    assert.equal(app.isFastLink(), true);
+  });
+
+  test('custom receiver links carry the sender address in the fragment', () => {
+    const local = 'http://192.168.1.5:8080/?token=lan-token';
+    const { app } = loadApp('https://receiver.example/?mode=webrtc#backend=' + encodeURIComponent(local));
+    assert.equal(app.getBackendURL(), 'http://192.168.1.5:8080');
+    assert.equal(app.getSessionToken(), 'lan-token');
+    assert.equal(app.apiPath('/api/meta'), 'http://192.168.1.5:8080/api/meta?token=lan-token');
   });
 });

@@ -109,6 +109,36 @@ function renderQRElements(url, canvasId, imgId) {
   return canvasRendered || imageRendered;
 }
 
+// Secrets ride in the link fragment, which browsers never send to the host
+// serving this page: the sender's LAN address with its token (#l= in Fast
+// mode links, #backend= in --receiver-url links). Values the relay keeps
+// sealed with the session key (meta local_sealed / ice_sealed) are opened
+// into these variables, never written back into the page URL.
+let adoptedLocalURL = null;
+let adoptedIceServers = null;
+
+function fragmentParams() {
+  if (typeof window === 'undefined' || !window.location) return new URLSearchParams('');
+  const raw = (window.location.hash || '').replace(/^#/, '');
+  try {
+    return new URLSearchParams(raw);
+  } catch (e) {
+    return new URLSearchParams('');
+  }
+}
+
+// linkParam reads a link value from the query (older links) or the fragment.
+function linkParam(name) {
+  const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
+  const fromQuery = params.get(name);
+  if (fromQuery) return fromQuery;
+  const frag = fragmentParams();
+  if (name === 'local') {
+    return frag.get('local') || frag.get('l') || adoptedLocalURL || null;
+  }
+  return frag.get(name) || null;
+}
+
 function cleanTokenParam(tok) {
   if (!tok) return '';
   if (tok.includes('/')) {
@@ -135,7 +165,7 @@ function getAuthHeaders(headers = {}, customBackend) {
 }
 function getBackendURL() {
   const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
-  let backend = (typeof window !== 'undefined' && window.GAZE_BACKEND_URL) || params.get('backend') || params.get('b') || (typeof window !== 'undefined' && window.BACKEND_URL) || '';
+  let backend = (typeof window !== 'undefined' && window.GAZE_BACKEND_URL) || linkParam('backend') || linkParam('b') || (typeof window !== 'undefined' && window.BACKEND_URL) || '';
   if ((!backend || backend === 'null') && typeof window !== 'undefined' && window.location) {
     backend = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost';
     if (backend.includes('vercel.app') || backend.startsWith('file://')) {
@@ -164,8 +194,8 @@ function getSessionToken(customBackend) {
     customBackend,
     window.GAZE_BACKEND_URL,
     window.BACKEND_URL,
-    params.get('backend'),
-    params.get('b')
+    linkParam('backend'),
+    linkParam('b')
   ];
   for (const src of sources) {
     if (src && src.includes('?')) {
@@ -186,7 +216,7 @@ function getSessionToken(customBackend) {
   }
   let token = params.get('token') || params.get('t') || params.get('s') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || '';
   if (!token) {
-    const rawLocal = params.get('local') || '';
+    const rawLocal = linkParam('local') || '';
     if (rawLocal && rawLocal.includes('?')) {
       let raw = rawLocal;
       const hIdx = raw.indexOf('#');
@@ -222,7 +252,10 @@ function getToken() {
   const params = new URLSearchParams(window.location.search);
   let token = params.get('token') || params.get('t') || window.GAZE_TOKEN || window.GAZE_SESSION_TOKEN || window.SESSION_TOKEN || null;
   if (!token) {
-    const local = window.GAZE_BACKEND_URL || window.BACKEND_URL || params.get('backend') || params.get('b') || params.get('local');
+    // Never the LAN address (local): its token is for the sender's own
+    // server, and this token goes to whichever backend is active, which can
+    // be the relay.
+    const local = window.GAZE_BACKEND_URL || window.BACKEND_URL || linkParam('backend') || linkParam('b');
     if (local) {
       try {
         const u = new URL(local, window.location.origin);
@@ -244,7 +277,7 @@ function getToken() {
 
 function apiPath(path, customBackend) {
   const params = new URLSearchParams((typeof window !== 'undefined' && window.location && window.location.search) || '');
-  let rawBackend = customBackend !== undefined ? customBackend : ((typeof window !== 'undefined' && window.GAZE_BACKEND_URL) || params.get('backend') || params.get('b') || (typeof window !== 'undefined' && window.BACKEND_URL) || '');
+  let rawBackend = customBackend !== undefined ? customBackend : ((typeof window !== 'undefined' && window.GAZE_BACKEND_URL) || linkParam('backend') || linkParam('b') || (typeof window !== 'undefined' && window.BACKEND_URL) || '');
   let backend = customBackend !== undefined ? customBackend : getBackendURL();
   let sParam = null;
   let tokenParam = null;
@@ -1032,6 +1065,7 @@ function getIceServers(offer) {
     }
   }
 
+  if (adoptedIceServers) return adoptedIceServers;
   return offer && offer.iceServers ? offer.iceServers : STUN_SERVERS;
 }
 
@@ -2703,8 +2737,8 @@ async function bootstrap() {
 
   const params = new URLSearchParams(window.location.search);
   const isWebRTCMode = params.get('mode') === 'webrtc' || params.get('sdp') || params.get('offer') || window.location.search.includes('mode=webrtc');
-  let localURL = params.get('local');
-  const backendParam = params.get('backend') || params.get('b');
+  let localURL = linkParam('local');
+  const backendParam = linkParam('backend') || linkParam('b');
   const sessionID = params.get('s') || getSessionToken();
 
   if (!localURL && !sessionID && !backendParam) {
@@ -2785,8 +2819,11 @@ async function bootstrap() {
   await fetchMetaAndShowReady();
 }
 
-// Reads the sender's LAN address from the relay session and puts it in the
-// page URL as local=, where the rest of the page looks for it.
+// Reads the sender's LAN address (and any TURN credentials) from the relay
+// session. Current senders seal both with the session key from the link
+// fragment (meta local_sealed / ice_sealed), so the relay cannot read them;
+// older senders stored the LAN address in plain text (meta local). The
+// values stay in memory and are not written into the page URL.
 async function adoptLocalURLFromRelay() {
   try {
     setLoadingSub('Asking the relay for the sender…');
@@ -2796,16 +2833,51 @@ async function adoptLocalURLFromRelay() {
     if (timer) clearTimeout(timer);
     if (!res.ok) return null;
     const meta = await res.json();
-    const local = meta && typeof meta.local === 'string' ? meta.local : '';
+    if (meta && typeof meta.ice_sealed === 'string') {
+      try {
+        const ice = JSON.parse(await openSealedSecret(meta.ice_sealed, 'ice'));
+        if (Array.isArray(ice) && ice.length > 0) adoptedIceServers = ice;
+      } catch (err) {
+        console.warn('Could not open the ICE servers from the relay:', err);
+      }
+    }
+    let local = '';
+    if (meta && typeof meta.local_sealed === 'string') {
+      try {
+        local = await openSealedSecret(meta.local_sealed, 'local');
+      } catch (err) {
+        console.warn('Could not open the sender address from the relay:', err);
+      }
+    } else if (meta && typeof meta.local === 'string') {
+      local = meta.local;
+    }
     if (!/^https?:\/\//i.test(local)) return null;
-    const u = new URL(window.location.href);
-    u.searchParams.set('local', local);
-    window.history.replaceState(window.history.state, '', u.toString());
+    adoptedLocalURL = local;
     return local;
   } catch (err) {
     console.warn('Could not read the sender address from the relay:', err);
     return null;
   }
+}
+
+// openSealedSecret opens a value sealed by the sender with the session key:
+// base64url(nonce[12] || AES-GCM ciphertext), additional data
+// "beam-secret:" + label.
+async function openSealedSecret(sealed, label) {
+  const b64 = extractKeyFragment((typeof window !== 'undefined' && window.location) ? window.location.hash : '');
+  if (!b64) throw new Error('no key in the link');
+  const rawKey = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['decrypt']);
+  let std = sealed.replace(/-/g, '+').replace(/_/g, '/');
+  while (std.length % 4 !== 0) std += '=';
+  const data = Uint8Array.from(atob(std), c => c.charCodeAt(0));
+  if (data.length < 12 + 16) throw new Error('sealed value too short');
+  const plain = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: data.slice(0, 12), additionalData: new TextEncoder().encode('beam-secret:' + label) },
+    key,
+    data.slice(12)
+  );
+  return new TextDecoder().decode(plain);
 }
 
 // ── HTTP mode ─────────────────────────────────────────────────────────────────
@@ -2828,7 +2900,7 @@ async function fetchMetaAndShowReady() {
     if (lastFetchErr) throw lastFetchErr;
     if (!res.ok) {
       const qs = new URLSearchParams(window.location.search);
-      const hasSessionOrBackend = !!(qs.get('s') || qs.get('session') || qs.get('b') || qs.get('backend'));
+      const hasSessionOrBackend = !!(qs.get('s') || qs.get('session') || linkParam('b') || linkParam('backend'));
       if (res.status === 404 && !hasSessionOrBackend) {
         const tabHeader = document.getElementById('tab-header');
         if (tabHeader) tabHeader.classList.remove('hidden');
@@ -2911,8 +2983,7 @@ function getTransportEncryptionMode() {
 
 function isDirectLocalBackendActive() {
   if (typeof window === 'undefined' || !window.location) return false;
-  const params = new URLSearchParams(window.location.search || '');
-  const local = params.get('local');
+  const local = linkParam('local');
   const active = window.GAZE_BACKEND_URL;
   if (!local || !active) return false;
   try {
@@ -6077,6 +6148,8 @@ if (typeof module !== 'undefined' && module.exports) {
     verifyPickedFile,
     transportLabel,
     adoptLocalURLFromRelay,
+    openSealedSecret,
+    linkParam,
     httpModeDesc,
     opfsCleanupDelay,
     sweepStaleOPFSTempFiles,

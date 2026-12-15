@@ -28,7 +28,7 @@ BEAM_HOST=192.168.1.25 ./bin/beam send path/to/file.zip
 | `--receiver <url>`, `--receiver-url <url>` | Custom receiver page URL |
 | `--key <key>`, `-k <key>` | Decryption key for `beam receive` |
 | `--stun-server <url>` | Custom STUN server (repeatable) |
-| `--turn-server <url>`, `--turn-username`, `--turn-credential` | Custom TURN server |
+| `--turn-server <url>`, `--turn-username`, `--turn-credential` | Custom TURN server. The credentials are never put in the link or QR code; the receiver gets them from the sender's authenticated offer or, via the relay, sealed with the session key. |
 | `--discovery-timeout <s>` | ICE gathering timeout in seconds (default 10, max 60) |
 | `--buffer-size <bytes>` | Backlog size for live piping (experimental) |
 
