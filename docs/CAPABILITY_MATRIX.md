@@ -4,6 +4,8 @@ Last reconciled: 2026-12-11 against `main` at `d8df182` and the active recovery 
 
 **Scope (2026-12-12):** only CLI `beam send` → browser receiver is supported. Browser sender, reverse upload and live stream rows below are experimental and are not being hardened; see `STATUS.md`.
 
+The wire protocol for the supported path is in [`PROTOCOL.md`](PROTOCOL.md).
+
 This document is intentionally conservative. A capability is not “verified” merely because its unit tests pass or code exists.
 
 ## Status Definitions
@@ -20,7 +22,7 @@ This document is intentionally conservative. A capability is not “verified” 
 | CLI `beam send` | Browser | Direct WebRTC | Plaintext CLI data channel | Offset resume requested by browser | Chromium and Firefox local-loopback exact-hash E2E | **Verified** | External WAN/TURN behavior is not independently isolated in current evidence. |
 | CLI with relay enabled | Browser | Direct WebRTC from relay QR | Plaintext CLI data channel; `enc=relay` prevents incorrect decrypt | Can fall back to LAN or relay | Chromium and Firefox local-loopback exact-hash E2E | **Verified** | README still overstates WebRTC encryption. |
 | CLI | Browser | Direct LAN HTTP | Plain HTTP | HTTP Range resume | Chromium local-loopback exact-hash E2E | **Verified** | LAN traffic is observable; PNA/custom-receiver behavior remains under audit. |
-| CLI with relay enabled | Browser | Preferred LAN HTTP from relay link | Plain HTTP | Falls back to encrypted relay | Chromium local-loopback exact-hash E2E | **Verified** | Public-origin-to-LAN PNA enforcement is not fully verified. |
+| CLI with relay enabled | Browser | Preferred LAN HTTP from relay link | Plain HTTP | Falls back to encrypted relay | Chromium exact-hash E2E with an **http** relay on loopback only | **Untested** from the real https relay | From an https page the LAN request is mixed content to a private address. Headless desktop browsers, 2026-12-15 (page on a public-overridden https origin, LAN server on a 192.168 address): Chromium 158 allows it only with the Local Network Access permission (denied without it); Firefox 155 and WebKit 26.6 block it. So on a real phone the relay link probably goes LAN only in Chrome after the user allows local network access, and never in Safari or Firefox. Real phones not tested (#330). |
 | CLI | Browser | Relay HTTP | AES-256-GCM framed payload | Plaintext offset control; encrypted resume regression covered | Chromium local relay exact-hash E2E plus Go encrypted-resume test | **Verified** | Public WAN stress and per-session resource quotas remain open; sender control is token-authenticated. |
 | CLI | Browser | Automatic WebRTC → LAN fallback | Depends on selected transport | Signaling failure fallback | Chromium exact-hash E2E | **Verified** | Relay fallback after combined WebRTC and LAN failure is not isolated in one automatic-fallback E2E. |
 | Browser sender | Browser receiver | Direct WebRTC | AES-256-GCM frames (`enc=all`) | Offset support implemented | Component/jsdom tests only | **Untested** | No real two-browser exact-hash Playwright path. |
@@ -64,7 +66,7 @@ This document is intentionally conservative. A capability is not “verified” 
 | Firefox | Restoring the mandatory `a=sctp-port` SDP attribute fixes both direct WebRTC modes; the complete local Firefox suite passes 7/7 and protected run `48293315088` passes | **Verified** for the current network matrix |
 | WebKit/Mobile Safari in GitHub Actions | Earlier run `48293315088` required a WebKit Mode 1b retry. After early `ondatachannel` capture, PR #277 run `48295800582` passes 28/28 without retry; targeted storage/request-stream coverage remains incomplete. | **Verified** for the current network matrix; untested for uncovered storage/request-stream cells |
 | Real external WAN/TURN | README states local-loopback-only stress evidence | **Untested** |
-| Public receiver origin → private LAN | Code path exists | **Untested**; PNA/CORS audit required |
+| Public receiver origin → private LAN | Headless only (see the relay-link LAN row): Chromium 158 needs the Local Network Access permission; Firefox 155 and WebKit 26.6 block it as mixed content | **Untested** on real phones (#330) |
 
 ## Known Documentation Mismatches
 
