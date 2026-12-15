@@ -3901,11 +3901,15 @@ async function releaseStorageForFailover() {
 
 // Race WebRTC against the HTTP path: once /api/meta has answered, the file can
 // already be fetched over HTTP, so WebRTC only gets a short budget from then on.
-async function raceWebRTCAgainstHTTP(channelPromise, httpReadyPromise, budgetMs = WEBRTC_RACE_BUDGET_MS) {
+async function raceWebRTCAgainstHTTP(channelPromise, httpReadyPromise, budgetMs = WEBRTC_RACE_BUDGET_MS, isProgressing = () => false) {
   let timer = null;
   const gaveUp = new Promise((_, reject) => {
     httpReadyPromise.then(() => {
-      timer = setTimeout(() => reject(new Error('WebRTC slower than the HTTP path')), budgetMs);
+      timer = setTimeout(() => {
+        // A direct connection that is still negotiating (ICE checking) keeps
+        // its full timeout: it is private and usually quicker than the relay.
+        if (!isProgressing()) reject(new Error('WebRTC slower than the HTTP path'));
+      }, budgetMs);
     }, () => {});
   });
   gaveUp.catch(() => {});
@@ -4022,7 +4026,12 @@ async function startWebRTC() {
   const candidatePoll = setInterval(() => { addSenderCandidates().catch(() => {}); }, 1000);
   let dc;
   try {
-    dc = await raceWebRTCAgainstHTTP(incomingDataChannel.wait(WEBRTC_CONNECT_TIMEOUT_MS, pc), metaPromise);
+    dc = await raceWebRTCAgainstHTTP(
+      incomingDataChannel.wait(WEBRTC_CONNECT_TIMEOUT_MS, pc),
+      metaPromise,
+      WEBRTC_RACE_BUDGET_MS,
+      () => ['checking', 'connected', 'completed'].includes(pc.iceConnectionState)
+    );
   } catch (err) {
     try { pc.close(); } catch (_) {}
     throw err;
@@ -5747,7 +5756,10 @@ async function sendFileToRelayInChunks(backend, sessionID, relayToken, onProgres
       continue;
     }
 
-    if (res.status === 409) throw new RelayReceiverReconnectedError('The receiver reconnected during the transfer.');
+    // 409: the receiver came back and asked again. 410: the relay lost the
+    // receiver's stream before its new request arrived. Either way the sender
+    // waits for that request (a gone session ends the poll instead).
+    if (res.status === 409 || res.status === 410) throw new RelayReceiverReconnectedError('The receiver reconnected during the transfer.');
     const retryable = numbered && (res.status === 0 || isRetryableRelayStatus(res.status));
     if (!retryable) {
       if (res.error) throw res.error;

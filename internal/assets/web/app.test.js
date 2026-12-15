@@ -207,6 +207,12 @@ describe('Gaze Web Receiver Test Suite', () => {
     assert.ok(Date.now() - started < 1000);
   });
 
+  test('WebRTC keeps waiting past the budget while ICE is still negotiating', async () => {
+    const channel = { label: 'beam-file' };
+    const opens = new Promise(r => setTimeout(() => r(channel), 120));
+    assert.equal(await app.raceWebRTCAgainstHTTP(opens, Promise.resolve({}), 20, () => true), channel);
+  });
+
   test('WebRTC wins the race when it opens within the budget', async () => {
     const channel = { label: 'beam-file' };
     const opens = new Promise(r => setTimeout(() => r(channel), 20));
@@ -2475,7 +2481,7 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(dataCalls.reduce((n, c) => n + c.size, 0), fileBytes.length + frames * 32 + 64);
   });
 
-  function reconnectScenario({ secondPoll }) {
+  function reconnectScenario({ secondPoll, staleStatus = 409 }) {
     app.handleSenderFileSelect(new window.File([new Uint8Array(600 * 1024)], 'r.bin'));
     class MockPC {
       constructor() { this.iceGatheringState = 'complete'; }
@@ -2505,7 +2511,7 @@ describe('Gaze Web Sender Test Suite', () => {
         if (stale) {
           if (calls.length === 1) return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '1' : null) } };
           stale = false;
-          return { ok: false, status: 409, headers: { get: () => null } };
+          return { ok: false, status: staleStatus, headers: { get: () => null } };
         }
         return { ok: true, status: 200, headers: { get: (h) => (h === 'X-Relay-Pipe' ? '2' : null) } };
       }
@@ -2526,6 +2532,15 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(fresh[0].params.get('offset'), null);
     const frames = Math.ceil(600 * 1024 / (64 * 1024));
     assert.equal(fresh.reduce((n, c) => n + c.size, 0), 600 * 1024 + frames * 32 + 64);
+    assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
+  });
+
+  test('relay sender treats a 410 (receiver gone) like a reconnect and waits for the new request', async () => {
+    const calls = reconnectScenario({ secondPoll: { action: 'download', offset: 128 * 1024 }, staleStatus: 410 });
+    await app.startSenderSharing();
+    await app.startSenderPolling('http://localhost:8080');
+    assert.doesNotMatch(document.getElementById('error-msg').textContent, /upload failed|reconnect/i);
+    assert.equal(calls.slice(2)[0].params.get('offset'), String(128 * 1024));
     assert.equal(document.getElementById('send-status-label').textContent, 'Transfer Complete!');
   });
 

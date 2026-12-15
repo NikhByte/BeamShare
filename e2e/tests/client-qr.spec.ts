@@ -208,12 +208,12 @@ test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
           return new Response(body, { status: res.status, headers: res.headers });
         };
       });
-      const downloadPromise = receiverPage.waitForEvent('download', { timeout: 90000 });
+      const downloadPromise = receiverPage.waitForEvent('download', { timeout: 40000 });
       await receiverPage.goto(shareURL);
       await expect(receiverPage.locator('#state-ready')).toBeVisible({ timeout: 20000 });
       await waitForServiceWorkerReady(receiverPage);
       await receiverPage.click('#btn-download');
-      await expect(receiverPage.locator('#state-done')).toBeVisible({ timeout: 90000 });
+      await expect(receiverPage.locator('#state-done')).toBeVisible({ timeout: 40000 });
       expect(await receiverPage.evaluate(() => (window as any).__cutDone)).toBe(true);
 
       const download = await downloadPromise;
