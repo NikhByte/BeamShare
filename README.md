@@ -113,7 +113,7 @@ The receiver page hashes what it saves and shows "SHA-256 matches the sender's f
 - The server only accepts cross-origin requests from local and LAN addresses, and it answers the private-network preflight that Chrome sends. (`internal/server/server.go`)
 - Relay transfers and browser-sender WebRTC use AES-256-GCM. CLI direct WebRTC and the LAN HTTP fallback get no extra encryption, as the table above says. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
 - Relay frames carry their offset as AES-GCM additional data, and the last frame carries the file's SHA-256, so reordering, replays and truncation are caught. (`internal/relay/crypto.go`, `internal/assets/web/app.js`)
-- A frame header can't claim more than 128 KB, so a malformed one can't make the reader allocate huge buffers. (`internal/relay/crypto.go`)
+- A frame header can't claim more than 1 MiB, so a malformed one can't make the reader allocate huge buffers. Senders use 64 KiB frames. The wire format is in [`docs/PROTOCOL.md`](docs/PROTOCOL.md). (`internal/relay/crypto.go`)
 - Uploaded file names are cut down to their base name before anything is written to disk. (`internal/server/sanitize.go`)
 - QR codes are drawn in the browser. No third-party API is called. (`internal/assets/web/app.js`)
 
