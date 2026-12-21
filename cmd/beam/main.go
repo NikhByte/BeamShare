@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -46,6 +47,9 @@ var (
 	relayAttemptTimeout = 25 * time.Second
 	// relaySlowNotice is how long beam waits before saying the relay is waking.
 	relaySlowNotice = 2 * time.Second
+	// relayQuickWait is how long the LAN QR code waits for the relay before
+	// it is printed on its own.
+	relayQuickWait = 1500 * time.Millisecond
 )
 
 var (
@@ -828,157 +832,172 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	if err == nil {
 		session.SetToken(srv.Token())
 	}
+	// Gathering ICE candidates can take the whole discovery timeout on a
+	// network that blocks STUN, so the offer is made in the background while
+	// the LAN link and QR code are printed (#349). webrtcDone closes when
+	// that has finished either way; webrtcOK says whether the offer exists.
+	// session stays non-nil while WebRTC is being attempted.
+	webrtcDone := make(chan struct{})
+	var webrtcOK atomic.Bool
+	var signalHandler atomic.Value // http.Handler, stored once the offer exists
 	if errors.Is(err, errFastModeNoWebRTC) {
-		// Nothing to report.
+		close(webrtcDone)
 	} else if err != nil {
 		fmt.Fprintf(os.Stderr, "  warn: WebRTC unavailable (%v) — HTTP-only mode\n", err)
+		close(webrtcDone)
 	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), discoveryTimeout+2*time.Second)
-		defer cancel()
-		_, offerErr := session.CreateOffer(ctx)
-		if offerErr != nil {
-			fmt.Fprintf(os.Stderr, "  warn: WebRTC offer failed (%v)\n", offerErr)
-			session.Close()
-			session = nil
-		} else {
-			signalMux := http.NewServeMux()
-			session.RegisterHandlers(signalMux)
-			srv.Mux().Handle("/api/signal/", srv.AuthMiddleware(signalMux))
-			session.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
-				if state == webrtc.ICEConnectionStateFailed {
-					fmt.Println("\n  [WebRTC] ICE connection failed. Switching to bridge...")
+		go func() {
+			defer close(webrtcDone)
+			ctx, cancel := context.WithTimeout(mainCtx, discoveryTimeout+2*time.Second)
+			defer cancel()
+			_, offerErr := session.CreateOffer(ctx)
+			if offerErr != nil {
+				if mainCtx.Err() == nil {
+					fmt.Fprintf(os.Stderr, "  warn: WebRTC offer failed (%v); the HTTP links still work\n", offerErr)
 				}
-			})
-
-			// Hook up data channel handler
-			session.OnOpen = func(dc *webrtc.DataChannel) {
-				pauseCtrl := newPauseController()
-				streamCtrl := &p2pFileStreamController{}
-
-				dc.OnClose(func() {
-					pauseCtrl.Close()
-					streamCtrl.Stop()
+			} else {
+				signalMux := http.NewServeMux()
+				session.RegisterHandlers(signalMux)
+				signalHandler.Store(http.Handler(signalMux))
+				session.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+					if state == webrtc.ICEConnectionStateFailed {
+						fmt.Println("\n  [WebRTC] ICE connection failed. Switching to bridge...")
+					}
 				})
 
-				// Upload state variables for incoming files from receiver
-				var (
-					uploadFile *os.File
-					uploadName string
-					uploadSize int64
-					uploaded   int64
-					uploadStat time.Time
-				)
+				// Hook up data channel handler
+				session.OnOpen = func(dc *webrtc.DataChannel) {
+					pauseCtrl := newPauseController()
+					streamCtrl := &p2pFileStreamController{}
 
-				dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-					if msg.IsString {
-						dataStr := string(msg.Data)
-						if dataStr == "PAUSE" {
-							pauseCtrl.Pause()
-						} else if dataStr == "RESUME" {
-							pauseCtrl.Resume()
-						} else if strings.HasPrefix(dataStr, "UPLOAD_META:") {
-							parts := strings.SplitN(dataStr, ":", 3)
-							if len(parts) == 3 {
-								name := parts[1]
-								size, _ := strconv.ParseInt(parts[2], 10, 64)
+					dc.OnClose(func() {
+						pauseCtrl.Close()
+						streamCtrl.Stop()
+					})
 
-								cleanBase := server.SanitizeFilename(name, "upload.bin")
-								uploadSize = size
-								uploaded = 0
-								uploadStat = time.Now()
+					// Upload state variables for incoming files from receiver
+					var (
+						uploadFile *os.File
+						uploadName string
+						uploadSize int64
+						uploaded   int64
+						uploadStat time.Time
+					)
 
-								var errCreate error
-								uploadFile, uploadName, errCreate = server.CreateReceivedFile(cleanBase, "upload.bin")
-								if errCreate != nil {
-									fmt.Printf("\n  Error creating upload file: %v\n", errCreate)
+					dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+						if msg.IsString {
+							dataStr := string(msg.Data)
+							if dataStr == "PAUSE" {
+								pauseCtrl.Pause()
+							} else if dataStr == "RESUME" {
+								pauseCtrl.Resume()
+							} else if strings.HasPrefix(dataStr, "UPLOAD_META:") {
+								parts := strings.SplitN(dataStr, ":", 3)
+								if len(parts) == 3 {
+									name := parts[1]
+									size, _ := strconv.ParseInt(parts[2], 10, 64)
+
+									cleanBase := server.SanitizeFilename(name, "upload.bin")
+									uploadSize = size
+									uploaded = 0
+									uploadStat = time.Now()
+
+									var errCreate error
+									uploadFile, uploadName, errCreate = server.CreateReceivedFile(cleanBase, "upload.bin")
+									if errCreate != nil {
+										fmt.Printf("\n  Error creating upload file: %v\n", errCreate)
+										uploadFile = nil
+										return
+									}
+									fmt.Printf("\n  📥 Receiving P2P Upload: %s (%s)\n", uploadName, ui.FormatBytes(uploadSize))
+								}
+							} else if dataStr == "UPLOAD_EOF" {
+								if uploadFile != nil {
+									uploadFile.Close()
+									elapsed := time.Since(uploadStat)
+									fmt.Printf("\n  ✅ P2P Upload complete! Received %s and saved to %s in %.1fs (avg %s)\n",
+										ui.FormatBytes(uploaded),
+										uploadName,
+										elapsed.Seconds(),
+										ui.FormatSpeed(uploaded, elapsed),
+									)
+									uploadFile = nil
+								}
+							} else if strings.HasPrefix(dataStr, "OFFSET:") {
+								if isLive {
+									return
+								}
+								parts := strings.SplitN(dataStr, ":", 2)
+								var offset int64
+								if len(parts) == 2 {
+									offset, _ = strconv.ParseInt(parts[1], 10, 64)
+								}
+								pauseCtrl.Resume()
+								reqOffset := offset
+
+								// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
+								streamCtrl.Start(mainCtx, func(ctx context.Context) {
+									if errStream := streamFileWithDigest(ctx, dc, filePath, fileName, fileSize, reqOffset, digest, pauseCtrl); errStream != nil && ctx.Err() == nil {
+										fmt.Printf("  P2P transfer failed: %v\n", errStream)
+									}
+								})
+							}
+						} else {
+							if uploadFile != nil {
+								n, errWrite := uploadFile.Write(msg.Data)
+								if errWrite != nil {
+									fmt.Printf("\n  Error writing upload chunk: %v\n", errWrite)
+									uploadFile.Close()
 									uploadFile = nil
 									return
 								}
-								fmt.Printf("\n  📥 Receiving P2P Upload: %s (%s)\n", uploadName, ui.FormatBytes(uploadSize))
-							}
-						} else if dataStr == "UPLOAD_EOF" {
-							if uploadFile != nil {
-								uploadFile.Close()
-								elapsed := time.Since(uploadStat)
-								fmt.Printf("\n  ✅ P2P Upload complete! Received %s and saved to %s in %.1fs (avg %s)\n",
+								uploaded += int64(n)
+								fmt.Printf("\r  📥 Receiving P2P: %s (%s/%s)",
+									ui.FormatPercentage(uploaded, uploadSize),
 									ui.FormatBytes(uploaded),
-									uploadName,
-									elapsed.Seconds(),
-									ui.FormatSpeed(uploaded, elapsed),
+									ui.FormatBytes(uploadSize),
 								)
-								uploadFile = nil
-							}
-						} else if strings.HasPrefix(dataStr, "OFFSET:") {
-							if isLive {
-								return
-							}
-							parts := strings.SplitN(dataStr, ":", 2)
-							var offset int64
-							if len(parts) == 2 {
-								offset, _ = strconv.ParseInt(parts[1], 10, 64)
-							}
-							pauseCtrl.Resume()
-							reqOffset := offset
-
-							// File sender goroutine (Direct-to-Disk + Backpressure + Pause/Resume Flow Control)
-							streamCtrl.Start(mainCtx, func(ctx context.Context) {
-								if errStream := streamFileWithDigest(ctx, dc, filePath, fileName, fileSize, reqOffset, digest, pauseCtrl); errStream != nil && ctx.Err() == nil {
-									fmt.Printf("  P2P transfer failed: %v\n", errStream)
-								}
-							})
-						}
-					} else {
-						if uploadFile != nil {
-							n, errWrite := uploadFile.Write(msg.Data)
-							if errWrite != nil {
-								fmt.Printf("\n  Error writing upload chunk: %v\n", errWrite)
-								uploadFile.Close()
-								uploadFile = nil
-								return
-							}
-							uploaded += int64(n)
-							fmt.Printf("\r  📥 Receiving P2P: %s (%s/%s)",
-								ui.FormatPercentage(uploaded, uploadSize),
-								ui.FormatBytes(uploaded),
-								ui.FormatBytes(uploadSize),
-							)
-						}
-					}
-				})
-
-				if isLive {
-					channelsMu.Lock()
-					if liveFinished {
-						dc.SendText("EOF")
-						dc.Close()
-						channelsMu.Unlock()
-						return
-					}
-					// Send backlog first so new connections see past piped input
-					backlog := srv.GetLiveBacklog()
-					if len(backlog) > 0 {
-						dc.SendText(string(backlog))
-					}
-					dc.OnClose(func() {
-						channelsMu.Lock()
-						defer channelsMu.Unlock()
-						var updated []*webrtc.DataChannel
-						for _, ch := range activeChannels {
-							if ch != dc {
-								updated = append(updated, ch)
 							}
 						}
-						activeChannels = updated
 					})
-					activeChannels = append(activeChannels, dc)
-					channelsMu.Unlock()
-					fmt.Println("\n  [P2P] Receiver subscribed to live log stream!")
-				} else {
-					// We wait for OFFSET message before starting the stream.
+
+					if isLive {
+						channelsMu.Lock()
+						if liveFinished {
+							dc.SendText("EOF")
+							dc.Close()
+							channelsMu.Unlock()
+							return
+						}
+						// Send backlog first so new connections see past piped input
+						backlog := srv.GetLiveBacklog()
+						if len(backlog) > 0 {
+							dc.SendText(string(backlog))
+						}
+						dc.OnClose(func() {
+							channelsMu.Lock()
+							defer channelsMu.Unlock()
+							var updated []*webrtc.DataChannel
+							for _, ch := range activeChannels {
+								if ch != dc {
+									updated = append(updated, ch)
+								}
+							}
+							activeChannels = updated
+						})
+						activeChannels = append(activeChannels, dc)
+						channelsMu.Unlock()
+						fmt.Println("\n  [P2P] Receiver subscribed to live log stream!")
+					} else {
+						// We wait for OFFSET message before starting the stream.
+					}
 				}
+				webrtcOK.Store(true)
 			}
-		}
+		}()
 	}
+	// Receivers that arrive before the offer is ready wait for it.
+	srv.Mux().Handle("/api/signal/", srv.AuthMiddleware(waitForSignal(webrtcDone, &signalHandler, discoveryTimeout+3*time.Second)))
 
 	// ── Phase 5: Stdin reader for Live Pipe ──────────────────────────────────
 	if isLive {
@@ -1031,6 +1050,10 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}()
 	}
 
+	// Serve now: the LAN link is printed next and must work at once.
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve() }()
+
 	localURLWithToken := srv.LocalURLWithToken()
 
 	// ── Phase 2: mDNS ────────────────────────────────────────────────────────
@@ -1046,10 +1069,62 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	// ── Print URLs ────────────────────────────────────────────────────────────
 	ui.PrintDiscovery(localURLWithToken, mdnsName)
 
-	if relayCh != nil {
-		res := waitForRelay(relayCh, relayHost(relayURL))
+	// Keep the default QR compact and let the receiver fetch the offer from the
+	// authenticated signaling endpoint. The old embedded-SDP form remains an
+	// opt-in compatibility mode for environments that explicitly need it, and
+	// it has to wait for the offer.
+	embedSDPInQR := os.Getenv("BEAM_EMBED_SDP_IN_QR") == "1"
+	if embedSDPInQR {
+		<-webrtcDone
+	}
+
+	// lanQRURL is the QR link that needs no relay: the LAN link, or the
+	// --receiver page pointed at it.
+	lanQRURL := func() string {
+		query := ""
+		if session != nil {
+			query = fmt.Sprintf("mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
+			if embedSDPInQR && webrtcOK.Load() {
+				query += "&sdp=" + session.CompressedOffer()
+			}
+		}
+		if receiverURL != "" {
+			return customReceiverLink(strings.TrimRight(receiverURL, "/"), query, localURLWithToken)
+		}
+		if query == "" {
+			return localURLWithToken
+		}
+		if strings.Contains(localURLWithToken, "?") {
+			return localURLWithToken + "&" + query
+		}
+		return localURLWithToken + "/?" + query
+	}
+	lanQRShown := false
+	showLANQR := func(title string) {
+		if receiverURL != "" {
+			fmt.Printf("    %s    (custom receiver)\n", customReceiverLink(strings.TrimRight(receiverURL, "/"), "", localURLWithToken))
+		}
+		printQRCode(title, lanQRURL())
+		lanQRShown = true
+	}
+
+	if relayCh == nil {
+		showLANQR("Or scan the QR code:")
+	} else {
+		// A relay that answers quickly gets the one QR code, as before; a
+		// slow one (asleep on the free plan) must not hold back the LAN QR.
+		var res relayResult
+		select {
+		case res = <-relayCh:
+		case <-time.After(relayQuickWait):
+			showLANQR("Same Wi-Fi? Scan this now (a QR code for other networks follows):")
+			res = waitForRelay(relayCh, relayHost(relayURL))
+		}
 		if res.err != nil {
 			fmt.Fprintf(os.Stderr, "  warn: LAN only: relay %s unreachable (%v)\n", relayHost(relayURL), res.err)
+			if !lanQRShown {
+				showLANQR("Or scan the QR code:")
+			}
 		} else {
 			relClient = res.client
 			relSessionID = res.sessionID
@@ -1065,11 +1140,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			}
 		}
 	}
-
-	// Keep the default QR compact and let the receiver fetch the offer from the
-	// authenticated signaling endpoint. The old embedded-SDP form remains an
-	// opt-in compatibility mode for environments that explicitly need it.
-	embedSDPInQR := os.Getenv("BEAM_EMBED_SDP_IN_QR") == "1"
 
 	// relayLinks builds the link to print and the link for the QR code for a
 	// relay session.
@@ -1107,7 +1177,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		}
 		if session != nil {
 			qr += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
-			if embedSDPInQR {
+			if embedSDPInQR && webrtcOK.Load() {
 				qr += "&sdp=" + session.CompressedOffer()
 			}
 		}
@@ -1116,30 +1186,28 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	}
 
 	if relClient != nil {
-		// We need to convert candidates to map[string]interface{}
-		var mCands []map[string]interface{}
-		var offer string
-		var candidates []webrtc.ICECandidateInit
-		if session != nil {
-			offer = session.RawOffer()
-			candidates = session.GetCandidates()
-		}
-		for _, c := range candidates {
-			mCands = append(mCands, map[string]interface{}{
-				"candidate":     c.Candidate,
-				"sdpMid":        c.SDPMid,
-				"sdpMLineIndex": c.SDPMLineIndex,
-			})
-		}
-		// TURN credentials never go to the relay in the clear: the relay
-		// gets only servers without credentials, and the full list travels
-		// sealed with the session key (meta "ice_sealed").
-		var mIceServers []map[string]interface{}
-		if session != nil {
-			mIceServers = publicICEServers(iceServers)
-		}
-
 		pushRelayState := func() error {
+			// The WebRTC offer is added once it exists; until then the relay
+			// session carries only the file meta.
+			var offer string
+			var mCands []map[string]interface{}
+			var mIceServers []map[string]interface{}
+			var sealICE []webrtc.ICEServer
+			if webrtcOK.Load() {
+				offer = session.RawOffer()
+				for _, c := range session.GetCandidates() {
+					mCands = append(mCands, map[string]interface{}{
+						"candidate":     c.Candidate,
+						"sdpMid":        c.SDPMid,
+						"sdpMLineIndex": c.SDPMLineIndex,
+					})
+				}
+				// TURN credentials never go to the relay in the clear: the
+				// relay gets only servers without credentials, and the full
+				// list travels sealed with the session key (meta "ice_sealed").
+				mIceServers = publicICEServers(iceServers)
+				sealICE = iceServers
+			}
 			pushCtx, pushCancel := context.WithTimeout(mainCtx, 10*time.Second)
 			defer pushCancel()
 			meta := map[string]interface{}{
@@ -1150,10 +1218,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				"kind":            sendSourceKind(),
 				"count":           sendSourceCount(),
 				"frames":          relayFrameFormat(relClient),
-			}
-			var sealICE []webrtc.ICEServer
-			if session != nil {
-				sealICE = iceServers
 			}
 			if errSeal := sealRelaySecrets(meta, relClient.Key, localURLWithToken, sealICE); errSeal != nil {
 				return errSeal
@@ -1171,6 +1235,18 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		errPush := pushRelayState()
 		if errPush != nil {
 			fmt.Fprintf(os.Stderr, "  warn: Relay PushState failed (%v)\n", errPush)
+		}
+		select {
+		case <-webrtcDone:
+		default:
+			go func() {
+				<-webrtcDone
+				if webrtcOK.Load() && mainCtx.Err() == nil {
+					if errOffer := pushRelayState(); errOffer != nil && mainCtx.Err() == nil {
+						fmt.Fprintf(os.Stderr, "  warn: could not give the relay the WebRTC offer (%v)\n", errOffer)
+					}
+				}
+			}()
 		}
 		if len(relClient.Key) == 0 && digest != nil {
 			go func() {
@@ -1287,51 +1363,17 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	}
 
 	if relClient != nil {
-		relayDisplayURL, _ := relayLinks(relSessionID)
+		relayDisplayURL, relayQR := relayLinks(relSessionID)
 		fmt.Printf("    %s    (global relay)\n", relayDisplayURL)
-	} else if receiverURL != "" {
-		baseHost := strings.TrimRight(receiverURL, "/")
-		localDisplayURL := customReceiverLink(baseHost, "", localURLWithToken)
-		fmt.Printf("    %s    (custom receiver)\n", localDisplayURL)
+		title := "Or scan the QR code:"
+		if lanQRShown {
+			title = "Any network (tries the same Wi-Fi first), scan this:"
+		}
+		printQRCode(title, relayQR)
 	}
 
-	// ── Print QR ─────────────────────────────────────────────────────────────
-	var qrURL string
-	if relClient != nil {
-		_, qrURL = relayLinks(relSessionID)
-	} else {
-		if receiverURL != "" {
-			baseHost := strings.TrimRight(receiverURL, "/")
-			query := ""
-			if session != nil {
-				query = fmt.Sprintf("mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
-				if embedSDPInQR {
-					query += "&sdp=" + session.CompressedOffer()
-				}
-			}
-			qrURL = customReceiverLink(baseHost, query, localURLWithToken)
-		} else {
-			qrURL = localURLWithToken
-			if session != nil {
-				if strings.Contains(qrURL, "?") {
-					qrURL += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
-				} else {
-					qrURL += fmt.Sprintf("/?mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
-				}
-				if embedSDPInQR {
-					separator := "&"
-					if !strings.Contains(qrURL, "?") {
-						separator = "?"
-					}
-					qrURL += separator + "sdp=" + session.CompressedOffer()
-				}
-			}
-		}
-	}
-	ui.PrintQR(qrURL)
-	if os.Getenv("BEAM_PRINT_QR_URL") == "1" {
-		fmt.Printf("    %s    (qr url)\n", qrURL)
-	}
+	// The status lines below say whether WebRTC is ready.
+	<-webrtcDone
 
 	// ── Connection mode summary ───────────────────────────────────────────────
 	if isLive {
@@ -1340,7 +1382,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	if relClient != nil {
 		fmt.Printf("  Relay      : %s\n", greenStr("ready  (fallback, "+relayHost(relayURL)+")"))
 	}
-	if session != nil {
+	if webrtcOK.Load() {
 		fmt.Printf("  WebRTC P2P : %s\n", greenStr("ready"))
 		fmt.Printf("  HTTP direct: %s\n", greenStr("ready  (fallback)"))
 	} else {
@@ -1364,7 +1406,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		os.Exit(0)
 	}()
 
-	if err := srv.Serve(); err != nil {
+	if err := <-serveErr; err != nil {
 		fmt.Fprintf(os.Stderr, "beam: server error: %v\n", err)
 		os.Exit(1)
 	}
