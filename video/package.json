@@ -1,0 +1,26 @@
+{
+  "name": "beamshare-video",
+  "version": "1.0.0",
+  "private": true,
+  "description": "BeamShare showcase video",
+  "scripts": {
+    "dev": "remotion studio",
+    "lint": "tsc --noEmit",
+    "render:readme": "remotion render ReadmeDemo out/readme-demo.mp4",
+    "render:gif": "remotion render ReadmeDemo out/readme-demo.gif --codec=gif --every-nth-frame=3 --scale=0.4",
+    "render:social": "remotion render SocialDemo out/social-demo.mp4"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.551",
+    "@remotion/fonts": "^4.0.551",
+    "@remotion/transitions": "^4.0.551",
+    "qrcode-generator": "^2.0.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "^4.0.551"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "typescript": "^5.9.3"
+  }
+}
