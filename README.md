@@ -2,6 +2,12 @@
 
 BeamShare (`beam` + Gaze) sends a file from your terminal to a browser on another device. The receiver opens a link or scans a QR code and needs nothing installed.
 
+[![Animated tour of BeamShare: sending a file from the terminal, scanning the QR code, the three routes, the SHA-256 check, photos and Fast mode](docs/media/showcase.gif)](docs/media/showcase.mp4)
+
+*A 70-second animated tour, not a screen recording. Click it for the [full-quality video](docs/media/showcase.mp4). The source is in [`video/`](video).*
+
+Here is a real transfer:
+
 ![beam send on the left, the receiver page on the right, ending on "SHA-256 matches the sender's file"](docs/media/demo.gif)
 
 *Recorded on one machine with the receiver page open in a browser, so the transfer ran over the LAN path, not a phone and not the relay.*

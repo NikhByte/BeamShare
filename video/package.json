@@ -7,7 +7,7 @@
     "dev": "remotion studio",
     "lint": "tsc --noEmit",
     "render:readme": "remotion render ReadmeDemo out/readme-demo.mp4",
-    "render:gif": "remotion render ReadmeDemo out/readme-demo.gif --codec=gif --every-nth-frame=3 --scale=0.4",
+    "render:gif": "remotion render ReadmeDemo out/readme-demo.gif --codec=gif --every-nth-frame=3 --scale=0.4167",
     "render:social": "remotion render SocialDemo out/social-demo.mp4"
   },
   "dependencies": {
