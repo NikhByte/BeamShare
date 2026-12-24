@@ -184,6 +184,7 @@ func newServer(filePath string, isLive bool, bufferSize int) (*Server, error) {
 
 	// Core routes.
 	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/about", s.handleAbout)
 	mux.HandleFunc("/sw.js", s.handleServiceWorker)
 	mux.HandleFunc("/robots.txt", assets.RobotsTxtHandler)
 	mux.HandleFunc("/sitemap.xml", assets.SitemapXMLHandler)
@@ -594,6 +595,14 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Write([]byte(page))
+}
+
+func (s *Server) handleAbout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	w.Write([]byte(assets.AboutHTML()))
 }
 
 func (s *Server) handleServiceWorker(w http.ResponseWriter, r *http.Request) {

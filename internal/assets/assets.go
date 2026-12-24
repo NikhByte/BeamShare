@@ -19,6 +19,9 @@ var docsHTML string
 //go:embed web/cli.html
 var cliHTML string
 
+//go:embed web/about.html
+var aboutHTML string
+
 //go:embed web/404.html
 var notFoundHTML string
 
@@ -27,6 +30,18 @@ var styleCSS string
 
 //go:embed web/app.js
 var appJS string
+
+//go:embed web/about.css
+var aboutCSS string
+
+//go:embed web/about.js
+var aboutJS string
+
+//go:embed web/geist.woff2
+var geistFont []byte
+
+//go:embed web/geist-mono.woff2
+var geistMonoFont []byte
 
 //go:embed web/sw.js
 var swJS string
@@ -38,6 +53,11 @@ var (
 	styleETag = fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(styleCSS)))
 	appETag   = fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(appJS)))
 	pakoETag  = fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(pakoJS)))
+
+	aboutCSSETag  = fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(aboutCSS)))
+	aboutJSETag   = fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(aboutJS)))
+	geistETag     = fmt.Sprintf(`"%x"`, sha256.Sum256(geistFont))
+	geistMonoETag = fmt.Sprintf(`"%x"`, sha256.Sum256(geistMonoFont))
 )
 
 // IndexHTML returns the full content of the receiver web page.
@@ -55,6 +75,11 @@ func CliHTML() string {
 	return cliHTML
 }
 
+// AboutHTML returns the product page content.
+func AboutHTML() string {
+	return aboutHTML
+}
+
 // NotFoundHTML returns the 404 page content.
 func NotFoundHTML() string {
 	return notFoundHTML
@@ -65,7 +90,7 @@ func ServiceWorkerJS() string {
 	return swJS
 }
 
-// StaticHandler returns an http.Handler that serves the embedded CSS and JS.
+// StaticHandler returns an http.Handler that serves the embedded CSS, JS and fonts.
 func StaticHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
@@ -86,6 +111,22 @@ func StaticHandler() http.Handler {
 			contentType = "application/javascript; charset=utf-8"
 			etag = pakoETag
 			content = []byte(pakoJS)
+		case "about.css":
+			contentType = "text/css; charset=utf-8"
+			etag = aboutCSSETag
+			content = []byte(aboutCSS)
+		case "about.js":
+			contentType = "application/javascript; charset=utf-8"
+			etag = aboutJSETag
+			content = []byte(aboutJS)
+		case "geist.woff2":
+			contentType = "font/woff2"
+			etag = geistETag
+			content = geistFont
+		case "geist-mono.woff2":
+			contentType = "font/woff2"
+			etag = geistMonoETag
+			content = geistMonoFont
 		default:
 			http.NotFound(w, r)
 			return
@@ -146,6 +187,11 @@ func SitemapXMLHandler(w http.ResponseWriter, r *http.Request) {
     <loc>` + scheme + `://` + host + `/</loc>
     <changefreq>daily</changefreq>
     <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>` + scheme + `://` + host + `/about</loc>
+    <changefreq>weekly</changefreq>
+    <priority>0.9</priority>
   </url>
   <url>
     <loc>` + scheme + `://` + host + `/docs</loc>

@@ -1799,6 +1799,12 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(assets.IndexHTML()))
 		return
 	}
+	if r.URL.Path == "/about" || r.URL.Path == "/about.html" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Write([]byte(assets.AboutHTML()))
+		return
+	}
 	if r.URL.Path == "/docs" || r.URL.Path == "/docs.html" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
