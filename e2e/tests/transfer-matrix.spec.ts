@@ -263,12 +263,23 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       expect(relayURL.searchParams.get('token')).toBeNull();
       expect(parsed.relayDisplayURL!.length).toBeLessThan(130);
 
+      // Neither the relay nor the page host may see the LAN token or address.
+      const lanToken = new URL(parsed.localURL).searchParams.get('token')!;
+      expect(lanToken).toBeTruthy();
+      const relayRequests: string[] = [];
+      page.on('request', req => {
+        if (req.url().startsWith(relayInstance.url)) relayRequests.push(req.url() + ' ' + JSON.stringify(req.headers()));
+      });
+
       await page.goto(relayURL.toString());
       await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
       const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
       await page.click('#btn-download');
       await expect(page.locator('#state-done')).toBeVisible({ timeout: 45000 });
       await expect(page.locator('#done-meta')).toContainText('LAN HTTP');
+      expect(relayRequests.length).toBeGreaterThan(0);
+      for (const r of relayRequests) expect(r).not.toContain(lanToken);
+      expect(page.url()).not.toContain(lanToken);
 
       const download = await downloadPromise;
       const downloadPath = await download.path();
@@ -276,6 +287,57 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       if (downloadPath) {
         expect(computeHash(fs.readFileSync(downloadPath))).toBe(expectedHash);
       }
+    } finally {
+      await beamInstance.stop();
+      await relayInstance.stop();
+    }
+  });
+
+  test('TURN credentials and the LAN token stay out of links, the QR code and the relay', async ({ page }) => {
+    const relayInstance = await startRelayServer();
+    const beamInstance = startBeamSender({
+      filePath: testFilePath,
+      relayURL: relayInstance.url,
+      extraArgs: ['--turn-server', 'turn:127.0.0.1:3478', '--turn-username', 'alice-user', '--turn-credential', 's3cret-pass'],
+    });
+    try {
+      const parsed = await beamInstance.parsedPromise;
+      const lanToken = new URL(parsed.localURL).searchParams.get('token')!;
+      const relayURL = new URL(parsed.relayDisplayURL!);
+      const qrLine = parsed.fullOutput.replace(/\x1b\[[0-9;]*m/g, '').match(/(http:\/\/[^\s]+)\s+\(qr url\)/);
+      expect(qrLine).toBeTruthy();
+      for (const link of [relayURL.toString(), qrLine![1]]) {
+        expect(link).not.toContain('s3cret-pass');
+        expect(link).not.toContain('alice-user');
+        expect(link).not.toContain('turn_');
+        expect(link).not.toContain(lanToken);
+      }
+
+      const s = relayURL.searchParams.get('s')!;
+      const meta = await (await fetch(`${relayInstance.url}/api/meta?s=${s}`)).text();
+      const offer = await (await fetch(`${relayInstance.url}/api/signal/offer?s=${s}`)).text();
+      for (const body of [meta, offer]) {
+        expect(body).not.toContain('s3cret-pass');
+        expect(body).not.toContain('alice-user');
+        expect(body).not.toContain(lanToken);
+      }
+      const metaJSON = JSON.parse(meta);
+      expect(metaJSON.local).toBeUndefined();
+      expect(typeof metaJSON.local_sealed).toBe('string');
+      expect(typeof metaJSON.ice_sealed).toBe('string');
+
+      // The page opens the sealed values with the key from the fragment.
+      await page.goto(relayURL.toString());
+      await expect(page.locator('#state-ready')).toBeVisible({ timeout: 20000 });
+      const opened = await page.evaluate(async (m) => {
+        const w = window as any;
+        return {
+          local: await w.openSealedSecret(m.local_sealed, 'local'),
+          ice: await w.openSealedSecret(m.ice_sealed, 'ice'),
+        };
+      }, metaJSON);
+      expect(opened.local).toContain(lanToken);
+      expect(JSON.parse(opened.ice).some((s: any) => s.credential === 's3cret-pass')).toBe(true);
     } finally {
       await beamInstance.stop();
       await relayInstance.stop();
@@ -840,7 +902,10 @@ test.describe('BeamShare Full Network Matrix File Transfer E2E', () => {
       const relayURL = new URL(parsed.relayDisplayURL!);
       expect(relayURL.searchParams.get('fast')).toBe('1');
       expect(relayURL.searchParams.get('enc')).toBeNull();
-      expect(relayURL.hash).toBe('');
+      // No key; the LAN address rides in the fragment, never in the query.
+      expect(relayURL.hash.startsWith('#l=')).toBe(true);
+      expect(relayURL.hash).not.toContain('k=');
+      expect(relayURL.search).not.toContain('token');
       relayURL.searchParams.set('local', 'http://127.0.0.1:0');
 
       page.on('request', req => {

@@ -49,17 +49,14 @@ var (
 )
 
 var (
-	activeChannels       []*webrtc.DataChannel
-	channelsMu           sync.Mutex
-	liveFinished         bool
-	relayURL             string
-	receiverURL          string
-	keyFlag              string
-	fastMode             bool                    // --fast: no relay encryption, no WebRTC
-	liveBufferSize       int  = 10 * 1024 * 1024 // 10MB
-	parsedTurnServers    []string
-	parsedTurnUsername   string
-	parsedTurnCredential string
+	activeChannels []*webrtc.DataChannel
+	channelsMu     sync.Mutex
+	liveFinished   bool
+	relayURL       string
+	receiverURL    string
+	keyFlag        string
+	fastMode       bool                    // --fast: no relay encryption, no WebRTC
+	liveBufferSize int  = 10 * 1024 * 1024 // 10MB
 )
 
 type pauseController struct {
@@ -452,10 +449,6 @@ func parseFlags(args []string) ([]string, []webrtc.ICEServer, time.Duration) {
 			Credential: turnCredential,
 		})
 	}
-
-	parsedTurnServers = turnServers
-	parsedTurnUsername = turnUsername
-	parsedTurnCredential = turnCredential
 
 	return cleanArgs, iceServers, discoveryTimeout
 }
@@ -1039,7 +1032,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	}
 
 	localURLWithToken := srv.LocalURLWithToken()
-	token := srv.AuthToken()
 
 	// ── Phase 2: mDNS ────────────────────────────────────────────────────────
 	broadcaster := mdns.New("", srv.Port())
@@ -1069,7 +1061,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			if fastMode {
 				fmt.Printf("  %s\n", redStr("(Fast mode: the file passes through the relay NOT encrypted; the relay service can see it)"))
 			} else {
-				fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name, size and LAN address; --no-relay turns it off)"))
+				fmt.Printf("  %s\n", dimStr("(used only if a direct link fails; file bytes are end-to-end encrypted, the relay sees the file name and size, and the network addresses in the WebRTC offer; --no-relay turns it off)"))
 			}
 		}
 	}
@@ -1093,15 +1085,21 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		if fastMode {
 			linkMode = "fast=1"
 		}
-		// The LAN address and its token are stored with the relay session
-		// (meta "local"), so the link carries only the session and the key.
+		// The link's query carries only the session and the mode. The fragment never reaches the page host or the relay. An
+		// encrypted session keeps the LAN address sealed in the relay meta;
+		// a Fast mode session has no key, so its LAN address rides in the
+		// fragment instead.
+		fragment := ""
+		if relKeyStr != "" {
+			fragment = "#k=" + relKeyStr
+		} else if localURLWithToken != "" {
+			fragment = "#l=" + url.QueryEscape(localURLWithToken)
+		}
 		display = fmt.Sprintf("%s/?s=%s&%s", baseHost, sessionID, linkMode)
 		if receiverURL != "" {
 			display += "&backend=" + url.QueryEscape(relayURL)
 		}
-		if relKeyStr != "" {
-			display += "#k=" + relKeyStr
-		}
+		display += fragment
 
 		qr = fmt.Sprintf("%s/?s=%s&%s", baseHost, sessionID, linkMode)
 		if receiverURL != "" {
@@ -1112,19 +1110,8 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 			if embedSDPInQR {
 				qr += "&sdp=" + session.CompressedOffer()
 			}
-			if len(parsedTurnServers) > 0 {
-				qr += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
-				if parsedTurnUsername != "" {
-					qr += "&turn_username=" + url.QueryEscape(parsedTurnUsername)
-				}
-				if parsedTurnCredential != "" {
-					qr += "&turn_credential=" + url.QueryEscape(parsedTurnCredential)
-				}
-			}
 		}
-		if relKeyStr != "" {
-			qr += "#k=" + relKeyStr
-		}
+		qr += fragment
 		return display, qr
 	}
 
@@ -1144,13 +1131,12 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				"sdpMLineIndex": c.SDPMLineIndex,
 			})
 		}
+		// TURN credentials never go to the relay in the clear: the relay
+		// gets only servers without credentials, and the full list travels
+		// sealed with the session key (meta "ice_sealed").
 		var mIceServers []map[string]interface{}
-		for _, srv := range iceServers {
-			mIceServers = append(mIceServers, map[string]interface{}{
-				"urls":       srv.URLs,
-				"username":   srv.Username,
-				"credential": srv.Credential,
-			})
+		if session != nil {
+			mIceServers = publicICEServers(iceServers)
 		}
 
 		pushRelayState := func() error {
@@ -1162,9 +1148,15 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 				"mime":            "application/octet-stream",
 				"relay_encrypted": len(relClient.Key) == 32,
 				"kind":            sendSourceKind(),
-				"local":           localURLWithToken,
 				"count":           sendSourceCount(),
 				"frames":          relayFrameFormat(relClient),
+			}
+			var sealICE []webrtc.ICEServer
+			if session != nil {
+				sealICE = iceServers
+			}
+			if errSeal := sealRelaySecrets(meta, relClient.Key, localURLWithToken, sealICE); errSeal != nil {
+				return errSeal
 			}
 			// A plain (Fast mode) session shows the relay the file anyway, so
 			// its digest can be listed too; an encrypted one keeps it inside
@@ -1299,7 +1291,7 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 		fmt.Printf("    %s    (global relay)\n", relayDisplayURL)
 	} else if receiverURL != "" {
 		baseHost := strings.TrimRight(receiverURL, "/")
-		localDisplayURL := fmt.Sprintf("%s/?backend=%s&token=%s", baseHost, url.QueryEscape(localURLWithToken), token)
+		localDisplayURL := customReceiverLink(baseHost, "", localURLWithToken)
 		fmt.Printf("    %s    (custom receiver)\n", localDisplayURL)
 	}
 
@@ -1310,22 +1302,14 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 	} else {
 		if receiverURL != "" {
 			baseHost := strings.TrimRight(receiverURL, "/")
-			qrURL = fmt.Sprintf("%s/?backend=%s&token=%s", baseHost, url.QueryEscape(localURLWithToken), token)
+			query := ""
 			if session != nil {
-				qrURL += fmt.Sprintf("&mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
+				query = fmt.Sprintf("mode=webrtc&timeout=%d", discoveryTimeout.Milliseconds())
 				if embedSDPInQR {
-					qrURL += "&sdp=" + session.CompressedOffer()
-				}
-				if len(parsedTurnServers) > 0 {
-					qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
-					if parsedTurnUsername != "" {
-						qrURL += "&turn_username=" + url.QueryEscape(parsedTurnUsername)
-					}
-					if parsedTurnCredential != "" {
-						qrURL += "&turn_credential=" + url.QueryEscape(parsedTurnCredential)
-					}
+					query += "&sdp=" + session.CompressedOffer()
 				}
 			}
+			qrURL = customReceiverLink(baseHost, query, localURLWithToken)
 		} else {
 			qrURL = localURLWithToken
 			if session != nil {
@@ -1340,15 +1324,6 @@ func runSend(filePath string, iceServers []webrtc.ICEServer, discoveryTimeout ti
 						separator = "?"
 					}
 					qrURL += separator + "sdp=" + session.CompressedOffer()
-				}
-				if len(parsedTurnServers) > 0 {
-					qrURL += "&turn_server=" + url.QueryEscape(strings.Join(parsedTurnServers, ","))
-					if parsedTurnUsername != "" {
-						qrURL += "&turn_username=" + url.QueryEscape(parsedTurnUsername)
-					}
-					if parsedTurnCredential != "" {
-						qrURL += "&turn_credential=" + url.QueryEscape(parsedTurnCredential)
-					}
 				}
 			}
 		}
@@ -1447,7 +1422,8 @@ func printHelp() {
     The receiver page tries the LAN link and direct WebRTC first. The relay
     is only a fallback for receivers on other networks. File bytes sent
     through it are end-to-end encrypted (the key stays in the link's #
-    fragment); the relay sees the file name, size and your LAN address.
+    fragment); the relay sees the file name and size, and your network
+    addresses in the WebRTC offer. Your LAN link token is sealed with the key.
     It runs on a free plan and can take up to a minute to wake up.
 
   ENVIRONMENT:
@@ -1562,12 +1538,15 @@ func downloadFile(code string, keyOverride ...string) error {
 		return fmt.Errorf("invalid code/URL: %w", err)
 	}
 
-	token := u.Query().Get("token")
+	// Links keep secrets (the LAN token, the sender address) in the
+	// fragment; read those like query values.
+	q := linkValues(u)
+	token := q.Get("token")
 	if token == "" {
-		token = u.Query().Get("t")
+		token = q.Get("t")
 	}
-	s := u.Query().Get("s")
-	backend := u.Query().Get("backend")
+	s := q.Get("s")
+	backend := q.Get("backend")
 	if backend != "" {
 		if bu, err := url.Parse(backend); err == nil {
 			if token == "" {
@@ -1605,7 +1584,7 @@ func downloadFile(code string, keyOverride ...string) error {
 	backend = strings.TrimRight(backend, "/")
 
 	if token == "" {
-		if localParam := u.Query().Get("local"); localParam != "" {
+		if localParam := q.Get("local"); localParam != "" {
 			if lu, err := url.Parse(localParam); err == nil {
 				token = lu.Query().Get("token")
 				if token == "" {
@@ -1624,7 +1603,7 @@ func downloadFile(code string, keyOverride ...string) error {
 
 	k := extractKeyFromURL(u)
 	if k == "" {
-		k = u.Query().Get("k")
+		k = q.Get("k")
 		if strings.HasPrefix(k, "k=") {
 			k = k[2:]
 		}
