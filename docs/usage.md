@@ -24,6 +24,7 @@ BEAM_HOST=192.168.1.25 ./bin/beam send path/to/file.zip
 |---|---|
 | `--no-relay` | Don't use the relay (same as `--relay none`) |
 | `--fast` | Fast mode, not private: the relay carries the file unencrypted and WebRTC is skipped. Use it only for files you'd be fine posting publicly. |
+| `--bind <ip>` | Serve the LAN link only on this address of this computer (default: every network it is on). The link then uses this address. |
 | `--relay <url>` | Relay to use as a fallback (default `https://beamshare.onrender.com`) |
 | `--receiver <url>`, `--receiver-url <url>` | Custom receiver page URL |
 | `--key <key>`, `-k <key>` | Decryption key for `beam receive` |

@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2879,7 +2881,7 @@ func TestNewRejectsDirectory(t *testing.T) {
 	}
 }
 
-func TestDownloadRangeReportsPartNotWholeFile(t *testing.T) {
+func TestDownloadInRangesReportsOnceWhenWholeFileSent(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "big.bin")
 	if err := os.WriteFile(p, bytes.Repeat([]byte("y"), 3000), 0o644); err != nil {
 		t.Fatal(err)
@@ -2888,19 +2890,184 @@ func TestDownloadRangeReportsPartNotWholeFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := captureServerStdout(t, func() {
+	defer srv.Shutdown(context.Background())
+	get := func(rng string) {
 		req := httptest.NewRequest(http.MethodGet, "/api/download?token="+srv.Token(), nil)
-		req.Header.Set("Range", "bytes=1000-2999")
+		if rng != "" {
+			req.Header.Set("Range", rng)
+		}
 		rr := httptest.NewRecorder()
 		srv.ServeHTTP(rr, req)
-		if rr.Code != http.StatusPartialContent {
-			t.Fatalf("status=%d", rr.Code)
+		if rr.Code != http.StatusOK && rr.Code != http.StatusPartialContent {
+			t.Fatalf("range %q: status=%d", rng, rr.Code)
 		}
+	}
+	out := captureServerStdout(t, func() {
+		get("bytes=0-999")
+		get("bytes=2000-2999")
+		get("bytes=500-1499") // overlapping retry
 	})
-	if !strings.Contains(out, "LAN HTTP part sent (1000-2999/3000 of 2.9 KB, 2.0 KB)") {
-		t.Fatalf("expected a part summary, got %q", out)
+	if strings.Count(out, "Receiver connected") != 1 {
+		t.Fatalf("only the request from byte 0 starts a download: %q", out)
 	}
 	if strings.Contains(out, "Transfer complete") {
-		t.Fatalf("a range request must not claim the whole transfer completed: %q", out)
+		t.Fatalf("bytes 1500-1999 were never sent, so nothing is complete: %q", out)
+	}
+	out = captureServerStdout(t, func() { get("bytes=1500-1999") })
+	if !strings.Contains(out, "Transfer complete via LAN HTTP: 2.9 KB") || !strings.Contains(out, "over 4 requests") {
+		t.Fatalf("expected one whole-file summary, got %q", out)
+	}
+	if strings.Contains(out, "Receiver connected") {
+		t.Fatalf("a later part is not a new receiver: %q", out)
+	}
+	// A plain GET is a new download and completes in one request.
+	out = captureServerStdout(t, func() { get("") })
+	if strings.Count(out, "Receiver connected (download #2)") != 1 || strings.Count(out, "Transfer complete") != 1 || strings.Contains(out, "requests") {
+		t.Fatalf("got %q", out)
+	}
+	// HEAD requests are neither downloads nor progress.
+	out = captureServerStdout(t, func() {
+		req := httptest.NewRequest(http.MethodHead, "/api/download?token="+srv.Token(), nil)
+		srv.ServeHTTP(httptest.NewRecorder(), req)
+	})
+	if out != "" {
+		t.Fatalf("HEAD printed %q", out)
+	}
+}
+
+func TestByteCoverage(t *testing.T) {
+	var c byteCoverage
+	c.add(10, 20)
+	c.add(0, 5)
+	if c.covers(20) {
+		t.Fatal("gap 5-10 is not covered")
+	}
+	c.add(5, 10)
+	if !c.covers(20) || c.covers(21) {
+		t.Fatalf("spans %v", c.spans)
+	}
+	c.add(3, 3) // empty
+	if len(c.spans) != 1 {
+		t.Fatalf("spans %v", c.spans)
+	}
+	var empty byteCoverage
+	if empty.covers(0) {
+		t.Fatal("an empty file is reported by the plain path, not coverage")
+	}
+}
+
+func TestContentDispositionEscapesNames(t *testing.T) {
+	cases := map[string]string{
+		"plain.bin":       "attachment; filename=plain.bin",
+		"a b.txt":         `attachment; filename="a b.txt"`,
+		`we"ird é 漢字.txt`: "attachment; filename*=utf-8''we%22ird%20%C3%A9%20%E6%BC%A2%E5%AD%97.txt",
+		"new\nline.txt":   "attachment; filename*=utf-8''new%0Aline.txt",
+	}
+	for name, want := range cases {
+		got := contentDisposition(name)
+		if got != want {
+			t.Errorf("%q: got %q, want %q", name, got, want)
+		}
+		if _, params, err := mime.ParseMediaType(got); err != nil || params["filename"] != name {
+			t.Errorf("%q: header %q parses back to %q (%v)", name, got, params["filename"], err)
+		}
+	}
+}
+
+func TestDownloadHeaderKeepsUnusualFileName(t *testing.T) {
+	name := `we"ird é 漢字.txt`
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+	captureServerStdout(t, func() {
+		req := httptest.NewRequest(http.MethodGet, "/api/download?token="+srv.Token(), nil)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		_, params, err := mime.ParseMediaType(rr.Header().Get("Content-Disposition"))
+		if err != nil || params["filename"] != name {
+			t.Fatalf("Content-Disposition %q -> %q (%v)", rr.Header().Get("Content-Disposition"), params["filename"], err)
+		}
+	})
+}
+
+func TestServerHardening(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.bin")
+	os.WriteFile(p, []byte("x"), 0o644)
+	srv, err := New(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srv.srv.ReadHeaderTimeout != ReadHeaderTimeout || ReadHeaderTimeout <= 0 {
+		t.Fatalf("ReadHeaderTimeout = %v", srv.srv.ReadHeaderTimeout)
+	}
+	// The port in the link is held from the moment the server exists.
+	if _, err := net.Listen("tcp", fmt.Sprintf(":%d", srv.Port())); err == nil {
+		t.Fatal("the advertised port was free before Serve; another process could take it")
+	}
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Shutdown before Serve releases the port.
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", srv.Port()))
+	if err != nil {
+		t.Fatalf("port still held after Shutdown: %v", err)
+	}
+	ln.Close()
+}
+
+func TestBindAddressIsListenedOnAndAdvertised(t *testing.T) {
+	old := ListenHost
+	ListenHost = "127.0.0.1"
+	defer func() { ListenHost = old }()
+	p := filepath.Join(t.TempDir(), "f.bin")
+	os.WriteFile(p, []byte("x"), 0o644)
+	srv, err := New(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+	if got := srv.ln.Addr().(*net.TCPAddr).IP.String(); got != "127.0.0.1" {
+		t.Fatalf("listening on %s", got)
+	}
+	if !strings.HasPrefix(srv.LocalURLWithToken(), fmt.Sprintf("http://127.0.0.1:%d/", srv.Port())) {
+		t.Fatalf("link %s does not use the bind address", srv.LocalURLWithToken())
+	}
+}
+
+func TestSlowHeadersAreCutOff(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.bin")
+	os.WriteFile(p, []byte("x"), 0o644)
+	srv, err := New(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.srv.ReadHeaderTimeout = 200 * time.Millisecond
+	go srv.Serve()
+	defer srv.Shutdown(context.Background())
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", srv.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n")) // never finishes the headers
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 512)
+	start := time.Now()
+	for {
+		if _, err := conn.Read(buf); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				t.Fatal("server kept a connection with unfinished headers open")
+			}
+			break
+		}
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("connection closed only after %v", time.Since(start))
 	}
 }
