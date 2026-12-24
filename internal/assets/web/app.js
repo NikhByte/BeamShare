@@ -407,10 +407,6 @@ var qrcodegen = {};
  const segs = qrcodegen.QrSegment.makeSegments(text);
  return QrCode.encodeSegments(segs, ecl);
  }
- static encodeBinary(data, ecl) {
- const seg = qrcodegen.QrSegment.makeBytes(data);
- return QrCode.encodeSegments([seg], ecl);
- }
  static encodeSegments(segs, ecl, minVersion = 1, maxVersion = 40, mask = -1, boostEcl = true) {
  if (!(QrCode.MIN_VERSION <= minVersion && minVersion <= maxVersion && maxVersion <= QrCode.MAX_VERSION)
  || mask < -1 || mask > 7)
@@ -861,24 +857,6 @@ var qrcodegen = {};
  return [QrSegment.makeAlphanumeric(text)];
  else
  return [QrSegment.makeBytes(QrSegment.toUtf8ByteArray(text))];
- }
- static makeEci(assignVal) {
- let bb = [];
- if (assignVal < 0)
- throw new RangeError("ECI assignment value out of range");
- else if (assignVal < (1 << 7))
- appendBits(assignVal, 8, bb);
- else if (assignVal < (1 << 14)) {
- appendBits(0b10, 2, bb);
- appendBits(assignVal, 14, bb);
- }
- else if (assignVal < 1000000) {
- appendBits(0b110, 3, bb);
- appendBits(assignVal, 21, bb);
- }
- else
- throw new RangeError("ECI assignment value out of range");
- return new QrSegment(QrSegment.Mode.ECI, 0, bb);
  }
  static isNumeric(text) {
  return QrSegment.NUMERIC_REGEX.test(text);
@@ -1889,8 +1867,6 @@ class AESGCMFrameParser {
   }
 
   push(chunk) { return this.write(chunk); }
-  processChunk(chunk) { return this.write(chunk); }
-  enqueue(chunk) { return this.write(chunk); }
 
   async finish() {
     if (this.hasError) throw this.error;
@@ -4726,12 +4702,6 @@ function generateClientQRCodeDataURL(text) {
   return text ? generateQRCodeDataURL(text) : '';
 }
 
-function renderClientQRCode(text, imgElement) {
-  if (!imgElement) return;
-  imgElement.src = generateClientQRCodeDataURL(text);
-  imgElement.classList.remove('hidden');
-}
-
 
 // ── Web Sender States & Functions ──
 let senderFile = null;
@@ -6095,7 +6065,6 @@ if (typeof module !== 'undefined' && module.exports) {
     sendFileToRelayInChunks,
     parseSessionInput,
     getIceServers,
-    renderClientQRCode,
     captureIncomingDataChannel,
     raceWebRTCAgainstHTTP,
     WebRTCFailoverError,

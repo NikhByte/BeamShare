@@ -77,12 +77,6 @@ var photoExt = map[string]string{
 	".heif": "image/heif",
 }
 
-// IsPhotoName reports whether name has one of the accepted photo extensions.
-func IsPhotoName(name string) bool {
-	_, ok := photoExt[strings.ToLower(filepath.Ext(name))]
-	return ok
-}
-
 // SniffPhoto reports whether the first bytes of a file look like one of the
 // accepted image formats, so a renamed non-photo is refused.
 func SniffPhoto(head []byte) bool {

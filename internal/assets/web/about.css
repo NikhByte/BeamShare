@@ -60,11 +60,10 @@ h2 { font-size: var(--t-h2); line-height: 1.08; letter-spacing: -.035em; }
 h3 { font-size: var(--t-lead); line-height: 1.4; letter-spacing: -.01em; }
 a { color: inherit; }
 svg { display: block; }
-code, pre, .mono { font-family: var(--mono); }
+code, pre { font-family: var(--mono); }
 .muted { color: var(--muted); }
 .nb, p code { white-space: nowrap; }
 .lead { font-size: var(--t-lead); line-height: 1.5; color: var(--muted); }
-.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
 
 /* ── Frame ─────────────────────────────────────────────── */
@@ -72,7 +71,7 @@ code, pre, .mono { font-family: var(--mono); }
 .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--gutter); }
 .grid > * { grid-column: 1 / -1; }
 @media (min-width: 1024px) {
-  .span-3 { grid-column: span 3; } .span-4 { grid-column: span 4; }
+  .span-4 { grid-column: span 4; }
   .span-5 { grid-column: span 5; } .span-6 { grid-column: span 6; }
   .start-7 { grid-column: 7 / -1; }
 }

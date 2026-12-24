@@ -1,11 +1,8 @@
 import { test, expect } from '@playwright/test';
-import * as path from 'path';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
 import {
-  startBeamSender,
   startRelayServer,
-  BeamSenderInstance,
   RelayServerInstance,
   stopAllProcesses,
 } from '../harness/cli-runner';
@@ -84,7 +81,6 @@ test.describe('Client-Side QR Code Rendering & Privacy E2E Tests', () => {
     await page.click('#btn-start-share');
 
     // Wait for QR code element to appear
-    const qrCanvas = page.locator('#send-qr-canvas');
     const qrImg = page.locator('#send-qr-img');
     await expect(page.locator('#send-qr-canvas, #send-qr-img').filter({ hasText: '' }).locator('visible=true')).toBeVisible();
 

@@ -8,7 +8,6 @@
 package mdns
 
 import (
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -58,7 +57,6 @@ type Broadcaster struct {
 	registerFunc   RegisterFunc
 	ifacesFunc     func() ([]net.Interface, error)
 	addrsFunc      func(net.Interface) ([]net.Addr, error)
-	interfacesFunc InterfacesFunc
 	ifacesProvider InterfacesProvider
 	addrsProvider  AddrsProvider
 }
@@ -123,24 +121,6 @@ func FilterActiveInterfaces(ifaces []net.Interface, addrsFn func(net.Interface) 
 	return active
 }
 
-func filterInterfaces(ifaces []net.Interface, getAddrs func(net.Interface) ([]net.Addr, error)) ([]net.Interface, error) {
-	active := FilterActiveInterfaces(ifaces, getAddrs)
-	if len(active) == 0 {
-		return nil, errors.New("no active multicast network interfaces found")
-	}
-	return active, nil
-}
-
-// ActiveInterfaces returns network interfaces that are UP, non-loopback,
-// multicast-capable, and have at least one assigned IP address.
-func ActiveInterfaces() ([]net.Interface, error) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil, fmt.Errorf("list network interfaces: %w", err)
-	}
-	return filterInterfaces(ifaces, defaultIfaceAddrs)
-}
-
 // New creates a Broadcaster. The hostname will become "<hostname>.local"
 // on the network. If hostname is empty, the machine's OS hostname is used.
 func New(hostname string, port int) *Broadcaster {
@@ -192,7 +172,6 @@ func (b *Broadcaster) LocalName() string { return b.hostname + ".local" }
 
 // SetInterfacesFunc sets a custom network interface enumerator (for mocking/testing).
 func (b *Broadcaster) SetInterfacesFunc(fn InterfacesFunc) {
-	b.interfacesFunc = fn
 	b.ifacesFunc = fn
 }
 
@@ -202,8 +181,6 @@ func (b *Broadcaster) Start() error {
 	var ifacesFn func() ([]net.Interface, error)
 	if b.ifacesFunc != nil {
 		ifacesFn = b.ifacesFunc
-	} else if b.interfacesFunc != nil {
-		ifacesFn = b.interfacesFunc
 	} else if b.ifacesProvider != nil {
 		ifacesFn = b.ifacesProvider
 	} else {

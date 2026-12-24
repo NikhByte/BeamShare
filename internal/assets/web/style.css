@@ -229,7 +229,6 @@ code, pre { font-family: 'Geist Mono', ui-monospace, monospace; }
   color: #07090c;
 }
 .btn-download:hover, .btn-retry:hover { box-shadow: 0 0 40px rgba(159, 232, 255, 0.35); }
-.btn-download .btn-icon { flex: none; }
 
 .btn-again, .btn-quiet, .btn-secondary {
   background: var(--surface);

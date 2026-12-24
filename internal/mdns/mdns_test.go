@@ -119,11 +119,7 @@ func TestFilterInterfaces(t *testing.T) {
 	}
 
 	ifaces := []net.Interface{lo, downIface, noMulticast, noAddrs, validIface}
-	filtered, err := filterInterfaces(ifaces, getAddrs)
-	if err != nil {
-		t.Fatalf("unexpected error filtering interfaces: %v", err)
-	}
-
+	filtered := FilterActiveInterfaces(ifaces, getAddrs)
 	if len(filtered) != 1 {
 		t.Fatalf("expected 1 filtered interface, got %d", len(filtered))
 	}
@@ -138,9 +134,8 @@ func TestFilterInterfaces_NoActiveInterfaces(t *testing.T) {
 		return []net.Addr{&net.IPNet{IP: net.ParseIP("127.0.0.1")}}, nil
 	}
 
-	_, err := filterInterfaces([]net.Interface{lo}, getAddrs)
-	if err == nil {
-		t.Fatalf("expected error when no active interfaces exist, got nil")
+	if active := FilterActiveInterfaces([]net.Interface{lo}, getAddrs); len(active) != 0 {
+		t.Fatalf("expected no active interfaces, got %v", active)
 	}
 }
 

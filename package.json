@@ -2,7 +2,6 @@
   "name": "beamshare",
   "version": "1.0.0",
   "description": "Send a file from the terminal to any browser: direct when possible, relay as a fallback.",
-  "main": "index.js",
   "scripts": {
     "test": "node --test \"internal/assets/web/*.test.js\"",
     "build:go": "go build -o bin/beam ./cmd/beam && go build -o bin/relay ./cmd/relay",

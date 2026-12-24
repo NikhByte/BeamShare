@@ -1350,17 +1350,13 @@ describe('Gaze Web Sender Test Suite', () => {
     assert.equal(qrSrc.includes('api.qrserver.com'), false);
   });
 
-  test('generateClientQRCodeDataURL and renderClientQRCode generate local data URLs without network requests', () => {
+  test('generateClientQRCodeDataURL generates local data URLs without network requests', () => {
     const testURL = 'http://localhost:8080/?s=test-session-id&mode=webrtc#k=SecretKeyHashFragment123';
     const dataURL = app.generateClientQRCodeDataURL(testURL);
 
     assert.equal(typeof dataURL, 'string');
     assert.equal(dataURL.startsWith('data:image/'), true);
     assert.equal(dataURL.includes('api.qrserver.com'), false);
-
-    const mockImg = document.createElement('img');
-    app.renderClientQRCode(testURL, mockImg);
-    assert.equal(mockImg.src, dataURL);
   });
 
   test('generateQRCodeDataURL produces local SVG Data URL encoding complete share link with #k fragment', () => {
