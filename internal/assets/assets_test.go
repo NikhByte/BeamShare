@@ -3,6 +3,7 @@ package assets
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -20,6 +21,10 @@ func TestStaticHandler_ValidAssets(t *testing.T) {
 		{"/style.css", "text/css; charset=utf-8", "body"},
 		{"/app.js", "application/javascript; charset=utf-8", "function"},
 		{"/pako.min.js", "application/javascript; charset=utf-8", "pako"},
+		{"/about.css", "text/css; charset=utf-8", "body"},
+		{"/about.js", "application/javascript; charset=utf-8", "function"},
+		{"/geist.woff2", "font/woff2", "wOF2"},
+		{"/geist-mono.woff2", "font/woff2", "wOF2"},
 	}
 
 	for _, tc := range tests {
@@ -123,4 +128,16 @@ func TestNotFoundHTML(t *testing.T) {
 	assert.NotEmpty(t, html)
 	assert.Contains(t, html, "404")
 	assert.Contains(t, html, "Page Not Found")
+}
+
+// The product page may only ask for files the static handler knows.
+func TestAboutPageStaticFilesExist(t *testing.T) {
+	handler := http.StripPrefix("/static/", StaticHandler())
+	refs := regexp.MustCompile(`/static/[a-z.0-9-]+`).FindAllString(AboutHTML()+aboutCSS, -1)
+	assert.NotEmpty(t, refs)
+	for _, ref := range refs {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, ref, nil))
+		assert.Equal(t, http.StatusOK, rr.Code, ref)
+	}
 }
